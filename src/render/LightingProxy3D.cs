@@ -88,6 +88,7 @@ public partial class LightingProxy3D : Node2D
             Metallic = 0.0f,
             SpecularMode = BaseMaterial3D.SpecularModeEnum.Disabled,
             CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+            VertexColorUseAsAlbedo = true,
         };
 
         _viewport = new SubViewport
@@ -214,13 +215,12 @@ public partial class LightingProxy3D : Node2D
             {
                 Name = $"FireLight_{i}",
                 Visible = false,
-                LightColor = new Color(1.0f, 0.56f, 0.20f),
-                LightEnergy = 3.6f,
+                LightColor = new Color(1.0f, 0.42f, 0.06f),
+                LightEnergy = 3.2f,
                 OmniRange = 28.0f,
-                OmniAttenuation = 1.05f,
-                ShadowEnabled = i < 3, // Top 3 hero campfires/raid fires cast real point shadows
-                ShadowBias = 0.08f,
-                ShadowBlur = 1.8f,
+                OmniAttenuation = 1.15f,
+                // Keep campfires & building lights as smooth radial glow pools (no spiky soldier-beam streaks!)
+                ShadowEnabled = false,
             };
             _viewport.AddChild(omni);
             _fireLights[i] = omni;
@@ -450,6 +450,8 @@ public partial class LightingProxy3D : Node2D
         int vCount = cols * rows;
         var verts = new Vector3[vCount];
         var norms = new Vector3[vCount];
+        var heights = new float[vCount];
+        var colors = new Color[vCount];
         float maxY = 4.0f;
 
         int vi = 0;
@@ -462,12 +464,31 @@ public partial class LightingProxy3D : Node2D
                 float h = terrain.GetHeight(new Vector2(wx, wz));
                 if (h > maxY) maxY = h;
                 var g = terrain.GetGradient(new Vector2(wx, wz));
+                heights[vi] = h;
                 verts[vi] = new Vector3(wx, h, wz);
                 norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
                 vi++;
             }
         }
         _terrainMaxY = maxY;
+
+        // Compute 3D mountain curvature AO (valleys deepen naturally, ridges lift cleanly)
+        // Stored as neutral grayscale vertex albedo so it enriches 3D-to-2D mountain relief without distorting firelight chroma.
+        for (int rz = 0; rz < rows; rz++)
+        {
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int idx = rz * cols + cx;
+                float hC = heights[idx];
+                float hL = heights[rz * cols + Math.Max(0, cx - 1)];
+                float hR = heights[rz * cols + Math.Min(cols - 1, cx + 1)];
+                float hU = heights[Math.Max(0, rz - 1) * cols + cx];
+                float hD = heights[Math.Min(rows - 1, rz + 1) * cols + cx];
+                float laplacian = hC - 0.25f * (hL + hR + hU + hD); // >0 ridge, <0 valley
+                float ao = Math.Clamp(0.98f + laplacian * 0.14f, 0.78f, 1.08f);
+                colors[idx] = new Color(ao, ao, ao, 1.0f);
+            }
+        }
 
         int qCount = (cols - 1) * (rows - 1);
         var indices = new int[qCount * 6];
@@ -491,6 +512,7 @@ public partial class LightingProxy3D : Node2D
         arrays.Resize((int)Mesh.ArrayType.Max);
         arrays[(int)Mesh.ArrayType.Vertex] = verts;
         arrays[(int)Mesh.ArrayType.Normal] = norms;
+        arrays[(int)Mesh.ArrayType.Color] = colors;
         arrays[(int)Mesh.ArrayType.Index] = indices;
 
         var mesh = new ArrayMesh();
@@ -516,9 +538,9 @@ public partial class LightingProxy3D : Node2D
             float keepBaseY = terrain != null ? terrain.GetHeight(fort.KeepPos) : 0.0f;
             if (fort.IsCamp)
             {
-                // Field camp palisade tent placeholder
-                AddBoxProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 1.4f, fort.KeepPos.Y),
-                    new Vector3(4.5f, 2.8f, 4.5f), 0.0f);
+                // Field camp pitched command tent placeholder
+                AddPitchedHouseProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY, fort.KeepPos.Y),
+                    4.6f, 1.4f, 1.8f, 4.2f, 0.0f);
                 continue;
             }
 
@@ -526,14 +548,14 @@ public partial class LightingProxy3D : Node2D
             AddBoxProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 0.7f, fort.KeepPos.Y),
                 new Vector3(5.6f, 1.4f, 5.6f), 0.0f);
 
-            // Courtyard layout buildings (if modular layout exists)
+            // Courtyard layout buildings with dual-slope pitched roofs (sunlit & shaded roof planes!)
             if (fort.Layout != null && !fort.Layout.IsEmpty && fort.Layout.Buildings != null)
             {
                 foreach (var b in fort.Layout.Buildings)
                 {
                     float by = terrain != null ? terrain.GetHeight(b.Pos) : keepBaseY;
-                    AddBoxProxy(_fortressRoot, new Vector3(b.Pos.X, by + 2.1f, b.Pos.Y),
-                        new Vector3(b.Size.X, 4.2f, b.Size.Y), -b.Angle);
+                    AddPitchedHouseProxy(_fortressRoot, new Vector3(b.Pos.X, by, b.Pos.Y),
+                        b.Size.X, 2.4f, 2.0f, b.Size.Y, -b.Angle);
                 }
             }
 
@@ -547,26 +569,12 @@ public partial class LightingProxy3D : Node2D
                 if (seg.Kind == FortressSystem.KindTower)
                 {
                     float r = MathF.Max(seg.HalfThickness, seg.HalfLength) * 1.12f;
-                    float th = h + 1.5f;
-                    var cyl = new CylinderMesh
-                    {
-                        TopRadius = r,
-                        BottomRadius = r * 1.04f,
-                        Height = th,
-                        RadialSegments = 12,
-                        Material = _matteWhiteMat,
-                    };
-                    var node = new MeshInstance3D
-                    {
-                        Mesh = cyl,
-                        Position = new Vector3(seg.Center.X, baseY + th * 0.5f, seg.Center.Y),
-                        CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
-                    };
-                    _fortressRoot.AddChild(node);
+                    float th = h + 1.3f;
+                    AddCrenellatedTowerProxy(_fortressRoot, new Vector3(seg.Center.X, baseY, seg.Center.Y), r, th);
                 }
                 else if (seg.Kind == FortressSystem.KindGate)
                 {
-                    // Gatehouse towers flanking the passage + bridge lintel; door slab only when closed.
+                    // Gatehouse towers flanking the passage + bridge lintel + battlements; door slab only when closed.
                     float gateH = h + 1.4f;
                     float wingW = MathF.Max(2.2f, seg.GateWingWidth);
                     var tangent = Vector2.FromAngle(seg.Angle);
@@ -591,8 +599,7 @@ public partial class LightingProxy3D : Node2D
                 }
                 else
                 {
-                    AddBoxProxy(_fortressRoot, new Vector3(seg.Center.X, baseY + h * 0.5f, seg.Center.Y),
-                        new Vector3(seg.HalfLength * 2.0f, h, seg.HalfThickness * 2.0f), -seg.Angle);
+                    AddCrenellatedWallProxy(_fortressRoot, seg, baseY, h);
                 }
             }
         }
@@ -612,15 +619,15 @@ public partial class LightingProxy3D : Node2D
         {
             if (v.State == VillageState.Razed) continue;
             float hallY = terrain != null ? terrain.GetHeight(v.Center) : 0.0f;
-            AddBoxProxy(_villageRoot, new Vector3(v.Center.X, hallY + 2.0f, v.Center.Y),
-                new Vector3(5.6f, 4.0f, 4.0f), 0.0f);
+            AddPitchedHouseProxy(_villageRoot, new Vector3(v.Center.X, hallY, v.Center.Y),
+                5.8f, 2.2f, 2.1f, 4.2f, 0.0f);
 
             foreach (var h in v.Houses)
             {
                 var p = v.Center + h.Offset;
                 float hy = terrain != null ? terrain.GetHeight(p) : hallY;
-                AddBoxProxy(_villageRoot, new Vector3(p.X, hy + 1.45f, p.Y),
-                    new Vector3(h.Size.X, 2.9f, h.Size.Y), -h.Angle);
+                AddPitchedHouseProxy(_villageRoot, new Vector3(p.X, hy, p.Y),
+                    h.Size.X, 1.55f, 1.55f, h.Size.Y, -h.Angle);
             }
         }
     }
@@ -718,43 +725,43 @@ public partial class LightingProxy3D : Node2D
                 float h = terrain != null ? terrain.GetHeight(v.Center) : 0.0f;
                 if (v.State == VillageState.UnderRaid)
                 {
-                    float flick = 0.86f + 0.24f * MathF.Sin(clockSec * 11.3f + v.Id * 2.7f);
-                    _fireScratch.Add((new Vector3(v.Center.X, h + 4.0f, v.Center.Y),
-                        new Color(1.0f, 0.42f, 0.12f), 5.2f * flick, 36.0f, 100.0f));
+                    float flick = 0.88f + 0.20f * MathF.Sin(clockSec * 11.3f + v.Id * 2.7f);
+                    _fireScratch.Add((new Vector3(v.Center.X, h + 5.5f, v.Center.Y),
+                        new Color(1.0f, 0.34f, 0.05f), 4.6f * flick, 38.0f, 100.0f));
                 }
                 else if (v.State != VillageState.Razed && night > 0.12f)
                 {
-                    float flick = 0.92f + 0.10f * MathF.Sin(clockSec * 5.2f + v.Id * 1.9f);
-                    _fireScratch.Add((new Vector3(v.Center.X, h + 3.4f, v.Center.Y),
-                        new Color(1.0f, 0.62f, 0.22f), 3.4f * night * flick, 28.0f, 40.0f));
+                    float flick = 0.94f + 0.08f * MathF.Sin(clockSec * 5.2f + v.Id * 1.9f);
+                    _fireScratch.Add((new Vector3(v.Center.X, h + 5.2f, v.Center.Y),
+                        new Color(1.0f, 0.44f, 0.08f), 2.9f * night * flick, 30.0f, 40.0f));
                 }
             }
         }
 
-        // 2. Fortress keeps, gatehouses & camps glow warmly at dusk/night.
+        // 2. Fortress keeps, gatehouses & camps glow warmly as soft pools at dusk/night.
         if (night > 0.12f && world.Fortresses != null)
         {
             foreach (var f in world.Fortresses.Fortresses)
             {
                 if (!cull.HasPoint(f.KeepPos)) continue;
                 float h = terrain != null ? terrain.GetHeight(f.KeepPos) : 0.0f;
-                float flick = 0.93f + 0.09f * MathF.Sin(clockSec * 6.4f + f.Id * 3.1f);
-                _fireScratch.Add((new Vector3(f.KeepPos.X, h + 4.8f, f.KeepPos.Y),
-                    new Color(1.0f, 0.58f, 0.18f), 4.2f * night * flick, 34.0f, 70.0f));
+                float flick = 0.94f + 0.07f * MathF.Sin(clockSec * 6.4f + f.Id * 3.1f);
+                _fireScratch.Add((new Vector3(f.KeepPos.X, h + 6.5f, f.KeepPos.Y),
+                    new Color(1.0f, 0.42f, 0.07f), 3.4f * night * flick, 36.0f, 70.0f));
                 foreach (int segId in f.WallSegmentIds)
                 {
                     var seg = world.Fortresses.WallSegments[segId];
                     if (seg.Kind == FortressSystem.KindGate && !seg.IsBreached && cull.HasPoint(seg.Center))
                     {
-                        _fireScratch.Add((new Vector3(seg.Center.X, seg.BaseHeight + seg.WallHeight + 1.8f, seg.Center.Y),
-                            new Color(1.0f, 0.56f, 0.18f), 3.4f * night * flick, 26.0f, 68.0f));
+                        _fireScratch.Add((new Vector3(seg.Center.X, seg.BaseHeight + seg.WallHeight + 2.8f, seg.Center.Y),
+                            new Color(1.0f, 0.42f, 0.07f), 2.8f * night * flick, 28.0f, 68.0f));
                         break;
                     }
                 }
             }
         }
 
-        // 3. Sleeping camps & player general personal torchlight at night.
+        // 3. Sleeping camps & player general personal torchlight as smooth halo pools at night.
         if (night > 0.15f)
         {
             foreach (var sq in world.Squads)
@@ -768,11 +775,11 @@ public partial class LightingProxy3D : Node2D
                 var c = world.GetSquadCentroid(sq.Id);
                 if (!cull.HasPoint(c)) continue;
                 float h = terrain != null ? terrain.GetHeight(c) : 0.0f;
-                float flick = 0.90f + 0.14f * MathF.Sin(clockSec * 7.8f + sq.Id * 1.7f);
-                _fireScratch.Add((new Vector3(c.X, h + 3.0f, c.Y),
-                    isCampFire ? new Color(1.0f, 0.52f, 0.16f) : new Color(1.0f, 0.64f, 0.24f),
-                    (isCampFire ? 3.8f : 2.9f) * night * flick,
-                    isCampFire ? 28.0f : 22.0f,
+                float flick = 0.92f + 0.10f * MathF.Sin(clockSec * 7.8f + sq.Id * 1.7f);
+                _fireScratch.Add((new Vector3(c.X, h + 4.8f, c.Y),
+                    isCampFire ? new Color(1.0f, 0.40f, 0.06f) : new Color(1.0f, 0.46f, 0.10f),
+                    (isCampFire ? 3.2f : 2.4f) * night * flick,
+                    isCampFire ? 30.0f : 24.0f,
                     isCampFire ? 65.0f : 55.0f));
             }
         }
@@ -812,5 +819,170 @@ public partial class LightingProxy3D : Node2D
             CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
         };
         parent.AddChild(node);
+    }
+
+    /// <summary>
+    /// Dual-slope pitched gable roof house proxy (ridge along local X) so opposite roof planes
+    /// catch sunlight &amp; cool shade naturally as the sun moves.
+    /// </summary>
+    private void AddPitchedHouseProxy(Node3D parent, Vector3 baseCenter, float lengthX, float wallH, float ridgeH, float widthZ, float rotY)
+    {
+        float hx = lengthX * 0.5f;
+        float hz = widthZ * 0.5f;
+        float topY = wallH + ridgeH;
+
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(_matteWhiteMat);
+
+        void Quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+        {
+            // Godot uses clockwise front-face winding, so outward normal is (c - a) x (b - a).
+            var n = (c - a).Cross(b - a).Normalized();
+            st.SetNormal(n);
+            st.AddVertex(a); st.AddVertex(b); st.AddVertex(c);
+            st.AddVertex(a); st.AddVertex(c); st.AddVertex(d);
+        }
+        void Tri(Vector3 a, Vector3 b, Vector3 c)
+        {
+            var n = (c - a).Cross(b - a).Normalized();
+            st.SetNormal(n);
+            st.AddVertex(a); st.AddVertex(b); st.AddVertex(c);
+        }
+
+        // Base & eave corners
+        Vector3 b00 = new(-hx, 0, -hz), b10 = new(hx, 0, -hz), b11 = new(hx, 0, hz), b01 = new(-hx, 0, hz);
+        Vector3 e00 = new(-hx, wallH, -hz), e10 = new(hx, wallH, -hz), e11 = new(hx, wallH, hz), e01 = new(-hx, wallH, hz);
+        Vector3 r0 = new(-hx, topY, 0), r1 = new(hx, topY, 0);
+
+        // 4 vertical walls (outward normals)
+        Quad(b00, b10, e10, e00); // -Z (North)
+        Quad(b11, b01, e01, e11); // +Z (South)
+        Quad(b10, b11, e11, e10); // +X (East)
+        Quad(b01, b00, e00, e01); // -X (West)
+
+        // Two pitched roof slopes (distinct upward-tilted normals!)
+        Quad(e00, e10, r1, r0);   // North slope (-Z, +Y)
+        Quad(r0, r1, e11, e01);   // South slope (+Z, +Y)
+
+        // Two gable end triangles
+        Tri(e10, e11, r1);
+        Tri(e01, e00, r0);
+
+        var node = new MeshInstance3D
+        {
+            Mesh = st.Commit(),
+            Position = baseCenter,
+            Rotation = new Vector3(0.0f, rotY, 0.0f),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+        };
+        parent.AddChild(node);
+    }
+
+    /// <summary>
+    /// Castle wall proxy with crenellated outer parapet merlons (垛口) merged into a single mesh.
+    /// </summary>
+    private void AddCrenellatedWallProxy(Node3D parent, FortressSystem.WallSegment seg, float baseY, float h)
+    {
+        float fullLen = seg.HalfLength * 2.0f;
+        float fullThick = seg.HalfThickness * 2.0f;
+
+        // Main wall curtain body
+        AddBoxProxy(parent, new Vector3(seg.Center.X, baseY + h * 0.5f, seg.Center.Y),
+            new Vector3(fullLen, h, fullThick), -seg.Angle);
+
+        // Outer parapet crenellations (merlons) along outward face
+        const float merlonPitch = 2.35f;
+        const float merlonW = 1.15f;
+        const float merlonH = 1.15f;
+        const float merlonThick = 0.72f;
+        int count = Math.Max(2, (int)MathF.Floor((fullLen - 0.6f) / merlonPitch));
+        var tangent = Vector2.FromAngle(seg.Angle);
+        var outEdge = seg.OutwardNormal * (seg.HalfThickness - merlonThick * 0.5f);
+
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(_matteWhiteMat);
+
+        for (int i = 0; i < count; i++)
+        {
+            float t = (i + 0.5f) / count - 0.5f;
+            float along = t * (fullLen - 0.8f);
+            var mp = seg.Center + tangent * along + outEdge;
+            AppendRotatedBox(st, new Vector3(mp.X, baseY + h + merlonH * 0.5f, mp.Y),
+                new Vector3(merlonW, merlonH, merlonThick), -seg.Angle);
+        }
+
+        parent.AddChild(new MeshInstance3D
+        {
+            Mesh = st.Commit(),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+        });
+    }
+
+    /// <summary>
+    /// Cylindrical corner tower with an 8-merlon battlement crown ring.
+    /// </summary>
+    private void AddCrenellatedTowerProxy(Node3D parent, Vector3 baseCenter, float r, float th)
+    {
+        var cyl = new CylinderMesh
+        {
+            TopRadius = r,
+            BottomRadius = r * 1.04f,
+            Height = th,
+            RadialSegments = 14,
+            Material = _matteWhiteMat,
+        };
+        parent.AddChild(new MeshInstance3D
+        {
+            Mesh = cyl,
+            Position = new Vector3(baseCenter.X, baseCenter.Y + th * 0.5f, baseCenter.Z),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+        });
+
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(_matteWhiteMat);
+        const int merlons = 8;
+        float rimR = MathF.Max(0.8f, r - 0.36f);
+        float mW = MathF.Max(0.85f, r * 0.38f);
+        const float mH = 1.05f;
+        const float mD = 0.68f;
+        for (int i = 0; i < merlons; i++)
+        {
+            float a = i * (MathF.Tau / merlons);
+            float cx = baseCenter.X + MathF.Cos(a) * rimR;
+            float cz = baseCenter.Z + MathF.Sin(a) * rimR;
+            AppendRotatedBox(st, new Vector3(cx, baseCenter.Y + th + mH * 0.5f, cz),
+                new Vector3(mD, mH, mW), -a);
+        }
+        parent.AddChild(new MeshInstance3D
+        {
+            Mesh = st.Commit(),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+        });
+    }
+
+    private static void AppendRotatedBox(SurfaceTool st, Vector3 center, Vector3 size, float rotY)
+    {
+        float hx = size.X * 0.5f, hy = size.Y * 0.5f, hz = size.Z * 0.5f;
+        var b = new Basis(Vector3.Up, rotY);
+        Vector3 P(float x, float y, float z) => center + b * new Vector3(x, y, z);
+
+        Vector3 v000 = P(-hx, -hy, -hz), v100 = P(hx, -hy, -hz), v101 = P(hx, -hy, hz), v001 = P(-hx, -hy, hz);
+        Vector3 v010 = P(-hx, hy, -hz), v110 = P(hx, hy, -hz), v111 = P(hx, hy, hz), v011 = P(-hx, hy, hz);
+
+        void Q(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3)
+        {
+            var n = (p2 - p0).Cross(p1 - p0).Normalized();
+            st.SetNormal(n);
+            st.AddVertex(p0); st.AddVertex(p1); st.AddVertex(p2);
+            st.AddVertex(p0); st.AddVertex(p2); st.AddVertex(p3);
+        }
+        Q(v010, v110, v111, v011); // +Y top
+        Q(v000, v100, v110, v010); // -Z
+        Q(v101, v001, v011, v111); // +Z
+        Q(v100, v101, v111, v110); // +X
+        Q(v001, v000, v010, v011); // -X
     }
 }

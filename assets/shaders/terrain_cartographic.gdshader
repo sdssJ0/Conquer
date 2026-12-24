@@ -256,11 +256,13 @@ vec3 paint_rock(vec3 paper, float lit, float incidence, float cast_occ, float h,
 	rock *= mix(vec3(1.0), glaze_shadow, pigment.z);
 
 	// Preserve the angle of faces turned away from the sun for deeper umber washes.
+	// When 3D-to-2D mountain lighting is active, soften legacy 2D umber contrast so real 3D slopes & AO lead naturally.
+	float active3d = clamp(battle_3d_lighting_active, 0.0, 1.0);
 	float core = smoothstep(0.24, 0.56, spur) * smoothstep(7.0, 14.0, h);
 	float tide = ((paper.z - 0.5) * 0.22 + wet.x * 0.12) * wash_breakup;
 	float depth = -incidence + 0.14 * cast_occ + tide;
 	float umber = 0.45 * smoothstep(-0.15, 0.18, depth) + 0.55 * smoothstep(0.12, 0.32, depth);
-	rock *= mix(vec3(1.0), vec3(0.67, 0.59, 0.61), core * umber * shadow_depth * pigment.z);
+	rock *= mix(vec3(1.0), vec3(0.67, 0.59, 0.61), core * umber * shadow_depth * mix(1.0, 0.46, active3d) * pigment.z);
 
 	// Warm the sunlit planes with restrained golden-parchment ridge highlights (no white blowout).
 	float sunny = smoothstep(0.46, 0.79, light_wash);
@@ -320,7 +322,8 @@ vec3 ink_planes(vec3 rock, vec2 grad, float slope, vec2 uv, vec2 size, vec2 wp,
 	// A wash of bounced skylight opens exposed lee slopes, not close gullies.
 	float sky = (1.0 - 0.82 * cleft) * (1.0 - shadow * 0.68);
 	vec3 glaze = rock * vec3(0.77, 0.85, 0.96) + vec3(0.015, 0.033, 0.052);
-	vec3 stone = mix(rock, glaze, dark * 0.86);
+	float active3d = clamp(battle_3d_lighting_active, 0.0, 1.0);
+	vec3 stone = mix(rock, glaze, dark * mix(0.86, 0.36, active3d));
 	stone += vec3(0.030, 0.040, 0.048) * dark * sky * (0.5 + 0.5 * normal_m.z);
 	stone *= 1.0 - cleft * (0.077 + dark * 0.12 + 0.052 * shadow);
 	float relief = smoothstep(0.06, 0.48, slope);

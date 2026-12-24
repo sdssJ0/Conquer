@@ -60,23 +60,27 @@ void fragment() {
 
 	float luma = dot(light_rgb, vec3(0.299, 0.587, 0.114));
 
-	// 1. Directional 3D shadow & back-slope watercolor cool glaze.
+	// 1. Detect smooth radial warm firelight pools (campfires, fortress torches, village hearths, raid fires) FIRST,
+	// so shadows inside warm fire halos naturally soften & dissolve instead of leaving harsh streaks!
+	float warm_ref = mix(light_rgb.b * 1.12, light_rgb.b * 0.90, night_factor);
+	float warmth = max(0.0, light_rgb.r - warm_ref) * smoothstep(0.05, 0.30, light_rgb.r);
+	float fire_pool = smoothstep(0.015, 0.36, warmth);
+	float fire_intensity = clamp(warmth * fire_boost * mix(0.75, 1.75, night_factor), 0.0, 1.25) * fog_allow;
+	float fire_shadow_fade = clamp(fire_pool * 0.84, 0.0, 0.84);
+
+	// 2. Directional 3D shadow, mountain 3D-to-2D valley/slope shading & watercolor cool glaze.
 	float shade_raw = clamp((neutral_lit - luma) / max(neutral_lit, 0.05), 0.0, 1.0);
-	// Slight pigment granulation inside shadow washes.
 	float shade = clamp(shade_raw * (0.94 + 0.12 * (grain_a + 0.5)), 0.0, 1.0);
-	float eff_shadow = shadow_strength * mix(1.0, 0.52, weather_soften) * fog_allow;
+	float eff_shadow = shadow_strength * mix(1.0, 0.52, weather_soften) * (1.0 - fire_shadow_fade) * fog_allow;
+	// Subtle watercolor warm-to-cool slope transition: shaded mountain faces lean cool slate-indigo/umber.
 	vec3 col = base * mix(vec3(1.0), shadow_pigment, shade * eff_shadow);
 
-	// 2. Sunlit slope / crown warm rice-paper highlight lift.
-	float sunlit = smoothstep(neutral_lit, neutral_lit + 0.24, luma) * (1.0 - night_factor * 0.72) * (1.0 - weather_soften * 0.75) * fog_allow;
-	col = mix(col, col * sun_pigment + vec3(0.028, 0.020, 0.006), sunlit * warm_lift);
+	// 3. Sunlit 3D mountain ridges, pitched roof sunlit slopes & crowns: warm rice-paper / ochre sunlight lift.
+	float sunlit = smoothstep(neutral_lit - 0.03, neutral_lit + 0.24, luma) * (1.0 - night_factor * 0.72) * (1.0 - weather_soften * 0.75) * fog_allow;
+	col = mix(col, col * sun_pigment + vec3(0.032, 0.023, 0.008), sunlit * warm_lift);
 
-	// 3. Warm 3D point lights (campfires, fortress torches, village hearths, raid fires).
-	// At night ambient/moonlight is cool blue (R < B), so any warm amber OmniLight3D pushes R > B cleanly.
-	float warm_ref = mix(light_rgb.b * 1.10, light_rgb.b * 0.88, night_factor);
-	float warmth = max(0.0, light_rgb.r - warm_ref) * smoothstep(0.05, 0.32, light_rgb.r);
-	float fire_intensity = clamp(warmth * fire_boost * mix(0.75, 1.85, night_factor), 0.0, 1.35) * fog_allow;
-	col += base * vec3(1.25, 0.74, 0.28) * fire_intensity + vec3(0.18, 0.095, 0.022) * fire_intensity;
+	// 4. Warm radial firelight pool glow on terrain, walls & surrounding troops.
+	col += base * vec3(1.18, 0.70, 0.26) * fire_intensity + vec3(0.16, 0.088, 0.020) * fire_intensity;
 
 	COLOR = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

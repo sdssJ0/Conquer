@@ -6,7 +6,10 @@ uniform float quad_width = 16.0;
 
 global uniform vec3 battle_light_dir;
 global uniform float battle_night_factor;
+global uniform float battle_3d_lighting_active;
 varying vec2 local_shadow;
+varying vec2 unit_axis_x;
+varying vec2 unit_axis_y;
 uniform bool spear_batch = false;
 uniform bool pigment_masks = false;
 varying vec2 pole_uv;
@@ -22,8 +25,10 @@ void vertex() {
 	instance_tint = COLOR;
 	float screen_width = quad_width * length((CANVAS_MATRIX * MODEL_MATRIX)[0].xy);
 	distant = 1.0 - smoothstep(6.0, 15.0, screen_width);
-    local_shadow = -vec2(dot(battle_light_dir.xy, normalize(MODEL_MATRIX[0].xy)),
-                         dot(battle_light_dir.xy, normalize(MODEL_MATRIX[1].xy))) * 0.095;
+	unit_axis_x = normalize(MODEL_MATRIX[0].xy);
+	unit_axis_y = normalize(MODEL_MATRIX[1].xy);
+    local_shadow = -vec2(dot(battle_light_dir.xy, unit_axis_x),
+                         dot(battle_light_dir.xy, unit_axis_y)) * 0.095;
 	world_m = MODEL_MATRIX[3].xy / pixels_per_meter;
 	// Exact 24-bit integer from EntityBuffers. Adding 0.5 would round odd values up.
 	uint packed_pose = uint(INSTANCE_CUSTOM.b);
@@ -145,6 +150,27 @@ void fragment() {
 		vec3 weapon = mix(wood, mix(walnut, steel, 1.0 - smoothstep(-aa, aa, blade + 0.023)), step(blade, shaft));
 		final_alpha += mask * (1.0 - final_alpha);
 		tint = mix(tint, weapon, mask / max(final_alpha, 0.001));
+	}
+	// Procedural 3D top-down normal shading (helmet dome + armor/horse relief catching sun/moonlight!)
+	if (battle_3d_lighting_active > 0.5 && coverage > 0.05) {
+		vec2 qn = (unit_uv - 0.5) * 2.15;
+		float r2 = dot(qn, qn);
+		float nz = sqrt(max(0.14, 1.0 - min(0.86, r2)));
+		// Subtle micro-relief from ink luminance slope so shield rims, helmets & horse backs pop cleanly.
+		float ink_lum = dot(ink.rgb, vec3(0.299, 0.587, 0.114));
+		vec2 bump = vec2(dFdx(ink_lum), dFdy(ink_lum)) * 2.2;
+		vec3 n_local = normalize(vec3(qn.x * 0.82 - bump.x, qn.y * 0.82 - bump.y, nz));
+		vec2 n_world_xy = unit_axis_x * n_local.x + unit_axis_y * n_local.y;
+		vec3 n_world = normalize(vec3(n_world_xy, n_local.z));
+		vec3 l_dir = normalize(vec3(battle_light_dir.xy, max(0.28, battle_light_dir.z)));
+		float ndotl = dot(n_world, l_dir);
+		// Warm sunlit highlight on helmet/shield/horse crest + cool slate wrap on shadow side
+		float lit_fac = smoothstep(-0.35, 0.85, ndotl);
+		vec3 shade_col = mix(vec3(0.72, 0.77, 0.88), vec3(1.13, 1.09, 1.01), lit_fac);
+		// Subtle directional armor/helmet specular glint
+		vec3 half_v = normalize(l_dir + vec3(0.0, 0.0, 1.0));
+		float spec = pow(max(dot(n_world, half_v), 0.0), 12.0) * (1.0 - battle_night_factor * 0.65) * (1.0 - distant * 0.7);
+		tint = tint * mix(vec3(1.0), shade_col, coverage * 0.82) + vec3(0.18, 0.16, 0.12) * spec * coverage;
 	}
     vec3 rim_light = instance_tint.r > instance_tint.b ? vec3(0.92, 0.44, 0.28) : vec3(0.38, 0.72, 0.96);
     tint = mix(tint, rim_light, battle_night_factor * coverage * (0.18 + 0.24 * rim + 0.32 * distant));
