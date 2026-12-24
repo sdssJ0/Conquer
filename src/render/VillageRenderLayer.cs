@@ -123,12 +123,13 @@ public partial class VillageRenderLayer : Node2D
                 }
             }
 
-            // 3. Timber & thatch pitched roof houses
+            // 3. Timber & thatch pitched roof houses (rendered in 3D when Option A Diorama is active unless razed)
+            if (!_external3DShadows || razed)
+            {
             foreach (var h in v.Houses)
             {
                 var hcPx = (v.Center + h.Offset) * Pxm;
                 var szPx = h.Size * Pxm;
-                // Soft drop shadow (suppressed when Plan A 3D lighting proxy casts real building shadows)
                 if (!_external3DShadows)
                     DrawRotatedRect(hcPx + new Vector2(2.6f, 3.2f), szPx, h.Angle, new Color(0.08f, 0.06f, 0.04f, 0.30f), Colors.Transparent, 0.0f);
 
@@ -137,7 +138,6 @@ public partial class VillageRenderLayer : Node2D
                 var roofLit = razed ? new Color("#483F36", 0.90f)
                     : (plundered ? new Color("#91775B", 0.92f) : new Color("#B49168", 0.95f));
 
-                // Two-slope pitched roof (upper & lower halves) + ink ridge beam
                 var right = new Vector2(MathF.Cos(h.Angle), MathF.Sin(h.Angle));
                 var down = new Vector2(-right.Y, right.X);
                 var halfW = right * (szPx.X * 0.5f);
@@ -154,32 +154,33 @@ public partial class VillageRenderLayer : Node2D
                 DrawPolyline(new[] { tl, tr, br, bl, tl }, new Color("#2E241C", 0.85f), 1.35f, true);
                 DrawLine(ml, mr, new Color("#3A2B1F", 0.92f), 1.7f, true);
             }
+            }
 
             // 4. Dedicated clickable Central Village Hall / Ancestral Hall (村公所/祠堂)
             var hallSz = new Vector2(5.6f, 4.0f) * Pxm;
-            if (!_external3DShadows)
-                DrawRotatedRect(cPx + new Vector2(3.2f, 3.8f), hallSz + new Vector2(6.0f, 6.0f), 0.0f, new Color(0.06f, 0.05f, 0.04f, 0.34f), Colors.Transparent, 0.0f);
-            // Stone plinth
-            DrawRotatedRect(cPx, hallSz + new Vector2(8.0f, 8.0f), 0.0f, razed ? new Color("#3A3530", 0.85f) : new Color("#A89E8B", 0.88f), new Color("#484036", 0.72f), 1.3f);
-            // Category-tinted hall roof so Grain / Pasture / Smithy / Hunter are recognizable at a glance
-            Color baseTop = v.Kind switch
-            {
-                VillageKind.Grain => new Color("#A88446", 0.96f),
-                VillageKind.Pasture => new Color("#4F7A5E", 0.96f),
-                VillageKind.Smithy => new Color("#5B5B66", 0.96f),
-                VillageKind.Hunter => new Color("#4C6652", 0.96f),
-                _ => new Color("#556A78", 0.96f),
-            };
-            Color baseBot = baseTop.Darkened(0.22f);
-            var hRoofTop = razed ? new Color("#3B3632", 0.94f) : (raid ? new Color("#7D443B", 0.96f) : baseTop);
-            var hRoofBot = razed ? new Color("#2D2926", 0.94f) : (raid ? new Color("#63332C", 0.96f) : baseBot);
             float hHw = hallSz.X * 0.5f, hHh = hallSz.Y * 0.5f;
-            DrawColoredPolygon(new[] { cPx + new Vector2(-hHw, -hHh), cPx + new Vector2(hHw, -hHh), cPx + new Vector2(hHw, 0), cPx + new Vector2(-hHw, 0) }, hRoofTop);
-            DrawColoredPolygon(new[] { cPx + new Vector2(-hHw, 0), cPx + new Vector2(hHw, 0), cPx + new Vector2(hHw, hHh), cPx + new Vector2(-hHw, hHh) }, hRoofBot);
-            DrawPolyline(new[] { cPx + new Vector2(-hHw, -hHh), cPx + new Vector2(hHw, -hHh), cPx + new Vector2(hHw, hHh), cPx + new Vector2(-hHw, hHh), cPx + new Vector2(-hHw, -hHh) },
-                new Color("#221C16", 0.92f), 1.6f, true);
-            // Crisp ivory ridge beam + warm doorway lantern
-            DrawLine(cPx + new Vector2(-hHw - 2.0f, 0.0f), cPx + new Vector2(hHw + 2.0f, 0.0f), new Color("#DFD5C0", 0.90f), 2.1f, true);
+            if (!_external3DShadows || razed)
+            {
+                if (!_external3DShadows)
+                    DrawRotatedRect(cPx + new Vector2(3.2f, 3.8f), hallSz + new Vector2(6.0f, 6.0f), 0.0f, new Color(0.06f, 0.05f, 0.04f, 0.34f), Colors.Transparent, 0.0f);
+                DrawRotatedRect(cPx, hallSz + new Vector2(8.0f, 8.0f), 0.0f, razed ? new Color("#3A3530", 0.85f) : new Color("#A89E8B", 0.88f), new Color("#484036", 0.72f), 1.3f);
+                Color baseTop = v.Kind switch
+                {
+                    VillageKind.Grain => new Color("#A88446", 0.96f),
+                    VillageKind.Pasture => new Color("#4F7A5E", 0.96f),
+                    VillageKind.Smithy => new Color("#5B5B66", 0.96f),
+                    VillageKind.Hunter => new Color("#4C6652", 0.96f),
+                    _ => new Color("#556A78", 0.96f),
+                };
+                Color baseBot = baseTop.Darkened(0.22f);
+                var hRoofTop = razed ? new Color("#3B3632", 0.94f) : (raid ? new Color("#7D443B", 0.96f) : baseTop);
+                var hRoofBot = razed ? new Color("#2D2926", 0.94f) : (raid ? new Color("#63332C", 0.96f) : baseBot);
+                DrawColoredPolygon(new[] { cPx + new Vector2(-hHw, -hHh), cPx + new Vector2(hHw, -hHh), cPx + new Vector2(hHw, 0), cPx + new Vector2(-hHw, 0) }, hRoofTop);
+                DrawColoredPolygon(new[] { cPx + new Vector2(-hHw, 0), cPx + new Vector2(hHw, 0), cPx + new Vector2(hHw, hHh), cPx + new Vector2(-hHw, hHh) }, hRoofBot);
+                DrawPolyline(new[] { cPx + new Vector2(-hHw, -hHh), cPx + new Vector2(hHw, -hHh), cPx + new Vector2(hHw, hHh), cPx + new Vector2(-hHw, hHh), cPx + new Vector2(-hHw, -hHh) },
+                    new Color("#221C16", 0.92f), 1.6f, true);
+                DrawLine(cPx + new Vector2(-hHw - 2.0f, 0.0f), cPx + new Vector2(hHw + 2.0f, 0.0f), new Color("#DFD5C0", 0.90f), 2.1f, true);
+            }
             if (!razed)
             {
                 // 4.5 Signature category landmark right beside the Village Hall

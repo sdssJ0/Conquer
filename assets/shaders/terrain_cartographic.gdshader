@@ -1083,6 +1083,92 @@ void fragment() {
 	if (debug_view > 0) {
 		COLOR = vec4(debug_relief(debug_view, h, normal, slope, ndl_raw, baked, base), 1.0);
 	} else {
+		if (battle_3d_lighting_active > 0.5) {
+			// --- DIORAMA MODE (Concept Art): Silence all watercolor washes, ink lines & stains ---
+			// Clean olive-meadow grass + warm buff sandstone rock base + warm dirt roads + clear miniature river.
+			// All 3D sculpted facets, terraced strata, cool cobalt shadows, warm ochre bounce & SSAO come from LightingProxy3D.
+			vec2 surface = texture(river_profile_tex, halo_uv).ba;
+			float courtyard_distance = surface.y;
+			float court = (1.0 - smoothstep(-1.3, 0.25, courtyard_distance)) * land_mask;
+			float exposed = (1.0 - court) * smoothstep(0.55, 3.2, river_sdf);
+
+			// 1. Clean olive-meadow base (matches concept art #8E984B ~ #78823C) + subtle micro-grass grain
+			float n_macro = paper_noise(paper_m, 34.0, vec2(2.3, 7.1));
+			float n_med = paper_noise(paper_m, 118.0, vec2(15.7, 4.9));
+			float n_micro = paper_noise(paper_m, 680.0, vec2(9.1, 21.3));
+			float n_fine = paper_noise(paper_m, 1650.0, vec2(33.4, 12.6));
+			vec3 grass_dark = mix(vec3(0.47, 0.52, 0.24), col_plain_wet * vec3(0.80, 0.84, 0.58), 0.30);
+			vec3 grass_mid = mix(vec3(0.58, 0.62, 0.31), col_plain_meadow * vec3(0.82, 0.86, 0.60), 0.28);
+			vec3 grass_dry = mix(vec3(0.70, 0.69, 0.38), col_plain_warm * vec3(0.88, 0.88, 0.64), 0.26);
+			vec3 meadow_col = mix(grass_dark, grass_mid, smoothstep(0.18, 0.78, n_macro * 0.70 + n_med * 0.30));
+			meadow_col = mix(meadow_col, grass_dry, smoothstep(0.52, 0.92, n_macro * 0.55 + (1.0 - n_med) * 0.45) * 0.48);
+			float forest_bed = smoothstep(forest_density_band.x, forest_density_band.y, surface.x) * (1.0 - smoothstep(0.16, 0.26, slope));
+			meadow_col = mix(meadow_col, vec3(0.46, 0.49, 0.25), forest_bed * 0.24);
+
+			// 2. Clean warm cream/buff sandstone rock albedo (matches 3D SyncTerrainMesh rockMask)
+			float slope_rock = smoothstep(0.18, 0.46, slope) * smoothstep(4.5, 8.8, h);
+			float peak_rock = smoothstep(13.5, 19.5, h) * 0.85;
+			float rock_mask = exposed * max(slope_rock, peak_rock);
+			vec3 rock_light = vec3(0.95, 0.86, 0.70);
+			vec3 rock_mid = vec3(0.86, 0.76, 0.58);
+			vec3 rock_band = mix(rock_mid, rock_light, smoothstep(0.22, 0.78, n_med * 0.6 + fract(h * 0.22) * 0.4));
+			col = mix(meadow_col, rock_band, rock_mask);
+
+			// Crisp miniature tactile micro-grain (sand/grass flock)
+			float grain_amp = mix(0.068, 0.042, rock_mask);
+			col *= 1.0 + ((n_micro - 0.5) * 0.75 + (n_fine - 0.5) * 0.55) * grain_amp;
+
+			// 3. Fortress courtyard compacted earth
+			col = mix(col, vec3(0.66, 0.58, 0.42), court * 0.65);
+
+			// 4. Warm dirt roads with natural feathered edges
+			if (road_enabled) {
+				float path = texture(road_field, (local_m * 2.0 + 1.0) / 130.0).r;
+				float d = (1.0 - path) * 3.0 + (n_med - 0.5) * 0.42 + (n_micro - 0.5) * 0.16;
+				float blur = max(0.34, pixel_m * 0.65);
+				float fill = 1.0 - smoothstep(1.16 - blur, 1.16 + blur, d);
+				float rim = 1.0 - smoothstep(1.56 - blur, 1.56 + blur, d);
+				float visible = road_opacity * smoothstep(-0.2, 1.2, river_sdf) * (1.0 - court * 0.5);
+				vec3 dirt_edge = vec3(0.55, 0.45, 0.30);
+				vec3 dirt_fill = vec3(0.69, 0.57, 0.40) * (0.95 + 0.10 * n_micro);
+				col = mix(col, dirt_edge, max(0.0, rim - fill) * visible * 0.55);
+				col = mix(col, dirt_fill, fill * visible * 0.88);
+			}
+
+			// 5. Winter snow support in Diorama mode (clings to flat meadow, lets rock facets breathe)
+			if (season_snow > 0.005) {
+				float snow_slope = 1.0 - smoothstep(0.35, 0.72, slope);
+				float snow_cov = season_snow * snow_slope * smoothstep(0.18, 0.72, n_macro * 0.65 + n_med * 0.35 + smoothstep(6.0, 16.0, h) * 0.22);
+				col = mix(col, vec3(0.92, 0.94, 0.96), snow_cov * 0.82);
+			}
+
+			// 6. Clean miniature river without heavy ink outline
+			vec2 water_wp = mod(paper_m, PAPER_PERIOD_M);
+			float sun_align = 0.0;
+			if (river_sdf < 4.0) {
+				vec2 s_uv = 1.0 / tex_size;
+				vec2 sdf_w = vec2(
+					textureLod(data_tex_a, halo_uv + vec2(s_uv.x, 0.0), 0.0).g - textureLod(data_tex_a, halo_uv - vec2(s_uv.x, 0.0), 0.0).g,
+					textureLod(data_tex_a, halo_uv + vec2(0.0, s_uv.y), 0.0).g - textureLod(data_tex_a, halo_uv - vec2(0.0, s_uv.y), 0.0).g
+				);
+				float sdf_w_len = length(sdf_w);
+				if (sdf_w_len > 1e-4) sun_align = dot(sdf_w / sdf_w_len, normalize(battle_light_dir.xy));
+			}
+			float sand_rim = (1.0 - smoothstep(0.65, 2.35, river_sdf)) * smoothstep(-0.3 * fw_r, 0.6 * fw_r, river_sdf);
+			col = mix(col, vec3(0.76, 0.68, 0.49), sand_rim * sand_visibility * 0.72);
+			if (water_mask > 0.001) {
+				vec2 profile = sample_bspline_4tap(river_profile_tex, halo_uv, tex_size).rg;
+				vec3 water_col = shade_river_water(water_wp, profile, river_sdf, fw_r, pixel_m, sun_align,
+					channel_depth, river_hw, flow_dir, sim_time, 0.0, river_direct_sun * (1.0 - battle_night_factor));
+				water_col *= water_season_tint;
+				if (season_snow > 0.35) {
+					float freeze_t = smoothstep(0.35, 0.60, season_snow);
+					water_col = mix(water_col, vec3(0.82, 0.89, 0.94), freeze_t * 0.74);
+				}
+				col = mix(col, water_col, water_mask);
+			}
+			COLOR = vec4(clamp(col, 0.0, 1.0), 1.0);
+		} else {
 		float spine = max(baked.g, baked.b * 0.65);
 		float aa = max(fwidth(spine), 0.015);
 		float fold = 0.0;
@@ -1180,5 +1266,6 @@ void fragment() {
 		}
 
 		COLOR = vec4(clamp(col * cloud, 0.0, 1.0), 1.0);
+		}
 	}
 }

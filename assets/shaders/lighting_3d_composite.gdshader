@@ -1,23 +1,23 @@
 shader_type canvas_item;
 render_mode blend_mix, unshaded;
 
-#include "res://assets/shaders/paper_noise.gdshaderinc"
+// Chromatic 3-temperature 3D Diorama Lighting Composite (AgX-calibrated + decoupled fire pools).
+// Preserves full 3D RGB light chroma (warm sunlit facets, cool cobalt cast shadows, warm ochre bounce,
+// tight SSAO crevices) without smearing crisp knife-cut rock facets.
 
 uniform sampler2D screen_tex : hint_screen_texture, filter_linear;
 uniform sampler2D light_proxy_tex : filter_linear, repeat_disable;
 uniform sampler2D fog_texture : filter_linear, repeat_disable;
 uniform vec4 fog_rect = vec4(0.0);
 
-uniform float shadow_strength : hint_range(0.0, 1.5) = 0.88;
-uniform float warm_lift : hint_range(0.0, 0.5) = 0.16;
-uniform float fire_boost : hint_range(0.0, 2.5) = 1.28;
-uniform float paper_softness : hint_range(0.0, 3.0) = 1.25;
-uniform float neutral_lit : hint_range(0.2, 1.0) = 0.72;
+uniform vec3 neutral_rgb = vec3(0.68, 0.67, 0.64);
+uniform float light_contrast : hint_range(0.5, 1.8) = 1.22;
 uniform float night_factor : hint_range(0.0, 1.0) = 0.0;
 uniform float weather_soften : hint_range(0.0, 1.0) = 0.0;
+uniform float fire_glow_boost : hint_range(0.0, 2.0) = 0.85;
 
-uniform vec3 shadow_pigment = vec3(0.46, 0.54, 0.70);
-uniform vec3 sun_pigment = vec3(1.07, 1.02, 0.92);
+uniform int fire_count = 0;
+uniform vec4 fire_pools[12]; // xy = world_m, z = radius_m, w = intensity
 
 varying vec2 world_m;
 
@@ -27,60 +27,48 @@ void vertex() {
 
 void fragment() {
 	vec3 base = texture(screen_tex, SCREEN_UV).rgb;
-	vec2 tex_px = 1.0 / max(vec2(textureSize(light_proxy_tex, 0)), vec2(1.0));
+	vec3 light_rgb = texture(light_proxy_tex, clamp(UV, vec2(0.0005), vec2(0.9995))).rgb;
 
-	// Watercolor organic edge jitter so 3D proxy shadow rims soften like wet pigment on paper.
-	vec2 paper_m = mod(world_m, 512.0);
-	float grain_a = paper_noise(paper_m, 920.0, vec2(4.1, 11.7)) - 0.5;
-	float grain_b = paper_noise(paper_m, 1740.0, vec2(19.3, 6.2)) - 0.5;
-	float rad = paper_softness * (1.0 + weather_soften * 0.9);
-	vec2 jitter = vec2(grain_a, grain_b) * tex_px * (0.85 * rad);
-
-	vec2 uv0 = clamp(UV + jitter, vec2(0.001), vec2(0.999));
-	vec2 d1 = vec2(tex_px.x, tex_px.y) * rad;
-	vec2 d2 = vec2(tex_px.x, -tex_px.y) * rad;
-
-	vec3 c0 = texture(light_proxy_tex, uv0).rgb;
-	vec3 c1 = texture(light_proxy_tex, clamp(uv0 + d1, vec2(0.001), vec2(0.999))).rgb;
-	vec3 c2 = texture(light_proxy_tex, clamp(uv0 - d1, vec2(0.001), vec2(0.999))).rgb;
-	vec3 c3 = texture(light_proxy_tex, clamp(uv0 + d2, vec2(0.001), vec2(0.999))).rgb;
-	vec3 c4 = texture(light_proxy_tex, clamp(uv0 - d2, vec2(0.001), vec2(0.999))).rgb;
-	vec3 light_rgb = c0 * 0.36 + (c1 + c2 + c3 + c4) * 0.16;
-
-	// Respect Fog of War: don't project unseen enemy shadows/torches through completely unexplored parchment.
+	// Respect Fog of War: keep completely unexplored parchment untouched.
 	float fog_allow = 1.0;
 	if (fog_rect.z > 0.0) {
 		vec2 fog_uv = (world_m - fog_rect.xy) / fog_rect.zw;
 		if (all(greaterThanEqual(fog_uv, vec2(0.0))) && all(lessThanEqual(fog_uv, vec2(1.0)))) {
 			vec2 f = texture(fog_texture, fog_uv).rg;
-			// Explored terrain still receives terrain/building light, unexplored parchment stays clean.
-			fog_allow = smoothstep(0.04, 0.28, max(f.r, f.g));
+			fog_allow = smoothstep(0.04, 0.26, max(f.r, f.g));
 		}
 	}
 
-	float luma = dot(light_rgb, vec3(0.299, 0.587, 0.114));
+	// Decoupled smooth radial firelight pools (campfires, fortress torches, village hearths, raid fires).
+	// Never confused with warm sunlit sandstone or warm ochre bounce light!
+	float fire_halo = 0.0;
+	for (int i = 0; i < 12; i++) {
+		if (i >= fire_count) break;
+		vec4 fp = fire_pools[i];
+		float dist = length(world_m - fp.xy);
+		float falloff = 1.0 - smoothstep(0.0, max(fp.z, 1.0), dist);
+		fire_halo += falloff * falloff * fp.w;
+	}
+	fire_halo = clamp(fire_halo, 0.0, 1.35) * fog_allow;
 
-	// 1. Detect smooth radial warm firelight pools (campfires, fortress torches, village hearths, raid fires) FIRST,
-	// so shadows inside warm fire halos naturally soften & dissolve instead of leaving harsh streaks!
-	float warm_ref = mix(light_rgb.b * 1.12, light_rgb.b * 0.90, night_factor);
-	float warmth = max(0.0, light_rgb.r - warm_ref) * smoothstep(0.05, 0.30, light_rgb.r);
-	float fire_pool = smoothstep(0.015, 0.36, warmth);
-	float fire_intensity = clamp(warmth * fire_boost * mix(0.75, 1.75, night_factor), 0.0, 1.25) * fog_allow;
-	float fire_shadow_fade = clamp(fire_pool * 0.84, 0.0, 0.84);
+	// Chromatic light ratio preserving 3D warm sunlight, cool cobalt cast shadows, warm ochre bounce & SSAO.
+	vec3 ratio = light_rgb / max(neutral_rgb, vec3(0.06));
+	// Gentle contrast shaping around 1.0 so sunlit rock ridges glow crisply and cobalt shadows stay rich.
+	ratio = pow(max(ratio, vec3(0.04)), vec3(light_contrast));
+	ratio = clamp(ratio, vec3(0.24, 0.28, 0.36), vec3(1.42, 1.38, 1.32));
 
-	// 2. Directional 3D shadow, mountain 3D-to-2D valley/slope shading & watercolor cool glaze.
-	float shade_raw = clamp((neutral_lit - luma) / max(neutral_lit, 0.05), 0.0, 1.0);
-	float shade = clamp(shade_raw * (0.94 + 0.12 * (grain_a + 0.5)), 0.0, 1.0);
-	float eff_shadow = shadow_strength * mix(1.0, 0.52, weather_soften) * (1.0 - fire_shadow_fade) * fog_allow;
-	// Subtle watercolor warm-to-cool slope transition: shaded mountain faces lean cool slate-indigo/umber.
-	vec3 col = base * mix(vec3(1.0), shadow_pigment, shade * eff_shadow);
+	// Inside campfire/torchlight pools, soften harsh directional shadow drop-off so pools feel warm & open.
+	float shadow_lift = clamp(fire_halo * 0.55, 0.0, 0.55);
+	ratio = mix(ratio, max(ratio, vec3(0.88, 0.78, 0.64)), shadow_lift);
 
-	// 3. Sunlit 3D mountain ridges, pitched roof sunlit slopes & crowns: warm rice-paper / ochre sunlight lift.
-	float sunlit = smoothstep(neutral_lit - 0.03, neutral_lit + 0.24, luma) * (1.0 - night_factor * 0.72) * (1.0 - weather_soften * 0.75) * fog_allow;
-	col = mix(col, col * sun_pigment + vec3(0.032, 0.023, 0.008), sunlit * warm_lift);
+	// Apply night cool atmospheric attenuation cleanly on top of 3D moonlight ratio.
+	vec3 night_mod = mix(vec3(1.0), vec3(0.62, 0.70, 0.88), night_factor * 0.72);
+	vec3 eff_ratio = mix(vec3(1.0), ratio * night_mod, fog_allow);
 
-	// 4. Warm radial firelight pool glow on terrain, walls & surrounding troops.
-	col += base * vec3(1.18, 0.70, 0.26) * fire_intensity + vec3(0.16, 0.088, 0.020) * fire_intensity;
+	vec3 col = base * eff_ratio;
+
+	// Warm glowing amber pool from campfires / castle torches / raided villages.
+	col += (base * vec3(0.95, 0.56, 0.20) + vec3(0.11, 0.055, 0.014)) * fire_halo * fire_glow_boost * mix(0.55, 1.15, night_factor);
 
 	COLOR = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

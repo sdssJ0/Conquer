@@ -38,6 +38,7 @@ public partial class ForestCanopyLayer : Node2D
     private Vector4 _hoverWindow;
     private bool _external3DShadows;
     public int TreeLayoutVersion { get; private set; }
+    public Vector4 HoverWindow => _hoverWindow;
     private readonly List<Vector4> _activeTrees = new(1024);
 
     public ForestCanopyLayer()
@@ -159,7 +160,7 @@ public partial class ForestCanopyLayer : Node2D
     {
         if (_external3DShadows == enabled) return;
         _external3DShadows = enabled;
-        if (_shade != null) _shade.Visible = _canopy != null && _canopy.Visible && !_external3DShadows;
+        SetActive(_activeTrees.Count > 0);
     }
 
     public void CopyVisibleTrees(List<Vector4> dest, int maxCount)
@@ -170,9 +171,10 @@ public partial class ForestCanopyLayer : Node2D
 
     private void SetActive(bool active)
     {
-        _buffer.RenderTargetUpdateMode = !active ? SubViewport.UpdateMode.Disabled : _paused ? SubViewport.UpdateMode.Once : SubViewport.UpdateMode.Always;
-        _canopy.Visible = active;
-        _shade.Visible = active && !_external3DShadows;
+        bool show2D = active && !_external3DShadows;
+        _buffer.RenderTargetUpdateMode = !show2D ? SubViewport.UpdateMode.Disabled : _paused ? SubViewport.UpdateMode.Once : SubViewport.UpdateMode.Always;
+        _canopy.Visible = show2D;
+        _shade.Visible = show2D;
     }
 
     private void AlignCanvas()
@@ -343,7 +345,7 @@ public partial class ForestCanopyLayer : Node2D
     public void SyncHover(BattleWorld world, InteractionState selection, Rect2 visibleArea)
     {
         var reveal = Vector4.Zero;
-        if (_canopy.Visible && world != null && selection != null && selection.HoveredSquadId >= 0)
+        if ((_canopy.Visible || (_external3DShadows && _activeTrees.Count > 0)) && world != null && selection != null && selection.HoveredSquadId >= 0)
         {
             var sq = world.GetSquad(selection.HoveredSquadId);
             if (sq != null && sq.Faction == 0)

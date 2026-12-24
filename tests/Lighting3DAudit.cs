@@ -108,15 +108,20 @@ public partial class Lighting3DAudit : SceneTree
                 case 175:
                     SaveFrame("lighting3d_infinite_dusk");
                     SaveRawProxy("lighting3d_raw_infinite");
-                    // Also inspect dramatic mountain ridges & valleys in 3D-to-2D shading!
+                    // Also inspect dramatic mountain ridges, forest balls & fortress in daytime Diorama sun (matching concept art!)
                     _game.Camera.FocusOnMeters(new Vector2(190.0f, 120.0f));
-                    _game.Camera.Zoom = Vector2.One * 0.36f;
+                    _game.Camera.Zoom = Vector2.One * 0.42f;
+                    _game.World.EnvClock.SetTimeOfDay(0.44f);
+                    _game.World.SyncEnvConditions();
+                    break;
+                case 245:
+                    SaveFrame("lighting3d_mountain_day");
+                    SaveRawProxy("lighting3d_raw_mountain");
                     _game.World.EnvClock.SetTimeOfDay(0.73f);
                     _game.World.SyncEnvConditions();
                     break;
-                case 205:
+                case 265:
                     SaveFrame("lighting3d_mountain_dusk");
-                    SaveRawProxy("lighting3d_raw_mountain");
                     GD.Print("LIGHTING3D AUDIT PASSED");
                     Quit(0);
                     return true;

@@ -77,6 +77,7 @@ public partial class StructureLayer : Node2D
             if (_external3DShadows == enabled) return;
             _external3DShadows = enabled;
             if (_wallShadow != null) _wallShadow.Visible = !enabled;
+            if (_wall != null) _wall.Visible = !enabled;
             QueueRedraw();
         }
 
@@ -98,6 +99,7 @@ public partial class StructureLayer : Node2D
                     _wallShadow = MakeWallPass(true);
                     _wallShadow.Visible = !_external3DShadows;
                     _wall = MakeWallPass(false);
+                    _wall.Visible = !_external3DShadows;
                 }
                 var nextState = new List<int>(f.WallSegmentIds.Count);
                 foreach (int id in f.WallSegmentIds)
@@ -199,6 +201,14 @@ public partial class StructureLayer : Node2D
             var f = FortRef;
             var fsys = FsysRef;
             const float pxm = RenderConstants.PixelsPerMeter;
+            if (_external3DShadows)
+            {
+                // In Option A Diorama Mode, 3D stone walls/battlements/ramps/roofs render in LightingProxy3D (Z=13).
+                // Keep only the subtle tactical Keep capture ring on the ground.
+                if (!f.IsCamp)
+                    DrawArc(f.KeepPos * pxm, f.KeepRadius * pxm, 0.0f, MathF.Tau, 48, new Color(1.0f, 0.96f, 0.86f, 0.30f), 1.4f, true);
+                return;
+            }
             if (f.Layout != null && !f.Layout.IsEmpty)
             {
                 DrawGenerated(f, fsys, pxm);

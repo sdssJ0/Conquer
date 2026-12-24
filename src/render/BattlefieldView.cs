@@ -82,6 +82,7 @@ public partial class BattlefieldView : Node2D
         ForestCanopy.SetExternal3DShadows(enabled);
         StructureLayer.SetExternal3DShadows(enabled);
         VillageLayer.SetExternal3DShadows(enabled);
+        RenderingServer.GlobalShaderParameterSet("cloud_shadow_strength", enabled ? 0.0f : 0.085f);
         _lastAtmoVersion = -1; // force atmosphere refresh
     }
 
@@ -150,6 +151,7 @@ public partial class BattlefieldView : Node2D
         if (Lighting3D != null)
         {
             Lighting3D.SetPaused(isPaused);
+            Lighting3D.SetHoverWindow(ForestCanopy.HoverWindow);
             Lighting3D.Sync(world, ForestCanopy, FogOfWarLayer, cameraCenterM, half, clock);
         }
         LastRenderSyncMs = (Time.GetTicksUsec() - viewStart) / 1000.0f;
