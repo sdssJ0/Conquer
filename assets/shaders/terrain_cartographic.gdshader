@@ -83,6 +83,7 @@ uniform vec3 water_season_tint = vec3(1.0, 1.0, 1.0);
 global uniform vec3 battle_atmo_tint;
 global uniform vec3 battle_atmo_shadow_tint;
 global uniform float battle_night_factor;
+global uniform float battle_3d_lighting_active;
 
 // --- 4. River bed, optical depth and surface flow ---
 group_uniforms Water;
@@ -367,6 +368,11 @@ vec3 shade_land_relief(vec3 base, vec3 wash, vec4 baked, float exposed, float sl
 		cast_occ = smoothstep(0.04, 0.84, mix(baked.r, pooled, 0.62));
 		cast_plain = smoothstep(0.0, 0.95, pooled) * (0.90 - 0.20 * battle_night_factor);
 	}
+	// When Plan A 3D lighting proxy is active, attenuate legacy fixed-NW baked cast shadows
+	// so mountains cast one unified rotating 3D shadow without double-shadow conflict.
+	float legacy_cast_scale = mix(1.0, 0.16, clamp(battle_3d_lighting_active, 0.0, 1.0));
+	cast_occ *= legacy_cast_scale;
+	cast_plain *= legacy_cast_scale;
 	float lit = max(incidence, 0.0) * mix(1.0, cast_retain_ratio, cast_occ);
 	vec3 rock = paint_rock(paper, lit, incidence, cast_occ, h, baked.a, spine, aa, fold, wet, slope, grad, paper_m, halo_uv, tex_size, pixel_m);
 	if (ink_water_enabled && baked.a > 0.08 && exposed > 0.0) {

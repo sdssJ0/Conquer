@@ -131,6 +131,8 @@ public partial class Main : Node2D
         Hud.CycleTimeRequested += OnCycleTimePhase;
         Hud.CycleSeasonRequested += OnCycleSeason;
         Hud.CycleWeatherRequested += OnCycleWeather;
+        Hud.ToggleLighting3DRequested += OnToggleLighting3D;
+        Hud.SetLighting3DButtonState(BattlefieldView.Lighting3DEnabled);
         Hud.MinimapFocusRequested += pos => Camera.FocusOnMeters(pos);
         Hud.MinimapMoveRequested += OnMinimapMoveRequested;
         Hud.EventDialogOpened += OnEventDialogOpened;
@@ -239,6 +241,11 @@ public partial class Main : Node2D
             {
                 SetInkWater(!InkWaterEnabled);
                 GD.Print("F6: ", InkWaterEnabled ? "山水增强" : "原版画面");
+                GetViewport().SetInputAsHandled();
+            }
+            else if (kev.Keycode == Key.F10 && Hud.Visible)
+            {
+                OnToggleLighting3D();
                 GetViewport().SetInputAsHandled();
             }
             else if (kev.Keycode == Key.F8)
@@ -415,6 +422,15 @@ public partial class Main : Node2D
         if (World?.EnvClock == null) return;
         World.EnvClock.CycleWeather();
         World.SyncEnvConditions();
+    }
+
+    private void OnToggleLighting3D()
+    {
+        if (BattlefieldView == null) return;
+        bool next = !BattlefieldView.Lighting3DEnabled;
+        BattlefieldView.SetLighting3DEnabled(next);
+        Hud?.SetLighting3DButtonState(next);
+        Hud?.ShowRosterNotice(World, next ? "3D 光影代理已开启（方案 A）[F10]" : "已切换回旧版 2D 阴影 [F10]");
     }
 
     private void OnMinimapMoveRequested(Vector2 worldPos)

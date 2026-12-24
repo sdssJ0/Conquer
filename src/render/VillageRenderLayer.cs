@@ -17,6 +17,14 @@ public partial class VillageRenderLayer : Node2D
     private float _zoom = 1.0f;
     private int _lastKey;
     private bool _wasDrawing;
+    private bool _external3DShadows;
+
+    public void SetExternal3DShadows(bool enabled)
+    {
+        if (_external3DShadows == enabled) return;
+        _external3DShadows = enabled;
+        QueueRedraw();
+    }
 
     public VillageRenderLayer()
     {
@@ -120,8 +128,9 @@ public partial class VillageRenderLayer : Node2D
             {
                 var hcPx = (v.Center + h.Offset) * Pxm;
                 var szPx = h.Size * Pxm;
-                // Soft drop shadow
-                DrawRotatedRect(hcPx + new Vector2(2.6f, 3.2f), szPx, h.Angle, new Color(0.08f, 0.06f, 0.04f, 0.30f), Colors.Transparent, 0.0f);
+                // Soft drop shadow (suppressed when Plan A 3D lighting proxy casts real building shadows)
+                if (!_external3DShadows)
+                    DrawRotatedRect(hcPx + new Vector2(2.6f, 3.2f), szPx, h.Angle, new Color(0.08f, 0.06f, 0.04f, 0.30f), Colors.Transparent, 0.0f);
 
                 var roofBase = razed ? new Color("#38312B", 0.92f)
                     : (plundered ? new Color("#7E664B", 0.94f) : new Color("#9C7B56", 0.96f));
@@ -148,7 +157,8 @@ public partial class VillageRenderLayer : Node2D
 
             // 4. Dedicated clickable Central Village Hall / Ancestral Hall (村公所/祠堂)
             var hallSz = new Vector2(5.6f, 4.0f) * Pxm;
-            DrawRotatedRect(cPx + new Vector2(3.2f, 3.8f), hallSz + new Vector2(6.0f, 6.0f), 0.0f, new Color(0.06f, 0.05f, 0.04f, 0.34f), Colors.Transparent, 0.0f);
+            if (!_external3DShadows)
+                DrawRotatedRect(cPx + new Vector2(3.2f, 3.8f), hallSz + new Vector2(6.0f, 6.0f), 0.0f, new Color(0.06f, 0.05f, 0.04f, 0.34f), Colors.Transparent, 0.0f);
             // Stone plinth
             DrawRotatedRect(cPx, hallSz + new Vector2(8.0f, 8.0f), 0.0f, razed ? new Color("#3A3530", 0.85f) : new Color("#A89E8B", 0.88f), new Color("#484036", 0.72f), 1.3f);
             // Category-tinted hall roof so Grain / Pasture / Smithy / Hunter are recognizable at a glance

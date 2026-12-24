@@ -23,6 +23,8 @@ public partial class HudOverlay : CanvasLayer
     public event Action CycleTimeRequested;
     public event Action CycleSeasonRequested;
     public event Action CycleWeatherRequested;
+    public event Action ToggleLighting3DRequested;
+    private Button _btnLighting3D;
     public event Action<Vector2> MinimapFocusRequested;
     public event Action<Vector2> MinimapMoveRequested;
     public event Action EventDialogOpened;
@@ -1263,10 +1265,19 @@ public partial class HudOverlay : CanvasLayer
         var btnTime = MakeClockBtn("昼夜", () => CycleTimeRequested?.Invoke());
         var btnSeason = MakeClockBtn("季节", () => CycleSeasonRequested?.Invoke());
         var btnWeather = MakeClockBtn("天气", () => CycleWeatherRequested?.Invoke());
+        _btnLighting3D = MakeClockBtn("3D光影:开", () => ToggleLighting3DRequested?.Invoke());
+        _btnLighting3D.CustomMinimumSize = new Vector2(78.0f, 32.0f);
 
         RegisterHint(btnTime, "切换昼夜（测试）", "依次切换：晨 → 昼 → 暮 → 夜（夜晚视野缩减至 58%）。");
         RegisterHint(btnSeason, "切换季节（测试）", "依次切换：春 → 夏 → 秋（落叶）→ 冬（飘雪、行军减速、河流结冰可直穿）。");
         RegisterHint(btnWeather, "切换天气（测试）", "依次切换：晴 → 雨（视野与行军略降）→ 雾（视野缩减 30%）。");
+        RegisterHint(_btnLighting3D, "切换 3D 光影代理 [F10]", "开关方案 A：后台正交 3D 简模实时计算地形/城池/树冠/士兵软阴影与夜间火把光，再水彩合成回 2D。");
+    }
+
+    public void SetLighting3DButtonState(bool enabled)
+    {
+        if (_btnLighting3D != null)
+            _btnLighting3D.Text = enabled ? "3D光影:开" : "3D光影:关";
     }
 
     private void CreateTooltip()

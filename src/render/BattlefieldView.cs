@@ -27,6 +27,8 @@ public partial class BattlefieldView : Node2D
     public EntityBatchLayer EntityBatchLayer { get; private set; }
     public InteractionOverlay InteractionOverlay { get; private set; }
     public WeatherFxLayer WeatherFx { get; private set; }
+    public LightingProxy3D Lighting3D { get; private set; }
+    public bool Lighting3DEnabled => Lighting3D != null && Lighting3D.Enabled;
 
     public float LastRenderSyncMs { get; private set; }
     public float LastTerrainSyncMs { get; private set; }
@@ -69,6 +71,18 @@ public partial class BattlefieldView : Node2D
         FormationUnderlay = new FormationUnderlay(); AddChild(FormationUnderlay);
         InteractionOverlay = new InteractionOverlay(); AddChild(InteractionOverlay);
         WeatherFx = new WeatherFxLayer(); AddChild(WeatherFx);
+        Lighting3D = new LightingProxy3D(); AddChild(Lighting3D);
+        SetLighting3DEnabled(true);
+    }
+
+    public void SetLighting3DEnabled(bool enabled)
+    {
+        EnsureInitialized();
+        Lighting3D.SetEnabled(enabled);
+        ForestCanopy.SetExternal3DShadows(enabled);
+        StructureLayer.SetExternal3DShadows(enabled);
+        VillageLayer.SetExternal3DShadows(enabled);
+        _lastAtmoVersion = -1; // force atmosphere refresh
     }
 
     public void Sync(
@@ -133,6 +147,11 @@ public partial class BattlefieldView : Node2D
 
         InteractionOverlay.Sync(interactionState, world, cameraCenterM, cameraZoom);
         WeatherFx?.Sync(world, clock, cameraCenterM, isPaused);
+        if (Lighting3D != null)
+        {
+            Lighting3D.SetPaused(isPaused);
+            Lighting3D.Sync(world, ForestCanopy, FogOfWarLayer, cameraCenterM, half, clock);
+        }
         LastRenderSyncMs = (Time.GetTicksUsec() - viewStart) / 1000.0f;
 
         if (world != null)
@@ -140,6 +159,7 @@ public partial class BattlefieldView : Node2D
             world.PerfStats["terrain_redraw_ms"] = LastTerrainSyncMs;
             world.PerfStats["structure_redraw_ms"] = LastStructureSyncMs;
             world.PerfStats["entity_batch_ms"] = batchMs;
+            world.PerfStats["lighting3d_ms"] = Lighting3D?.LastSyncMs ?? 0.0f;
             world.PerfStats["fog_ms"] = (canopyStart - fogStart) * 0.001f;
             world.PerfStats["canopy_ms"] = (tacticalStart - canopyStart) * 0.001f;
             world.PerfStats["tactical_ms"] = (t0 - tacticalStart) * 0.001f;
@@ -176,6 +196,7 @@ public partial class BattlefieldView : Node2D
         ForestCanopy.SetAtmosphere(st.TreeTint, st.Autumn, st.TreeSnow, st.AtmoTint);
 
         ForestCanopy.SetLightDirection(st.LightDir);
+        Lighting3D?.SyncAtmosphere(st, (WorldClock.Weather)world.EnvClock.WeatherState);
         RenderingServer.GlobalShaderParameterSet("battle_building_tint", new Vector3(st.WorldMod.R, st.WorldMod.G, st.WorldMod.B));
         // Alpha bits hold actor state. Keep faction colours distinct under moonlight.
         EntityBatchLayer.Modulate = st.WorldMod.Lerp(Colors.White, 0.84f * st.NightFactor);

@@ -546,8 +546,13 @@ public partial class CsRegressionRunner : SceneTree
         w.Step(BattleWorld.FixedDt);
         view.Sync(w, new InteractionState(), new InteractionState(), Vector2.Zero, new Vector2(80, 60), 1.0f, false, true, w.SimTime);
         bool ok = Assert(view.EntityBatchLayer.GetTotalVisibleSoldiers() > 0, "EntityBatchLayer uploaded visible soldiers");
+        ok &= Assert(view.Lighting3D != null && view.Lighting3DEnabled && view.Lighting3D.ActiveSoldierProxies > 0,
+            $"LightingProxy3D synced active soldier proxies ({view.Lighting3D?.ActiveSoldierProxies ?? 0})");
+        view.SetLighting3DEnabled(false);
+        ok &= Assert(!view.Lighting3DEnabled, "LightingProxy3D toggles off cleanly");
+        view.SetLighting3DEnabled(true);
         view.QueueFree();
-        if (ok) GD.Print($"PASS: BattlefieldView headless sync ({view.EntityBatchLayer.GetTotalVisibleSoldiers()} visible soldiers)");
+        if (ok) GD.Print($"PASS: BattlefieldView headless sync ({view.EntityBatchLayer.GetTotalVisibleSoldiers()} visible soldiers, {view.Lighting3D.ActiveSoldierProxies} 3D lighting proxies)");
         return ok;
     }
 

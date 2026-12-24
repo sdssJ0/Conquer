@@ -24,8 +24,16 @@ public partial class StructureLayer : Node2D
     public int VisibleFortressCount { get; private set; }
 
     private BattleWorld _world;
+    private bool _external3DShadows;
     private readonly Dictionary<int, FortressVisualNode> _fortNodes = new();
     private readonly List<int> _staleIds = new();
+
+    public void SetExternal3DShadows(bool enabled)
+    {
+        if (_external3DShadows == enabled) return;
+        _external3DShadows = enabled;
+        foreach (var fn in _fortNodes.Values) fn.SetExternal3DShadows(enabled);
+    }
 
     private static Shader WallShader => _wallShader ??= ResourceLoader.Load<Shader>("res://fortress/shaders/fortress_wall.gdshader");
     private static Shader CloudShader => _cloudShader ??= ResourceLoader.Load<Shader>("res://assets/shaders/structure_cloud.gdshader");
@@ -61,7 +69,16 @@ public partial class StructureLayer : Node2D
         public FortressSystem FsysRef;
         private MeshInstance2D _wall;
         private MeshInstance2D _wallShadow;
+        private bool _external3DShadows;
         private readonly List<int> _wallState = new();
+
+        public void SetExternal3DShadows(bool enabled)
+        {
+            if (_external3DShadows == enabled) return;
+            _external3DShadows = enabled;
+            if (_wallShadow != null) _wallShadow.Visible = !enabled;
+            QueueRedraw();
+        }
 
         public FortressVisualNode()
         {
@@ -79,6 +96,7 @@ public partial class StructureLayer : Node2D
                 if (_wall == null)
                 {
                     _wallShadow = MakeWallPass(true);
+                    _wallShadow.Visible = !_external3DShadows;
                     _wall = MakeWallPass(false);
                 }
                 var nextState = new List<int>(f.WallSegmentIds.Count);
@@ -204,11 +222,14 @@ public partial class StructureLayer : Node2D
             DrawKeepBase(f, pxm, texKeep, texShield);
             if (f.IsCamp) return;
 
-            foreach (int segId in f.WallSegmentIds)
+            if (!_external3DShadows)
             {
-                var seg = fsys.WallSegments[segId];
-                if (!seg.IsBreached)
-                    DrawColoredPolygon(ScaleOffsetPoly(seg.GetCornersWorld(), pxm, ShadowOffsetPx), RenderConstants.ColorWallShadow);
+                foreach (int segId in f.WallSegmentIds)
+                {
+                    var seg = fsys.WallSegments[segId];
+                    if (!seg.IsBreached)
+                        DrawColoredPolygon(ScaleOffsetPoly(seg.GetCornersWorld(), pxm, ShadowOffsetPx), RenderConstants.ColorWallShadow);
+                }
             }
             foreach (int rId in f.RampIds)
             {
@@ -273,7 +294,8 @@ public partial class StructureLayer : Node2D
                 {
                     var size = Vector2.One * seg.HalfLength * MathF.Sqrt(8.0f) * pxm;
                     var p = seg.Center * pxm;
-                    DrawCircle(p + new Vector2(0.55f, 0.65f) * pxm, size.X * 0.45f, RenderConstants.ColorWallShadow);
+                    if (!_external3DShadows)
+                        DrawCircle(p + new Vector2(0.55f, 0.65f) * pxm, size.X * 0.45f, RenderConstants.ColorWallShadow);
                     DrawTexturedBox(p, 0.0f, size, FortressKit.GetModule(seg.IsHeavyTower ? 1 : 0));
                 }
             }
@@ -504,6 +526,7 @@ public partial class StructureLayer : Node2D
             if (!_fortNodes.TryGetValue(f.Id, out var fnode))
             {
                 fnode = new FortressVisualNode { Name = $"Fortress_{f.Id}" };
+                fnode.SetExternal3DShadows(_external3DShadows);
                 AddChild(fnode);
                 _fortNodes[f.Id] = fnode;
             }

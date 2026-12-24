@@ -36,6 +36,9 @@ public partial class ForestCanopyLayer : Node2D
     private ForestDistribution _distribution;
     private Vector4 _fogCoverage;
     private Vector4 _hoverWindow;
+    private bool _external3DShadows;
+    public int TreeLayoutVersion { get; private set; }
+    private readonly List<Vector4> _activeTrees = new(1024);
 
     public ForestCanopyLayer()
     {
@@ -152,11 +155,24 @@ public partial class ForestCanopyLayer : Node2D
         if (_canopy.Visible) SetActive(true);
     }
 
+    public void SetExternal3DShadows(bool enabled)
+    {
+        if (_external3DShadows == enabled) return;
+        _external3DShadows = enabled;
+        if (_shade != null) _shade.Visible = _canopy != null && _canopy.Visible && !_external3DShadows;
+    }
+
+    public void CopyVisibleTrees(List<Vector4> dest, int maxCount)
+    {
+        int n = Math.Min(_activeTrees.Count, maxCount);
+        for (int i = 0; i < n; i++) dest.Add(_activeTrees[i]);
+    }
+
     private void SetActive(bool active)
     {
         _buffer.RenderTargetUpdateMode = !active ? SubViewport.UpdateMode.Disabled : _paused ? SubViewport.UpdateMode.Once : SubViewport.UpdateMode.Always;
         _canopy.Visible = active;
-        _shade.Visible = active;
+        _shade.Visible = active && !_external3DShadows;
     }
 
     private void AlignCanvas()
@@ -266,6 +282,8 @@ public partial class ForestCanopyLayer : Node2D
         var count = new int[Variants];
         if (appendOnly)
             for (int i = 0; i < Variants; i++) count[i] = _canopies[i].Multimesh.VisibleInstanceCount;
+        else
+            _activeTrees.Clear();
 
         foreach (var key in keys)
         {
@@ -282,6 +300,7 @@ public partial class ForestCanopyLayer : Node2D
             {
                 var tree = chunkTrees[ti];
                 if (node != null && node.OnRoad(new Vector2(tree.X, tree.Y), 1.4f + tree.Z * 0.65f)) continue;
+                _activeTrees.Add(tree);
                 int style = (int)tree.W;
                 int variant = (style & 3) + (((style >> 20) & 1) * 4);
                 if (count[variant] < CapacityPerVariant)
@@ -291,6 +310,7 @@ public partial class ForestCanopyLayer : Node2D
                 }
             }
         }
+        TreeLayoutVersion++;
         int total = 0;
         for (int i = 0; i < Variants; i++)
         {
@@ -364,6 +384,8 @@ public partial class ForestCanopyLayer : Node2D
     private void ClearChunks()
     {
         _visibleChunks.Clear();
+        _activeTrees.Clear();
+        TreeLayoutVersion++;
         _layout.Clear();
         _loadedCount = -1;
         foreach (var batch in _canopies) batch.Multimesh.VisibleInstanceCount = 0;
