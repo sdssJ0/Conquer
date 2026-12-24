@@ -68,3 +68,7 @@ battle_building_tint={
 "type": "vec3",
 "value": Vector3(1, 1, 1)
 }
+battle_3d_lighting_active={
+"type": "float",
+"value": 0.0
+}
