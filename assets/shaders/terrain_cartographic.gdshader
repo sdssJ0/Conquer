@@ -1117,17 +1117,18 @@ void fragment() {
 			float talus_ring = smoothstep(0.05, 0.24, rock_raw) * (1.0 - rock_mask);
 			meadow_col = mix(meadow_col, vec3(0.54, 0.48, 0.31), talus_ring * 0.65);
 
-			// Tilted sedimentary color layers (cream buff, golden sandstone, warm ochre-tan seams)
+			// Tilted sedimentary color layers (cream buff, golden sandstone, warm ochre-tan seams) with fwidth AA
 			float s_warp = sin(wp_exact.x * 0.052 + wp_exact.y * 0.031) * 1.15 + cos(wp_exact.x * 0.027 - wp_exact.y * 0.061) * 0.85;
 			float s_tilt = wp_exact.x * 0.040 - wp_exact.y * 0.024;
 			float strata_p = (h + s_tilt + s_warp) / 2.55;
 			float strata_f = fract(strata_p);
+			float strata_aa = 1.0 - smoothstep(0.28, 0.65, fwidth(strata_p));
 			float layer_id = fract(floor(strata_p) * 0.37);
 			vec3 rock_cream = vec3(0.91, 0.80, 0.60);
 			vec3 rock_gold = vec3(0.81, 0.67, 0.46);
 			vec3 rock_ochre = vec3(0.69, 0.54, 0.36);
-			vec3 rock_band = mix(rock_gold, rock_cream, smoothstep(0.15, 0.78, layer_id * 0.65 + (1.0 - strata_f) * 0.35));
-			rock_band = mix(rock_band, rock_ochre, smoothstep(0.58, 0.95, strata_f) * 0.48);
+			vec3 rock_band = mix(rock_gold, rock_cream, smoothstep(0.15, 0.78, layer_id * 0.65 + (1.0 - strata_f) * 0.35 * strata_aa));
+			rock_band = mix(rock_band, rock_ochre, smoothstep(0.58, 0.95, strata_f) * 0.44 * strata_aa);
 			col = mix(meadow_col, rock_band, rock_mask);
 
 			// Crisp miniature tactile micro-grain (sand/grass flock)

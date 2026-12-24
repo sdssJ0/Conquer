@@ -21,8 +21,8 @@ public partial class LightingProxy3D : Node2D
 {
     private const float Pxm = RenderConstants.PixelsPerMeter;
     private const float TerrainMarginM = 52.0f;
-    private const float TerrainStepM = 1.5f;
-    private const float TerrainRebuildShiftM = 14.0f;
+    private const float TerrainStepM = 2.0f;
+    private const float TerrainRebuildShiftM = 16.0f;
     private const int MaxTreeProxies = 4096;
     private const int MaxSoldierProxies = 10000;
     private const int FireLightPoolSize = 12;
@@ -96,11 +96,14 @@ public partial class LightingProxy3D : Node2D
     private float _terrainMaxY = 24.0f;
     private bool _paused;
 
-    // Zero-GC reusable terrain mesh buffers (reallocated only when grid resolution bucket changes)
+    // Zero-GC reusable terrain mesh buffers & single-channel RF heightmap texture for C² B-Spline shader sampling
     private int _bufGridN;
     private Vector3[] _verts = Array.Empty<Vector3>();
     private Vector3[] _norms = Array.Empty<Vector3>();
     private float[] _heights = Array.Empty<float>();
+    private byte[] _heightBytes = Array.Empty<byte>();
+    private Image _heightImg;
+    private ImageTexture _heightTex;
     private float[] _rockMasks = Array.Empty<float>();
     private Color[] _colors = Array.Empty<Color>();
     private int[] _indices = Array.Empty<int>();
@@ -683,6 +686,9 @@ public partial class LightingProxy3D : Node2D
         _verts = new Vector3[vCount];
         _norms = new Vector3[vCount];
         _heights = new float[vCount];
+        _heightBytes = new byte[vCount * sizeof(float)];
+        _heightImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rf);
+        _heightTex = ImageTexture.CreateFromImage(_heightImg);
         _rockMasks = new float[vCount];
         _colors = new Color[vCount];
         _indices = new int[qCount * 6];
@@ -714,6 +720,7 @@ public partial class LightingProxy3D : Node2D
             var plane = new PlaneMesh { Size = new Vector2(s, s), SubdivideWidth = 1, SubdivideDepth = 1 };
             _terrainMesh.Mesh = plane;
             _terrainMesh.Position = new Vector3(centerM.X, 0.0f, centerM.Y);
+            _terrainMat?.SetShaderParameter("use_bspline_height", false);
             return;
         }
 
@@ -731,18 +738,18 @@ public partial class LightingProxy3D : Node2D
                 _villageCenters.Add(v.Center);
         }
 
-        // High-resolution 1.5m mesh (2.5m when zoomed far out), ZERO noisy per-vertex XZ jitter ->
-        // eliminates sawtooth ▲▼ triangle shadow artifacts while 3D Voronoi rock planes sculpt crisp facets per-pixel!
-        float step = neededHalf > 145.0f ? 2.5f : TerrainStepM;
+        // Align strictly to native 2.0m TerrainField lattice (3.0m far out) with PURE SMOOTH vertex heights!
+        // Eliminates 100% of ┐└┐└ grid sawtooth cast shadows; C² Cubic B-Spline height texture in the shader
+        // carves mathematically smooth geological contour benches & risers per pixel!
+        float step = neededHalf > 165.0f ? 3.0f : TerrainStepM;
         int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / step);
         int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / step);
-        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 192);
+        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 176);
         int rows = cols;
 
         EnsureTerrainBuffers(cols);
 
         float maxY = 4.0f;
-        const float strataStep = 2.55f;
         int vi = 0;
 
         for (int rz = 0; rz < rows; rz++)
@@ -785,35 +792,29 @@ public partial class LightingProxy3D : Node2D
                     }
                 }
 
-                // Smooth 3D geometric step relief (±0.48m) so cast shadow silhouettes stay silky-clean without
-                // grid stair-stepping, while per-pixel Voronoi planes & analytic strata carve razor-sharp ledges!
-                float visualY = h;
-                float fracP = 0.0f;
-                if (rockMask > 0.001f)
-                {
-                    float warp = MathF.Sin(wx * 0.052f + wz * 0.031f) * 1.15f
-                        + MathF.Cos(wx * 0.027f - wz * 0.061f) * 0.85f;
-                    float tilt = wx * 0.040f - wz * 0.024f;
-                    float phase = (h + tilt + warp) / strataStep;
-                    float floorP = MathF.Floor(phase);
-                    fracP = phase - floorP;
-                    float stair = SmoothStep(0.18f, 0.85f, fracP);
-                    stair = stair * stair * (3.0f - 2.0f * stair);
-                    float hTerraced = (floorP + stair) * strataStep - tilt - warp;
-                    float deltaH = Math.Clamp(hTerraced - h, -0.48f, 0.48f);
-                    visualY = h + deltaH * rockMask;
-                }
-
-                if (visualY > maxY) maxY = visualY;
-                _heights[vi] = visualY;
+                if (h > maxY) maxY = h;
+                _heights[vi] = h;
                 _rockMasks[vi] = rockMask;
-                _verts[vi] = new Vector3(wx, visualY, wz);
+                _verts[vi] = new Vector3(wx, h, wz);
                 _norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
-                _colors[vi] = new Color(rockMask, 0.5f, 0.96f, fracP);
+                _colors[vi] = new Color(rockMask, 0.5f, 0.96f, 0.0f);
                 vi++;
             }
         }
         _terrainMaxY = maxY;
+
+        // Upload zero-GC RF heightmap texture to proxy_terrain_diorama.gdshader for C² Cubic B-Spline contours!
+        Buffer.BlockCopy(_heights, 0, _heightBytes, 0, _heightBytes.Length);
+        _heightImg.SetData(cols, rows, false, Image.Format.Rf, _heightBytes);
+        _heightTex.Update(_heightImg);
+        if (_terrainMat != null)
+        {
+            _terrainMat.SetShaderParameter("use_bspline_height", true);
+            _terrainMat.SetShaderParameter("height_tex", _heightTex);
+            _terrainMat.SetShaderParameter("height_origin", new Vector2(baseGx * step, baseGz * step));
+            _terrainMat.SetShaderParameter("height_step", step);
+            _terrainMat.SetShaderParameter("height_grid_size", new Vector2(cols, rows));
+        }
 
         // Pass 2: Pack geometric diorama features into vertex COLOR (R=rockMask, G=curvature, B=cavityAO, A=strataPhase)
         for (int rz = 0; rz < rows; rz++)
