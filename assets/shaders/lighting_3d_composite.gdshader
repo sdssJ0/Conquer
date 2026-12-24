@@ -53,9 +53,9 @@ void fragment() {
 
 	// Chromatic light ratio preserving 3D warm sunlight, cool cobalt cast shadows, warm ochre bounce & SSAO.
 	vec3 ratio = light_rgb / max(neutral_rgb, vec3(0.06));
-	// Gentle contrast shaping around 1.0 so sunlit rock ridges glow crisply and cobalt shadows stay rich.
+	// Sculptural contrast shaping around 1.0: crisp sunlit cream rock facets vs deep cool-cobalt cliffs.
 	ratio = pow(max(ratio, vec3(0.04)), vec3(light_contrast));
-	ratio = clamp(ratio, vec3(0.24, 0.28, 0.36), vec3(1.42, 1.38, 1.32));
+	ratio = clamp(ratio, vec3(0.18, 0.23, 0.33), vec3(1.56, 1.48, 1.38));
 
 	// Inside campfire/torchlight pools, soften harsh directional shadow drop-off so pools feel warm & open.
 	float shadow_lift = clamp(fire_halo * 0.55, 0.0, 0.55);

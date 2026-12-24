@@ -21,8 +21,8 @@ public partial class LightingProxy3D : Node2D
 {
     private const float Pxm = RenderConstants.PixelsPerMeter;
     private const float TerrainMarginM = 52.0f;
-    private const float TerrainStepM = 2.0f;
-    private const float TerrainRebuildShiftM = 16.0f;
+    private const float TerrainStepM = 1.5f;
+    private const float TerrainRebuildShiftM = 14.0f;
     private const int MaxTreeProxies = 4096;
     private const int MaxSoldierProxies = 10000;
     private const int FireLightPoolSize = 12;
@@ -105,6 +105,7 @@ public partial class LightingProxy3D : Node2D
     private Color[] _colors = Array.Empty<Color>();
     private int[] _indices = Array.Empty<int>();
     private readonly List<Rect2> _fortFlatBounds = new(16);
+    private readonly List<Vector2> _villageCenters = new(16);
 
     private readonly List<Vector4> _treeScratch = new(1024);
     private readonly List<(Vector3 Pos, Color Col, float Energy, float Range, float Priority)> _fireScratch = new(32);
@@ -198,23 +199,23 @@ public partial class LightingProxy3D : Node2D
         };
         AddChild(_canopyViewport);
 
-        // Environment: AgX tonemap + crisp tight SSAO + cool cobalt ambient sky fill
+        // Environment: AgX tonemap + crisp tight SSAO + deep cool cobalt ambient skylight (6:1 dynamic range with sun!)
         _envResource = new Godot.Environment
         {
             BackgroundMode = Godot.Environment.BGMode.Color,
             BackgroundColor = new Color(0.68f, 0.67f, 0.64f),
             AmbientLightSource = Godot.Environment.AmbientSource.Color,
-            AmbientLightColor = new Color(0.50f, 0.62f, 0.82f),
-            AmbientLightEnergy = 0.56f,
+            AmbientLightColor = new Color(0.40f, 0.54f, 0.78f),
+            AmbientLightEnergy = 0.28f,
             TonemapMode = Godot.Environment.ToneMapper.Agx,
             TonemapExposure = 1.0f,
             SsaoEnabled = true,
             SsaoRadius = 1.35f,
-            SsaoIntensity = 1.55f,
-            SsaoPower = 1.60f,
-            SsaoDetail = 0.65f,
-            SsaoHorizon = 0.08f,
-            SsaoSharpness = 0.85f,
+            SsaoIntensity = 1.75f,
+            SsaoPower = 1.85f,
+            SsaoDetail = 0.72f,
+            SsaoHorizon = 0.06f,
+            SsaoSharpness = 0.88f,
         };
         _worldEnv = new WorldEnvironment { Name = "ProxyEnv", Environment = _envResource };
         _terrainViewport.AddChild(_worldEnv);
@@ -233,16 +234,16 @@ public partial class LightingProxy3D : Node2D
         {
             Name = "ProxySunLight",
             Layers = LayerTerrain | LayerStructures | LayerTrees,
-            LightColor = new Color(1.0f, 0.92f, 0.78f),
-            LightEnergy = 1.32f,
+            LightColor = new Color(1.0f, 0.91f, 0.74f),
+            LightEnergy = 2.15f,
             LightCullMask = 0xFFFFFFFFu,
             ShadowEnabled = true,
             DirectionalShadowMode = DirectionalLight3D.ShadowMode.Orthogonal,
             DirectionalShadowMaxDistance = 240.0f,
-            ShadowBias = 0.035f,
-            ShadowNormalBias = 0.55f,
-            ShadowBlur = 1.15f,
-            ShadowOpacity = 0.92f,
+            ShadowBias = 0.025f,
+            ShadowNormalBias = 0.38f,
+            ShadowBlur = 0.95f,
+            ShadowOpacity = 0.94f,
         };
         _terrainViewport.AddChild(_sunLight);
 
@@ -251,8 +252,8 @@ public partial class LightingProxy3D : Node2D
         {
             Name = "ProxyBounceLight",
             Layers = LayerTerrain | LayerStructures | LayerTrees,
-            LightColor = new Color(0.96f, 0.74f, 0.48f),
-            LightEnergy = 0.24f,
+            LightColor = new Color(0.96f, 0.70f, 0.42f),
+            LightEnergy = 0.20f,
             LightCullMask = 0xFFFFFFFFu,
             ShadowEnabled = false,
         };
@@ -501,45 +502,45 @@ public partial class LightingProxy3D : Node2D
         };
 
         // 1. Warm sunlight (day) -> golden sunset (dusk) -> cool silver moonlight (night)
+        // High dynamic contrast under AgX so sunlit sandstone gleams warm ivory while back cliffs drop deep cobalt!
         float lowSun = Math.Clamp(1.0f - ld.Z * 1.55f, 0.0f, 0.75f);
-        var daySunCol = new Color(1.0f, 0.92f, 0.78f).Lerp(new Color(1.0f, 0.76f, 0.50f), lowSun);
-        var moonCol = new Color(0.66f, 0.79f, 1.0f);
+        var daySunCol = new Color(1.0f, 0.91f, 0.74f).Lerp(new Color(1.0f, 0.74f, 0.46f), lowSun);
+        var moonCol = new Color(0.64f, 0.78f, 1.0f);
         var sunCol = daySunCol.Lerp(moonCol, night);
-        float sunEnergy = Mathf.Lerp(1.32f, 0.52f, night) * Mathf.Lerp(1.0f, 0.32f, weatherSoften);
+        float sunEnergy = Mathf.Lerp(2.15f, 0.74f, night) * Mathf.Lerp(1.0f, 0.34f, weatherSoften);
 
         _sunLight.LightColor = sunCol;
         _sunLight.LightEnergy = sunEnergy;
-        _sunLight.ShadowBlur = Mathf.Lerp(1.15f, 2.60f, weatherSoften);
-        _sunLight.ShadowOpacity = Mathf.Lerp(0.92f, 0.52f, weatherSoften);
+        _sunLight.ShadowBlur = Mathf.Lerp(0.95f, 2.40f, weatherSoften);
+        _sunLight.ShadowOpacity = Mathf.Lerp(0.95f, 0.54f, weatherSoften);
 
-        // 2. Shadowless warm ochre bounce light for sculpted dark rock facets
-        var bounceCol = new Color(0.96f, 0.74f, 0.48f);
-        float bounceEnergy = 0.24f * (1.0f - night) * (1.0f - 0.50f * weatherSoften);
+        // 2. Shadowless warm ochre bounce light for sculpted leeward rock facets
+        var bounceCol = new Color(0.96f, 0.70f, 0.42f);
+        float bounceEnergy = 0.20f * (1.0f - night) * (1.0f - 0.50f * weatherSoften);
         _bounceLight.LightColor = bounceCol;
         _bounceLight.LightEnergy = bounceEnergy;
 
-        // 3. Crisp cool cobalt ambient skylight (shadows naturally glow cool blue instead of muddy grey)
-        var dayAmb = new Color(0.50f, 0.62f, 0.82f);
-        var nightAmb = new Color(0.28f, 0.38f, 0.58f);
+        // 3. Deep cool cobalt ambient skylight (keeps shadows crisp & richly shaded under AgX!)
+        var dayAmb = new Color(0.40f, 0.54f, 0.78f);
+        var nightAmb = new Color(0.20f, 0.30f, 0.50f);
         var ambCol = dayAmb.Lerp(nightAmb, night);
-        float ambEnergy = Mathf.Lerp(0.56f, 0.76f, weatherSoften) * Mathf.Lerp(1.0f, 0.72f, night);
+        float ambEnergy = Mathf.Lerp(0.28f, 0.52f, weatherSoften) * Mathf.Lerp(1.0f, 0.70f, night);
         _envResource.AmbientLightColor = ambCol;
         _envResource.AmbientLightEnergy = ambEnergy;
 
         // 4. Calibrate neutral_rgb under AgX tonemapping so flat sunlit meadow maps cleanly to ~1.0
-        const float flatAlbedo = 0.90f;
+        const float flatAlbedo = 0.88f;
         float sunNdotL = MathF.Max(0.22f, toLight.Y);
         float bounceNdotL = toBounce.Y;
         float linR = (ambCol.R * ambEnergy + sunCol.R * sunEnergy * sunNdotL + bounceCol.R * bounceEnergy * bounceNdotL) * flatAlbedo;
         float linG = (ambCol.G * ambEnergy + sunCol.G * sunEnergy * sunNdotL + bounceCol.G * bounceEnergy * bounceNdotL) * flatAlbedo;
         float linB = (ambCol.B * ambEnergy + sunCol.B * sunEnergy * sunNdotL + bounceCol.B * bounceEnergy * bounceNdotL) * flatAlbedo;
 
-        // Fast analytic AgX sRGB shoulder calibration matching Godot Forward+ AgX curve
         static float AgxApprox(float x)
         {
             float v = MathF.Max(0.0f, x);
-            float tm = v / (v + 0.52f);
-            return MathF.Pow(Math.Clamp(tm * 1.16f, 0.04f, 0.98f), 1.0f / 2.2f);
+            float tm = v / (v + 0.56f);
+            return MathF.Pow(Math.Clamp(tm * 1.15f, 0.04f, 0.98f), 1.0f / 2.2f);
         }
         _compositeMat.SetShaderParameter("neutral_rgb", new Vector3(AgxApprox(linR), AgxApprox(linG), AgxApprox(linB)));
         _compositeMat.SetShaderParameter("night_factor", night);
@@ -716,101 +717,90 @@ public partial class LightingProxy3D : Node2D
             return;
         }
 
-        // Cache fortress flattening bounds so XZ jitter smoothly drops to zero around castles & walls.
+        // Cache fortress & village flattening regions (smooth radial/box falloff -> zero hard square cutouts!)
         _fortFlatBounds.Clear();
+        _villageCenters.Clear();
         if (world.Fortresses != null)
         {
             foreach (var f in world.Fortresses.Fortresses)
-                _fortFlatBounds.Add(f.Bounds.Grow(8.0f));
+                _fortFlatBounds.Add(f.Bounds.Grow(4.0f));
+        }
+        if (world.Villages != null)
+        {
+            foreach (var v in world.Villages.Villages)
+                _villageCenters.Add(v.Center);
         }
 
-        float step = neededHalf > 160.0f ? 3.5f : TerrainStepM;
+        // High-resolution 1.5m mesh (2.5m when zoomed far out), ZERO noisy per-vertex XZ jitter ->
+        // eliminates sawtooth ▲▼ triangle shadow artifacts while 3D Voronoi rock planes sculpt crisp facets per-pixel!
+        float step = neededHalf > 145.0f ? 2.5f : TerrainStepM;
         int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / step);
         int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / step);
-        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 160);
+        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 192);
         int rows = cols;
 
         EnsureTerrainBuffers(cols);
 
         float maxY = 4.0f;
-        const float strataStep = 3.0f;
+        const float strataStep = 2.55f;
         int vi = 0;
 
         for (int rz = 0; rz < rows; rz++)
         {
             int gz = baseGz + rz;
-            float baseWz = gz * step;
+            float wz = gz * step;
             for (int cx = 0; cx < cols; cx++)
             {
                 int gx = baseGx + cx;
-                float baseWx = gx * step;
-
-                var pRaw = new Vector2(baseWx, baseWz);
-                var gRaw = terrain.GetGradient(pRaw);
-                float slopeRaw = gRaw.Length();
-
-                // Early smooth jitter ramp (0.10..0.24) so rock skirt edges are organically irregular,
-                // while flat plains, fortresses & rivers keep exact zero displacement!
-                float jitterWeight = SmoothStep(0.10f, 0.24f, slopeRaw);
-                if (jitterWeight > 0.001f)
-                {
-                    for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
-                    {
-                        if (_fortFlatBounds[fi].HasPoint(pRaw))
-                        {
-                            jitterWeight = 0.0f;
-                            break;
-                        }
-                    }
-                    if (jitterWeight > 0.001f && terrain.GetWaterDepth(pRaw) > 0.01f)
-                        jitterWeight = 0.0f;
-                }
-
-                float wx = baseWx;
-                float wz = baseWz;
-                if (jitterWeight > 0.001f)
-                {
-                    float dx = (Hash2D(gx, gz, 17) - 0.5f) * 2.0f * 0.26f * step * jitterWeight;
-                    float dz = (Hash2D(gx, gz, 53) - 0.5f) * 2.0f * 0.26f * step * jitterWeight;
-                    wx += dx;
-                    wz += dz;
-                }
+                float wx = gx * step;
 
                 var p = new Vector2(wx, wz);
                 float h = terrain.GetHeight(p);
-                var g = jitterWeight > 0.001f ? terrain.GetGradient(p) : gRaw;
+                var g = terrain.GetGradient(p);
                 float slope = g.Length();
 
-                // Warped tilted sedimentary terracing — strictly visual & clamped to ±0.70m on rocky slopes & high peaks!
-                float slopeRock = SmoothStep(0.18f, 0.46f, slope) * SmoothStep(4.5f, 8.8f, h);
-                float peakRock = SmoothStep(13.5f, 19.5f, h) * 0.85f;
+                // Crisp organic rock outcrop mask matching terrain_cartographic.gdshader
+                float edgeWarp = MathF.Sin(wx * 0.075f + wz * 0.045f) * 0.06f + MathF.Cos(wx * 0.042f - wz * 0.088f) * 0.05f;
+                float slopeRock = SmoothStep(0.17f, 0.40f, slope + edgeWarp) * SmoothStep(4.2f, 8.2f, h);
+                float peakRock = SmoothStep(12.0f, 17.5f, h + edgeWarp * 14.0f) * 0.92f;
                 float rockMask = MathF.Max(slopeRock, peakRock);
                 if (rockMask > 0.001f)
                 {
-                    for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+                    if (terrain.GetWaterDepth(p) > 0.01f) rockMask = 0.0f;
+                    else
                     {
-                        if (_fortFlatBounds[fi].HasPoint(p))
+                        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
                         {
-                            rockMask = 0.0f;
-                            break;
+                            var b = _fortFlatBounds[fi];
+                            float dx = MathF.Max(MathF.Max(b.Position.X - p.X, 0.0f), p.X - b.End.X);
+                            float dy = MathF.Max(MathF.Max(b.Position.Y - p.Y, 0.0f), p.Y - b.End.Y);
+                            float d = MathF.Sqrt(dx * dx + dy * dy);
+                            if (d < 10.0f) rockMask *= SmoothStep(1.5f, 10.0f, d);
+                        }
+                        for (int vi2 = 0; vi2 < _villageCenters.Count; vi2++)
+                        {
+                            float d = p.DistanceTo(_villageCenters[vi2]);
+                            if (d < 24.0f) rockMask *= SmoothStep(12.0f, 24.0f, d);
                         }
                     }
                 }
 
+                // Smooth 3D geometric step relief (±0.48m) so cast shadow silhouettes stay silky-clean without
+                // grid stair-stepping, while per-pixel Voronoi planes & analytic strata carve razor-sharp ledges!
                 float visualY = h;
                 float fracP = 0.0f;
                 if (rockMask > 0.001f)
                 {
-                    float warp = MathF.Sin(wx * 0.055f + wz * 0.032f) * 1.15f
-                        + MathF.Cos(wx * 0.028f - wz * 0.064f) * 0.85f;
-                    float tilt = wx * 0.042f - wz * 0.026f;
+                    float warp = MathF.Sin(wx * 0.052f + wz * 0.031f) * 1.15f
+                        + MathF.Cos(wx * 0.027f - wz * 0.061f) * 0.85f;
+                    float tilt = wx * 0.040f - wz * 0.024f;
                     float phase = (h + tilt + warp) / strataStep;
                     float floorP = MathF.Floor(phase);
                     fracP = phase - floorP;
-                    float stair = SmoothStep(0.14f, 0.86f, fracP);
-                    stair = stair * stair * (0.45f + 0.55f * stair);
+                    float stair = SmoothStep(0.18f, 0.85f, fracP);
+                    stair = stair * stair * (3.0f - 2.0f * stair);
                     float hTerraced = (floorP + stair) * strataStep - tilt - warp;
-                    float deltaH = Math.Clamp(hTerraced - h, -0.70f, 0.70f);
+                    float deltaH = Math.Clamp(hTerraced - h, -0.48f, 0.48f);
                     visualY = h + deltaH * rockMask;
                 }
 
@@ -819,7 +809,6 @@ public partial class LightingProxy3D : Node2D
                 _rockMasks[vi] = rockMask;
                 _verts[vi] = new Vector3(wx, visualY, wz);
                 _norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
-                // Temporarily store fracP in Color.A; R/G/B filled in pass 2 after neighbor heights are known
                 _colors[vi] = new Color(rockMask, 0.5f, 0.96f, fracP);
                 vi++;
             }
