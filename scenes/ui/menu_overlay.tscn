@@ -1,0 +1,130 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://src/ui/MenuOverlay.cs" id="1_script"]
+[ext_resource type="Theme" path="res://assets/themes/ui_theme.tres" id="2_theme"]
+
+[node name="MenuOverlay" type="CanvasLayer"]
+layer = 20
+visible = false
+script = ExtResource("1_script")
+
+[node name="Backdrop" type="ColorRect" parent="."]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme = ExtResource("2_theme")
+color = Color(0.06, 0.08, 0.11, 0.72)
+
+[node name="Center" type="CenterContainer" parent="Backdrop"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="Card" type="PanelContainer" parent="Backdrop/Center"]
+custom_minimum_size = Vector2(520, 0)
+layout_mode = 2
+
+[node name="VBox" type="VBoxContainer" parent="Backdrop/Center/Card"]
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="TitleLabel" type="Label" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_type_variation = &"InkHeading"
+theme_override_colors/font_color = Color(0.941, 0.851, 0.627, 1)
+theme_override_font_sizes/font_size = 30
+text = "征 服 者"
+horizontal_alignment = 1
+
+[node name="SubtitleLabel" type="Label" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.643, 0.682, 0.737, 1)
+theme_override_font_sizes/font_size = 13
+text = "CONQUEROR · 即时可暂停俯瞰战术沙盘"
+horizontal_alignment = 1
+
+[node name="Sep1" type="HSeparator" parent="Backdrop/Center/Card/VBox"]
+layout_mode = 2
+
+[node name="MapHeader" type="Label" parent="Backdrop/Center/Card/VBox"]
+layout_mode = 2
+theme_type_variation = &"InkHeading"
+theme_override_colors/font_color = Color(0.847, 0.757, 0.545, 1)
+theme_override_font_sizes/font_size = 13
+text = "选择战场模式"
+
+[node name="MapBox" type="VBoxContainer" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Sep2" type="HSeparator" parent="Backdrop/Center/Card/VBox"]
+layout_mode = 2
+
+[node name="BtnPrimary" type="Button" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 42)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+theme_override_font_sizes/font_size = 16
+text = "开始战役"
+
+[node name="BtnRestart" type="Button" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 36)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+theme_override_font_sizes/font_size = 14
+text = "重新开始本局"
+
+[node name="BtnGuide" type="Button" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+theme_override_font_sizes/font_size = 14
+text = "操作说明"
+
+[node name="GuidePanel" type="PanelContainer" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+
+[node name="GuideLabel" type="Label" parent="Backdrop/Center/Card/VBox/GuidePanel"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.812, 0.839, 0.878, 1)
+theme_override_font_sizes/font_size = 12
+text = "• 左键点击 / 框选蓝军编制，右键行军（拖拽可设定最终朝向）
+• 按住 Shift + 右键 可追加多段行军航点
+• 滚轮缩放视角，WASD 或按住中键平移地图
+• 按 V 可切换战争迷雾，编队/分队/合编/云梯均可点击底部指挥栏
+• 城池战役按 F5 更新军籍，主菜单可选同兵种继承经验。F9 切换战报音效"
+autowrap_mode = 3
+
+[node name="BtnMainMenu" type="Button" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+theme_override_font_sizes/font_size = 14
+text = "返回主菜单"
+
+[node name="BtnQuit" type="Button" parent="Backdrop/Center/Card/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+theme_override_font_sizes/font_size = 14
+text = "退出游戏"

@@ -1,0 +1,24 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+export_presets.cfg
+override.cfg
+*.translation
+
+# C# / .NET / IDE build artifacts
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.csproj.user
+*.dll
+*.pdb
+
+# OS & temp files
+*.tmp
+*.log
+*.bak
+Thumbs.db
+.DS_Store

@@ -1,0 +1,242 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://src/ui/SandboxPanel.cs" id="1_script"]
+[ext_resource type="Theme" path="res://assets/themes/ui_theme.tres" id="2_theme"]
+
+[node name="SandboxPanel" type="CanvasLayer"]
+layer = 12
+visible = false
+script = ExtResource("1_script")
+
+[node name="Root" type="Control" parent="."]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+theme = ExtResource("2_theme")
+
+[node name="Panel" type="PanelContainer" parent="Root"]
+layout_mode = 1
+anchors_preset = 1
+anchor_left = 1.0
+anchor_right = 1.0
+offset_left = -332.0
+offset_top = 56.0
+offset_right = -12.0
+grow_horizontal = 0
+
+[node name="MainVBox" type="VBoxContainer" parent="Root/Panel"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Header" type="HBoxContainer" parent="Root/Panel/MainVBox"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Title" type="Label" parent="Root/Panel/MainVBox/Header"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.961, 0.863, 0.576, 1)
+theme_override_font_sizes/font_size = 13
+text = "⚙ 沙盒测试台"
+
+[node name="BtnCollapse" type="Button" parent="Root/Panel/MainVBox/Header"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(48, 22)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "收起"
+
+[node name="BodyBox" type="VBoxContainer" parent="Root/Panel/MainVBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="StatusLabel" type="Label" parent="Root/Panel/MainVBox/BodyBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.557, 0.769, 0.722, 1)
+theme_override_font_sizes/font_size = 11
+text = "总兵力: 0 | 编队: 0 | AI: 关"
+
+[node name="PresetTitle" type="Label" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.847, 0.757, 0.545, 1)
+theme_override_font_sizes/font_size = 11
+text = "测试场景预设"
+
+[node name="PresetGrid" type="GridContainer" parent="Root/Panel/MainVBox/BodyBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/h_separation = 5
+theme_override_constants/v_separation = 5
+columns = 2
+
+[node name="Sep1" type="HSeparator" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+
+[node name="SpawnTitle" type="Label" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.847, 0.757, 0.545, 1)
+theme_override_font_sizes/font_size = 11
+text = "视角中心快捷刷兵（无上限）"
+
+[node name="SpawnGrid" type="GridContainer" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+theme_override_constants/h_separation = 5
+theme_override_constants/v_separation = 5
+columns = 2
+
+[node name="BtnBlueInf50" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "蓝+50步"
+
+[node name="BtnBlueInf100" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "蓝+100步"
+
+[node name="BtnBlueArc50" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "蓝+50弓"
+
+[node name="BtnBlueSpear" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "蓝枪 +50"
+
+[node name="BtnBlueCav" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "蓝骑 +50"
+
+[node name="BtnRedInf50" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "红+50步"
+
+[node name="BtnRedInf100" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "红+100步"
+
+[node name="BtnRedArc50" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "红+50弓"
+
+[node name="BtnRedSpear" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "红枪 +50"
+
+[node name="BtnRedCav" type="Button" parent="Root/Panel/MainVBox/BodyBox/SpawnGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "红骑 +50"
+
+[node name="Sep2" type="HSeparator" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+
+[node name="ToolTitle" type="Label" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.847, 0.757, 0.545, 1)
+theme_override_font_sizes/font_size = 11
+text = "寻路 / 攻城快捷工具"
+
+[node name="ToolGrid" type="GridContainer" parent="Root/Panel/MainVBox/BodyBox"]
+layout_mode = 2
+theme_override_constants/h_separation = 5
+theme_override_constants/v_separation = 5
+columns = 3
+
+[node name="BtnAi" type="Button" parent="Root/Panel/MainVBox/BodyBox/ToolGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(95, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "AI: 关"
+
+[node name="BtnLadder" type="Button" parent="Root/Panel/MainVBox/BodyBox/ToolGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(95, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "一键架梯"
+
+[node name="BtnGate" type="Button" parent="Root/Panel/MainVBox/BodyBox/ToolGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(95, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "开关城门"
+
+[node name="BtnHeal" type="Button" parent="Root/Panel/MainVBox/BodyBox/ToolGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(95, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "全军满血"
+
+[node name="BtnClearRed" type="Button" parent="Root/Panel/MainVBox/BodyBox/ToolGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(95, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "清空红军"
+
+[node name="BtnClearAll" type="Button" parent="Root/Panel/MainVBox/BodyBox/ToolGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(95, 26)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "清空全军"
+
+[node name="FeedbackLabel" type="Label" parent="Root/Panel/MainVBox/BodyBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_colors/font_color = Color(0.941, 0.831, 0.541, 1)
+theme_override_font_sizes/font_size = 11

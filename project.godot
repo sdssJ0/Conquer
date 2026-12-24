@@ -1,0 +1,70 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[application]
+
+config/name="Conquerer"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "C#", "Forward Plus")
+config/icon="res://icon.svg"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[dotnet]
+
+project/assembly_name="Conquerer"
+
+[physics]
+
+3d/physics_engine="Jolt Physics"
+
+[rendering]
+
+rendering_device/driver.windows="d3d12"
+
+[shader_globals]
+
+sim_time={
+"type": "float",
+"value": 0.0
+}
+cloud_shadow_strength={
+"type": "float",
+"value": 0.085
+}
+cloud_wind_mps={
+"type": "vec2",
+"value": Vector2(2.6, 1.35)
+}
+battle_light_dir={
+"type": "vec3",
+"value": Vector3(-0.55, -0.65, 0.52)
+}
+battle_atmo_tint={
+"type": "vec3",
+"value": Vector3(1, 1, 1)
+}
+battle_atmo_shadow_tint={
+"type": "vec3",
+"value": Vector3(1, 1, 1)
+}
+battle_night_factor={
+"type": "float",
+"value": 0.0
+}
+battle_building_tint={
+"type": "vec3",
+"value": Vector3(1, 1, 1)
+}

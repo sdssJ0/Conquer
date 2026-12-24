@@ -1,0 +1,160 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://src/ui/FortressPanel.cs" id="1_script"]
+[ext_resource type="Theme" path="res://assets/themes/ui_theme.tres" id="2_theme"]
+
+[node name="FortressPanel" type="CanvasLayer"]
+layer = 11
+visible = false
+script = ExtResource("1_script")
+
+[node name="Root" type="Control" parent="."]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+theme = ExtResource("2_theme")
+
+[node name="Panel" type="PanelContainer" parent="Root"]
+layout_mode = 1
+anchors_preset = 3
+anchor_left = 1.0
+anchor_top = 1.0
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = -334.0
+offset_top = -386.0
+offset_right = -12.0
+offset_bottom = -122.0
+grow_horizontal = 0
+grow_vertical = 0
+
+[node name="VBox" type="VBoxContainer" parent="Root/Panel"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Header" type="HBoxContainer" parent="Root/Panel/VBox"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="TitleLabel" type="Label" parent="Root/Panel/VBox/Header"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.961, 0.863, 0.576, 1)
+theme_override_font_sizes/font_size = 14
+
+[node name="BtnClose" type="Button" parent="Root/Panel/VBox/Header"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(26, 24)
+layout_mode = 2
+tooltip_text = "关闭城池面板 (Esc)"
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "×"
+
+[node name="TraitLabel" type="Label" parent="Root/Panel/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.557, 0.769, 0.722, 1)
+theme_override_font_sizes/font_size = 11
+
+[node name="StatusLabel" type="Label" parent="Root/Panel/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 12
+
+[node name="QueueBox" type="VBoxContainer" parent="Root/Panel/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 3
+
+[node name="QueueRow" type="HBoxContainer" parent="Root/Panel/VBox/QueueBox"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="QueueLabel" type="Label" parent="Root/Panel/VBox/QueueBox/QueueRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.941, 0.831, 0.541, 1)
+theme_override_font_sizes/font_size = 11
+
+[node name="BtnCancel" type="Button" parent="Root/Panel/VBox/QueueBox/QueueRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(62, 22)
+layout_mode = 2
+tooltip_text = "取消队尾任务并全额退款"
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "× 取消"
+
+[node name="QueueBar" type="ProgressBar" parent="Root/Panel/VBox/QueueBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 8)
+layout_mode = 2
+show_percentage = false
+
+[node name="ActionGrid" type="GridContainer" parent="Root/Panel/VBox"]
+layout_mode = 2
+theme_override_constants/h_separation = 6
+theme_override_constants/v_separation = 6
+columns = 2
+
+[node name="BtnReinforce" type="Button" parent="Root/Panel/VBox/ActionGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(142, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "一键补员 (B)"
+
+[node name="BtnRepair" type="Button" parent="Root/Panel/VBox/ActionGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(142, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "修缮城防"
+
+[node name="BtnInfantry" type="Button" parent="Root/Panel/VBox/ActionGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(142, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "征召步兵营 (25)"
+
+[node name="BtnArcher" type="Button" parent="Root/Panel/VBox/ActionGrid"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(142, 34)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "征召弓兵营 (20)"
+
+[node name="BtnCavalry" type="Button" parent="Root/Panel/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(290, 32)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "征召骑兵队 (15)"
+
+[node name="BtnSpear" type="Button" parent="Root/Panel/VBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(290, 32)
+layout_mode = 2
+focus_mode = 0
+mouse_default_cursor_shape = 2
+text = "征召长枪兵营 (20)"
+
+[node name="FeedbackLabel" type="Label" parent="Root/Panel/VBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.91, 0.725, 0.42, 1)
+theme_override_font_sizes/font_size = 11
+autowrap_mode = 3

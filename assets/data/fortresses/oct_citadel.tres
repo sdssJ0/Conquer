@@ -1,0 +1,21 @@
+[gd_resource type="Resource" script_class="FortressBlueprint" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/data/FortressBlueprint.cs" id="1_bp"]
+
+[resource]
+script = ExtResource("1_bp")
+blueprint_id = &"oct_citadel"
+display_name_cn = "八角重镇"
+archetype = &"plains_fortress"
+tier = 3
+vertices = PackedVector2Array(-13, -28, 13, -28, 28, -13, 28, 13, 13, 28, -13, 28, -28, 13, -28, -13)
+gate_edge_index = 6
+ramp_edge_indices = PackedInt32Array(0, 2, 4)
+wall_half_thickness = 2.2
+wall_height = 6.0
+tower_height = 6.8
+gate_width = 6.5
+gate_hp = 1100.0
+use_octagonal_towers = true
+keep_offset = Vector2(0, 0)
+keep_radius = 8.0

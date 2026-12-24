@@ -1,0 +1,21 @@
+[gd_resource type="Resource" script_class="FortressBlueprint" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/data/FortressBlueprint.cs" id="1_bp"]
+
+[resource]
+script = ExtResource("1_bp")
+blueprint_id = &"hex_bastion"
+display_name_cn = "六角棱堡"
+archetype = &"mountain_citadel"
+tier = 2
+vertices = PackedVector2Array(-14, -22, 14, -22, 25, 0, 14, 22, -14, 22, -25, 0)
+gate_edge_index = 5
+ramp_edge_indices = PackedInt32Array(0, 3)
+wall_half_thickness = 2.1
+wall_height = 5.8
+tower_height = 6.5
+gate_width = 6.0
+gate_hp = 850.0
+use_octagonal_towers = true
+keep_offset = Vector2(0, 0)
+keep_radius = 7.5

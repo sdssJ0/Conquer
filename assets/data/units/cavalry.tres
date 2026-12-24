@@ -1,0 +1,31 @@
+[gd_resource type="Resource" script_class="UnitDefResource" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/data/UnitDefResource.cs" id="1_unit"]
+
+[resource]
+script = ExtResource("1_unit")
+type = &"cavalry"
+display_name_cn = "冲击骑兵"
+max_hp = 135.0
+radius = 0.62
+mass = 2.6
+speed = 8.2
+turn_rate = 2.6
+accel = 5.6
+slot_spacing = 2.2
+vision_range = 74.0
+eye_height = 2.4
+melee_damage = 13.0
+melee_range = 1.65
+attack_interval = 1.15
+ranged = false
+is_mounted = true
+can_climb_walls = false
+can_brace = false
+brace_reflect_ratio = 0.0
+charge_speed_ratio = 0.68
+charge_build_dist = 13.0
+charge_damage_base = 34.0
+charge_knockback = 2.6
+charge_morale_shock = 24.0
+charge_cd = 4.0

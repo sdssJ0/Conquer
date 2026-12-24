@@ -1,0 +1,11 @@
+<Project Sdk="Godot.NET.Sdk/4.7.2">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Keep symbols and assertions. Use -p:Optimize=false for local variable stepping. -->
+    <Optimize Condition="'$(Configuration)' != 'Debug' Or '$(ConquererDebugLocals)' != 'true'">true</Optimize>
+  </PropertyGroup>
+</Project>

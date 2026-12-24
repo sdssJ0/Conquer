@@ -1,0 +1,21 @@
+[gd_resource type="Resource" script_class="FortressBlueprint" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/data/FortressBlueprint.cs" id="1_bp"]
+
+[resource]
+script = ExtResource("1_bp")
+blueprint_id = &"rect_outpost"
+display_name_cn = "方城哨所"
+archetype = &"plains_fortress"
+tier = 1
+vertices = PackedVector2Array(-21, -17, 21, -17, 21, 17, -21, 17)
+gate_edge_index = 3
+ramp_edge_indices = PackedInt32Array(0, 2)
+wall_half_thickness = 2.0
+wall_height = 5.5
+tower_height = 6.2
+gate_width = 6.0
+gate_hp = 600.0
+use_octagonal_towers = false
+keep_offset = Vector2(0, 0)
+keep_radius = 7.0

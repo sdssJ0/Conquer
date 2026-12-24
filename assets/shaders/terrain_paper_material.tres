@@ -1,0 +1,8 @@
+[gd_resource type="ShaderMaterial" load_steps=3 format=3]
+
+[ext_resource type="Shader" path="res://assets/shaders/terrain_cartographic.gdshader" id="1_paper"]
+[ext_resource type="Texture2D" path="res://assets/terrain/parchment_wash_tex.png" id="2_wash"]
+
+[resource]
+shader = ExtResource("1_paper")
+shader_parameter/parchment_wash_tex = ExtResource("2_wash")
