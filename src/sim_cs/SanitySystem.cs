@@ -110,22 +110,8 @@ public sealed class SanitySystem
             int alive = world.GetSquadAliveCount(sq.Id);
             if (alive <= 0) continue;
 
-            // 1. Sentry alert check -> cleanly wakes parent camp before enemy can cause Camp Panic!
-            if (sq.IsSentry && sq.SentryForSquadId >= 0)
-            {
-                var camp = world.GetSquad(sq.SentryForSquadId);
-                if (camp == null || !camp.IsSleeping || world.GetSquadAliveCount(camp.Id) <= 0)
-                {
-                    sq.SentryForSquadId = -1;
-                }
-                else if (HasHostileWithin(world, sq.Faction, world.GetSquadCentroid(sq.Id), SentryAlertRadiusM))
-                {
-                    FieldOrders.WakeFromSleep(world, camp, panicked: false);
-                    TotalSentryCleanWakes++;
-                    if (camp.Faction == FactionDefs.Player)
-                        world.PostTacticalNotice("外围哨兵鸣锣示警！主营安然苏醒整备迎敌！");
-                }
-            }
+            // 1. Clear any legacy sentry flags (camp sleep no longer auto-detaches sentries)
+            if (sq.IsSentry) sq.SentryForSquadId = -1;
 
             // 2. Sleeping camp: check enemy ambush proximity (Camp Panic!) + rapid recovery
             if (sq.IsSleeping)

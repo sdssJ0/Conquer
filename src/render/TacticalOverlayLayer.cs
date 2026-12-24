@@ -156,8 +156,13 @@ public partial class TacticalOverlayLayer : Node2D
     {
         if (world == null) return false;
         foreach (var sq in world.Squads)
-            if (sq.SimActive && sq.Faction == 0 && (sq.OrderKind == OrderKind.Rest || sq.ResumeOrderKind == OrderKind.Patrol || sq.ResumeOrderKind == OrderKind.Guard))
+        {
+            if (!sq.SimActive || sq.Faction != 0) continue;
+            if (sq.OrderKind == OrderKind.Rest || sq.ResumeOrderKind == OrderKind.Patrol || sq.ResumeOrderKind == OrderKind.Guard)
                 return true;
+            if (VeterancySystem.GetSquadSummary(world, sq).AvgRank >= 0.30f)
+                return true;
+        }
         return false;
     }
 
@@ -1357,21 +1362,30 @@ public partial class TacticalOverlayLayer : Node2D
                     DrawString(font, c + new Vector2(-12.0f, -20.0f) * invZ, "休整", HorizontalAlignment.Left, -1, 11, new Color("#EBF5EE", 0.92f));
             }
 
-            if (!isSelected) continue;
-
-            // Subtle gold veterancy chevron(s) above selected squads with veterans/elites
+            // Always-visible Veteran / Elite emblem above player squads (clear even when unselected!)
             var vsum = VeterancySystem.GetSquadSummary(_world, sq);
-            if (vsum.AvgRank >= 0.5f)
+            if (!sq.IsBaggageTrain && !sq.IsGrainConvoy && (vsum.Elites > 0 || vsum.Veterans > 0) && vsum.AvgRank >= 0.30f)
             {
-                var vCenter = _world.GetSquadCentroid(sq.Id) * pxm + new Vector2(0.0f, -32.0f * invZ);
-                int chevrons = vsum.AvgRank >= 1.5f ? 2 : 1;
-                var gold = new Color("#E8B948", 0.94f);
+                var vCenter = _world.GetSquadCentroid(sq.Id) * pxm + new Vector2(0.0f, -26.0f * invZ);
+                bool eliteTier = vsum.AvgRank >= 1.25f || (vsum.Elites * 2 >= vsum.Alive);
+                int chevrons = eliteTier ? 2 : 1;
+                var badgeCol = eliteTier ? new Color("#FFD24C", 0.98f) : new Color("#E6D49C", 0.95f);
+                var outlineCol = new Color("#261B0E", 0.92f);
                 for (int ci = 0; ci < chevrons; ci++)
                 {
-                    var tip = vCenter + new Vector2(0.0f, -ci * 5.0f * invZ);
-                    CommandGuideRenderer.DrawChevron(this, tip, Vector2.Up, gold, 5.5f * invZ, 1.8f * invZ);
+                    var tip = vCenter + new Vector2(0.0f, -ci * 5.2f * invZ);
+                    CommandGuideRenderer.DrawChevron(this, tip, Vector2.Up, outlineCol, 7.2f * invZ, 3.4f * invZ);
+                    CommandGuideRenderer.DrawChevron(this, tip, Vector2.Up, badgeCol, 6.4f * invZ, 2.0f * invZ);
+                }
+                if (eliteTier)
+                {
+                    var dTip = vCenter + new Vector2(0.0f, -11.5f * invZ);
+                    DrawCircle(dTip, 2.4f * invZ, outlineCol);
+                    DrawCircle(dTip, 1.6f * invZ, new Color("#FFF0A6", 0.98f));
                 }
             }
+
+            if (!isSelected) continue;
 
             if (sq.ResumeOrderKind == OrderKind.Patrol && sq.PatrolStart.IsFinite() && sq.PatrolEnd.IsFinite())
             {

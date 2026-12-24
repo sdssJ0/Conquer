@@ -680,7 +680,7 @@ public partial class BattleWorld : RefCounted
     public void IssueSquadMoveOrder(int squadId, Vector2 targetPos, float targetFacing,
         bool forceMarch = false, bool append = false, bool rallyMode = false,
         bool preservePending = false, bool forceFormation = false, bool preserveStandingOrder = false,
-        bool sprint = false, bool fromDeferred = false)
+        bool sprint = false, bool fromDeferred = false, bool keepFormationMarch = false)
     {
         var sq = GetSquad(squadId);
         if (sq == null) return;
@@ -822,13 +822,18 @@ public partial class BattleWorld : RefCounted
         float flowDistThresh = rallyMode ? 8.0f : 14.0f;
         bool nearFortOrder = !Fortresses.IsEmpty() && (Fortresses.IsNearAnyFortress(sq.AnchorPos, 6.0f) || Fortresses.IsNearAnyFortress(effectiveTarget, 6.0f));
         bool nearObsOrder = false;
+        if (keepFormationMarch) forceFormation = true;
+        sq.KeepFormationMarch = keepFormationMarch;
+        sq.SettledReordered = false;
         if (!NavGrid.IsTrivialFlat && NavGrid.NearObstacle.Length == NavGrid.Width * NavGrid.Height)
         {
             var gS = NavGrid.WorldToGrid(sq.AnchorPos);
             var gT = NavGrid.WorldToGrid(effectiveTarget);
             nearObsOrder = NavGrid.NearObstacle[gS.Y * NavGrid.Width + gS.X] != 0 || NavGrid.NearObstacle[gT.Y * NavGrid.Width + gT.X] != 0;
         }
-        bool wantFlow = !NavGrid.IsTrivialFlat && !(groundOnly && nearFortOrder) && (
+        bool openForRigidMarch = keepFormationMarch && !nearFortOrder && !nearObsOrder && siegeWallId < 0
+            && IsOpenCorridorClear(sq.AnchorPos, effectiveTarget, sq.Faction);
+        bool wantFlow = !openForRigidMarch && !NavGrid.IsTrivialFlat && !(groundOnly && nearFortOrder) && (
             sq.AnchorPos.DistanceTo(effectiveTarget) > flowDistThresh || nearFortOrder || nearObsOrder
             || (!Fortresses.IsEmpty() && IsOnWallTop(sq.AnchorPos) != IsOnWallTop(effectiveTarget))
             || !IsOpenCorridorClear(sq.AnchorPos, effectiveTarget));

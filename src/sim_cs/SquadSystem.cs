@@ -604,6 +604,7 @@ public sealed class SquadSystem
             float lagSum = 0.0f;
             bool isMixed = sq.UnitType == UnitDefs.Mixed;
             float minSpeed = isMixed ? float.PositiveInfinity : UnitDefs.GetDef(sq.UnitType).speed;
+            float maxSpeedInSquad = isMixed ? 0.0f : minSpeed;
 
             foreach (int sid in sq.SoldierIds)
             {
@@ -613,6 +614,7 @@ public sealed class SquadSystem
                 {
                     float spd = UnitDefs.GetDef(types[k.UnitTypeIdArr[sid]]).speed;
                     if (spd < minSpeed) minSpeed = spd;
+                    if (spd > maxSpeedInSquad) maxSpeedInSquad = spd;
                 }
                 if (k.StateArr[sid] == 2) engagedInSquad++;
                 var ws = sq.AnchorPos + new Vector2(k.SlotOffXArr[sid], k.SlotOffYArr[sid]).Rotated(sq.AnchorFacing);
@@ -672,9 +674,14 @@ public sealed class SquadSystem
                 if (sq.AnchorDetourIndex < sq.AnchorDetour.Length) activeWp = sq.AnchorDetour[sq.AnchorDetourIndex];
             }
 
-            float moveSpeed = float.IsFinite(minSpeed) ? minSpeed : UnitDefs.GetDef(UnitDefs.Infantry).speed;
+            bool unlockMixedPace = isMixed && !sq.KeepFormationMarch
+                && (sq.ForceMarch || sq.AttackId >= 0 || sq.SiegeTargetWallId != -1);
+            float moveSpeed = unlockMixedPace && maxSpeedInSquad > 0.1f
+                ? maxSpeedInSquad
+                : (float.IsFinite(minSpeed) ? minSpeed : UnitDefs.GetDef(UnitDefs.Infantry).speed);
             if (sq.IsSleeping) continue;
-            moveSpeed *= StaminaSystem.SpeedMultiplier(sq.StaminaAvg, sq.ForceMarch, sq.Sprint, sq.UnitType == UnitDefs.Cavalry);
+            moveSpeed *= StaminaSystem.SpeedMultiplier(sq.StaminaAvg, sq.ForceMarch, sq.Sprint,
+                sq.UnitType == UnitDefs.Cavalry || unlockMixedPace);
             if (sq.IsNightRaiding) moveSpeed *= SanitySystem.NightRaidSpeedMult;
             if (!sq.ForceMarch && engagedInSquad > 0)
                 moveSpeed *= Mathf.Lerp(1.0f, EngagedSpeedRatio, Math.Clamp(((float)engagedInSquad / aliveInSquad) * 2.0f, 0.0f, 1.0f));
@@ -691,8 +698,9 @@ public sealed class SquadSystem
                 var axis = toWp / dist;
                 var probe = sq.AnchorPos + axis * MathF.Min(2.5f, dist);
                 var wing = axis.Orthogonal() * Math.Clamp(MathF.Sqrt(aliveInSquad) * sq.Spacing * 0.45f, 1.6f, 6.0f);
-                bool followsRoad = !nearForcedDeploy && terrain.RoadSpeed(sq.AnchorPos) > 1.0f && terrain.RoadSpeed(probe) > 1.0f;
-                narrow = followsRoad || !world.IsPointTraversable(probe + wing, sq.Faction) || !world.IsPointTraversable(probe - wing, sq.Faction);
+                bool wingBlocked = !world.IsPointTraversable(probe + wing, sq.Faction) || !world.IsPointTraversable(probe - wing, sq.Faction);
+                bool followsRoad = !sq.KeepFormationMarch && !nearForcedDeploy && terrain.RoadSpeed(sq.AnchorPos) > 1.0f && terrain.RoadSpeed(probe) > 1.0f;
+                narrow = sq.KeepFormationMarch ? wingBlocked : (followsRoad || wingBlocked);
                 sq.ColumnHold = narrow ? 0.8f : MathF.Max(0.0f, sq.ColumnHold - dt);
                 narrow = sq.ColumnHold > 0.0f;
             }
@@ -700,12 +708,14 @@ public sealed class SquadSystem
             {
                 var axis = Vector2.FromAngle(sq.AnchorFacing);
                 var wing = axis.Orthogonal() * Math.Clamp(MathF.Sqrt(aliveInSquad) * sq.Spacing * 0.45f, 1.6f, 6.0f);
-                bool onRoad = !sq.ForceFormation && IsOnRoadNear(terrain, sq.AnchorPos);
+                bool onRoad = !sq.KeepFormationMarch && !sq.ForceFormation && IsOnRoadNear(terrain, sq.AnchorPos);
                 narrow = onRoad || !world.IsPointTraversable(sq.AnchorPos + wing, sq.Faction) || !world.IsPointTraversable(sq.AnchorPos - wing, sq.Faction);
                 sq.ColumnHold = 0.0f;
             }
             else sq.ColumnHold = 0.0f;
-            sq.ColumnBlend = Mathf.MoveToward(sq.ColumnBlend, narrow ? 1.0f : 0.0f, dt * (isAssaulting ? 3.2f : 1.6f));
+            sq.ColumnBlend = (sq.KeepFormationMarch && !narrow)
+                ? 0.0f
+                : Mathf.MoveToward(sq.ColumnBlend, narrow ? 1.0f : 0.0f, dt * (isAssaulting ? 3.2f : 1.6f));
 
             if (dist < 0.1f || sq.AnchorPos.DistanceSquaredTo(sq.ProgressOrigin) > 0.64f || (engagedInSquad > 0 && !sq.ForceMarch))
             {
@@ -768,7 +778,7 @@ public sealed class SquadSystem
                         else if (fortresses.IsOnRubble(sq.AnchorPos)) moveSpeed *= 0.75f;
                     }
                 }
-                if (dist > 1.0f && !sq.UseFlowMarch)
+                if (dist > 1.0f && !sq.UseFlowMarch && !unlockMixedPace)
                 {
                     float avgLag = lagSum / aliveInSquad;
                     if (avgLag > CohesionLagStart)
@@ -824,14 +834,34 @@ public sealed class SquadSystem
             }
 
             if (hasPath && isFinalWp && sq.AnchorPos.DistanceTo(plannedWp) <= 0.25f)
+            {
                 sq.PathIndex = sq.PathWaypoints.Length;
+                // One-shot nearest-slot rebind upon arriving at destination rectangle:
+                // prevents cross-formation collisions & orbiting stragglers!
+                if (!sq.RallyMarch && !sq.HasLongGoal && !sq.SettledReordered && engagedInSquad == 0 && aliveInSquad >= 4 && sq.ColumnBlend < 0.35f)
+                {
+                    sq.SettledReordered = true;
+                    sq.AnchorFacing = sq.FinalFacing;
+                    var aliveIds = ExtractLivingAndDetachDead(world, sq);
+                    if (aliveIds.Count > 0)
+                    {
+                        RebuildSquadFormation(world, sq, aliveIds);
+                        foreach (int sidR in aliveIds)
+                        {
+                            k.AllyBypassSideArr[sidR] = 0;
+                            k.HasDetourArr[sidR] = 0;
+                            k.StuckTimerArr[sidR] = 0.0f;
+                        }
+                    }
+                }
+            }
 
             float desiredFacing = sq.FinalFacing;
-            if (useEnv || sq.PathWaypoints.Length > 1)
+            if (!sq.KeepFormationMarch && (useEnv || sq.PathWaypoints.Length > 1))
             {
                 if ((!isFinalWp || dist > FinalFacingRadius) && dist > 0.35f) desiredFacing = toWp.Angle();
             }
-            else desiredFacing = sq.TargetFacing;
+            else desiredFacing = sq.KeepFormationMarch ? sq.FinalFacing : sq.TargetFacing;
 
             float angleDiff = Mathf.AngleDifference(sq.AnchorFacing, desiredFacing);
             float maxTurn = SquadTurnRate * dt;

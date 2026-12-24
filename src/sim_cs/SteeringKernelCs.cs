@@ -254,7 +254,10 @@ public sealed class SteeringKernelCs
                 bool sqSprint = sq.ForceMarch >= 2;
                 byte mState = moraleState[i];
                 bool isRouting = mState >= 2;
-                bool paceMatchedToFoot = sq.FormationSpeedCap > 0.0f && !isRouting;
+                // Only match cavalry/general pace to infantry during calm normal marches;
+                // Attacking, besieging, or double/triple-RMB ForceMarch/Sprint immediately releases full speed!
+                bool paceMatchedToFoot = sq.FormationSpeedCap > 0.0f && !isRouting
+                    && !sqForce && sq.AttackTarget < 0 && sq.SiegeTargetWallId < 0;
                 float effectiveBaseSpeed = paceMatchedToFoot
                     ? MathF.Min(unit.Speed, sq.FormationSpeedCap * 1.05f)
                     : unit.Speed;
@@ -591,15 +594,18 @@ public sealed class SteeringKernelCs
                 bool hasParkedAllyAhead = false;
                 bool hasNearbyAllyForBrace = false;
                 bool inNarrowCorridor = myOnWall || myOnRampOrLadder || myInWater || inChokepoint;
+                float anchorRemSq = (sq.AnchorX - sq.TargetX) * (sq.AnchorX - sq.TargetX) + (sq.AnchorY - sq.TargetY) * (sq.AnchorY - sq.TargetY);
+                bool settlingFormation = !isRally && sq.HasLongGoal == 0 && sq.AttackTarget < 0 && sq.SiegeTargetWallId < 0
+                    && !usingFlowNow && !usedRampFunnel && sq.ForceMarch == 0 && anchorRemSq <= 1.0f;
                 byte previousBypassSide = allyBypassSide[i];
                 bool slowForwardProgress = sVx * marchDirX + sVy * marchDirY < maxSpeed * 0.65f;
-                bool canBypassAlly = !inNarrowCorridor && !usingFlowNow && !usedRampFunnel
-                    && !isRouting && !sParked && sState != 2 && distToSteer > 0.85f
+                bool canBypassAlly = !settlingFormation && !inNarrowCorridor && !usingFlowNow && !usedRampFunnel
+                    && !isRouting && !sParked && sState != 2 && distToSteer > 1.45f
                     && (previousBypassSide != 0 || slowForwardProgress);
                 byte bypassSide = 0;
                 float nearestBlocker = float.PositiveInfinity;
-                float allySepScale = myOnRampOrLadder ? 0.18f : (inNarrowCorridor ? 0.25f : 1.0f);
-                float allyRelaxScale = myOnRampOrLadder ? 0.12f : (inNarrowCorridor ? 0.18f : 0.36f);
+                float allySepScale = myOnRampOrLadder ? 0.18f : (inNarrowCorridor ? 0.25f : (settlingFormation ? 0.42f : 1.0f));
+                float allyRelaxScale = myOnRampOrLadder ? 0.12f : (inNarrowCorridor ? 0.18f : (settlingFormation ? 0.20f : 0.36f));
 
                 for (int k = 0; k < sepCount; k++)
                 {
@@ -776,8 +782,9 @@ public sealed class SteeringKernelCs
                 }
                 else
                 {
-                    float steerTolerance = hasDetour[i] != 0 && OutClearDetour[i] == 0 ? 0.025f : 0.08f;
-                    if (!isParkedNow && distToSteer > steerTolerance)
+                    float steerTolerance = hasDetour[i] != 0 && OutClearDetour[i] == 0 ? 0.025f : (settlingFormation ? 0.22f : 0.08f);
+                    bool settledByCrowd = settlingFormation && sStuck >= 1.15f && distToSlot <= 2.2f;
+                    if (!isParkedNow && !settledByCrowd && distToSteer > steerTolerance)
                     {
                         // Hustle into formation slots noticeably faster when reforming/stretching/rotating in place
                         bool reformingFormation = !isRally && !usingFlowNow && sq.HasLongGoal == 0 && sq.ForceMarch == 0 && distToSlot > 0.55f;

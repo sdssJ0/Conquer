@@ -89,6 +89,8 @@ public sealed class Squad
     public int DensityPreset = 1;
     public bool ForceMarch;
     public bool Sprint;
+    public bool KeepFormationMarch;
+    public bool SettledReordered;
     public int SiegeTargetWallId = -1;
 
     public float GuideIssuedAt = float.NegativeInfinity;
@@ -124,6 +126,9 @@ public sealed class Squad
 
     // Phase 3: Gradual morale, physical deserters & provost chase
     public int PeakLivingCount;
+    public float SurrenderRefusedAt = -1000.0f;
+    public int SurrenderRefuseCount;
+    public int SurrenderRefuseAliveSnap;
     public bool IsDeserter;
     public int OriginFaction = -1;
     public int OriginSquadId = -1;

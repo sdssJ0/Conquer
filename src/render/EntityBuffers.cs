@@ -36,7 +36,7 @@ public partial class EntityBuffers : RefCounted
 #endif
 
     private readonly record struct Instance(Vector2 Position, float Facing, int Variant,
-        float Ratio, Vector4 Custom, bool Resting, bool IsGeneral, bool DimmedOutOfSight);
+        float Ratio, Vector4 Custom, bool Resting, bool IsGeneral, bool DimmedOutOfSight, byte Rank);
     private readonly List<Instance>[] _visible = { new(), new(), new(), new() };
     public int HealthCount => _bars.Count;
     private readonly Dictionary<MultiMesh, float> _variation = new();
@@ -47,15 +47,18 @@ public partial class EntityBuffers : RefCounted
     private static int Round(float value) => (int)MathF.Round(value, MidpointRounding.AwayFromZero);
 
     // Float32 INSTANCE_CUSTOM.b represents all integers through 2^24 exactly.
+    // Bits 0..5: moisture (0..63), Bits 6..7: veterancy rank (0=Recruit, 1=Veteran, 2=Elite).
     // The spear batch uses bits 21..23 for lowering the pole instead of shield recoil.
-    internal static int PackPose(in Sim.SimKernel.UnitView unit, in Sim.SimKernel.Visual visual, int family, int moisture)
+    internal static int PackPose(in Sim.SimKernel.UnitView unit, in Sim.SimKernel.Visual visual, int family, int moisture, byte rank = 0)
     {
         int swing = Round((Math.Clamp(visual.Swing, -0.36f, 0.36f) + 0.36f) / 0.72f * 30);
         int bank = 15 + Round(Math.Clamp(visual.Turn * unit.Speed / 30, -1, 1) * 15);
         int equipment = visual.Shield ? 1 : 0;
         if (family == 3)
             equipment = unit.Brace >= 0.60f ? 7 : Math.Clamp((int)(unit.Brace * (7f / 0.60f)), 0, 6);
-        return moisture | (Math.Min(unit.Morale, 3) << 8) | (unit.Quiet ? 1024 : 0)
+        int moist6 = Math.Clamp(moisture >> 2, 0, 63);
+        int rank2 = Math.Clamp((int)rank, 0, 3);
+        return moist6 | (rank2 << 6) | (Math.Min(unit.Morale, 3) << 8) | (unit.Quiet ? 1024 : 0)
             | (swing << 11) | (bank << 16) | (equipment << 21);
     }
 
@@ -90,9 +93,10 @@ public partial class EntityBuffers : RefCounted
             }
             int moisture = Round(Math.Clamp(kernel.ViewDepth(p, terrainVersion, fallback) / 0.65f, 0, 1) * 255);
             int family = visual.IsGeneral ? 2 : kernel.SpriteFamily(unit.Type);
-            int pose = PackPose(unit, visual, family, moisture);
+            byte rank = (uint)id < (uint)kernel.RankArr.Length ? kernel.RankArr[id] : (byte)0;
+            int pose = PackPose(unit, visual, family, moisture, rank);
             _visible[family].Add(new(p, unit.Facing, visual.Variant | (unit.Faction << 16),
-                ratio, new(visual.Attack, visual.Hit, pose, orderAt), resting, visual.IsGeneral, false));
+                ratio, new(visual.Attack, visual.Hit, pose, orderAt), resting, visual.IsGeneral, false, rank));
         }
         return new(_visible[0].Count, _visible[1].Count, _visible[2].Count, _visible[3].Count);
     }
@@ -134,9 +138,10 @@ public partial class EntityBuffers : RefCounted
             }
             int moisture = Round(Math.Clamp(depth / 0.65f, 0, 1) * 255);
             int family = visual.IsGeneral ? 2 : kernel.SpriteFamily(unit.Type);
-            int pose = PackPose(unit, visual, family, moisture);
+            byte rank = (uint)id < (uint)kernel.RankArr.Length ? kernel.RankArr[id] : (byte)0;
+            int pose = PackPose(unit, visual, family, moisture, rank);
             _visible[family].Add(new(p, unit.Facing, visual.Variant | (unit.Faction << 16),
-                ratio, new(visual.Attack, visual.Hit, pose, orderAt), resting, visual.IsGeneral, dimmedOutOfSight));
+                ratio, new(visual.Attack, visual.Hit, pose, orderAt), resting, visual.IsGeneral, dimmedOutOfSight, rank));
         }
         return new(_visible[0].Count, _visible[1].Count, _visible[2].Count, _visible[3].Count);
     }
@@ -200,7 +205,8 @@ public partial class EntityBuffers : RefCounted
             }
             color.A = (MathF.Round((1 - row.Ratio) * 15, MidpointRounding.AwayFromZero) * 16 + (variant & 15)) / 255f;
             int at = index * 16;
-            float scale = (0.97f + 0.06f * value) * (row.IsGeneral ? 1.28f : 1.0f);
+            float rankScale = row.Rank >= 2 ? 1.12f : (row.Rank == 1 ? 1.06f : 1.0f);
+            float scale = (0.97f + 0.06f * value) * (row.IsGeneral ? 1.28f : rankScale);
             Write(data, at, new Vector2(px, py), Vector2.One * scale, row.Facing, color);
             data[at + 12] = custom.X;
             data[at + 13] = custom.Y;

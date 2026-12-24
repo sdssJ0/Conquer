@@ -35,6 +35,12 @@ public static class ParleySystem
         public float PlayerAvgStamina;
         public float TargetAvgStamina;
         public bool PlayerHasHighGround;
+        public bool EnemyGeneralAlive;
+        public bool IsEncircled;
+        public bool IsStarving;
+        public bool IsNegotiatedSoftened;
+        public bool CanDemandSurrender;
+        public string SurrenderBlockReason = string.Empty;
         public float Leverage; // -100..+100
         public float GiftCost;
         public float TruceCost;
@@ -116,10 +122,102 @@ public static class ParleySystem
             ? Math.Clamp(0.10f + op * 0.006f + world.Reputation.Honor * 0.004f, 0.05f, 0.85f)
             : Math.Clamp(0.38f + op * 0.006f + world.Reputation.Renown * 0.003f + world.Reputation.Honor * 0.0025f, 0.10f, 0.95f);
 
-        // Surrender requires meaningful superiority or heavy renown/dread pressure (bandits are easier to sway)
-        float banditBonus = fac == FactionDefs.Bandit ? 0.18f : (fac == FactionDefs.Militia ? 0.10f : 0.0f);
-        float surrenderChance = Math.Clamp(0.05f + (ratio - 1.25f) * 0.36f + leverage * 0.0035f + banditBonus, 0.0f, 0.92f);
-        if (targetStr > playerStr * 1.15f) surrenderChance = MathF.Min(surrenderChance, 0.08f);
+        // Hard tactical surrender prerequisites:
+        // Requires killing/absence of enemy general, genuine encirclement/starvation, or prior diplomatic softening —
+        // AND strictly blocks spam-clicking after refusal!
+        bool enemyGeneralAlive = world.Generals != null
+            && world.Generals.GetNearestGeneralForFaction(fac, targetPos, 95.0f) != null;
+
+        int encircleMask = 0;
+        int encirclingDirs = 0;
+        var flankAngles = new List<float>(8);
+        const float encRadSq = 68.0f * 68.0f;
+        foreach (var other in world.Squads)
+        {
+            if (!other.SimActive || (other.Faction != FactionDefs.Player && !world.Diplomacy.IsAllied(FactionDefs.Player, other.Faction)))
+                continue;
+            if (world.GetSquadAliveCount(other.Id) < 5) continue;
+            var pos = world.GetSquadCentroid(other.Id);
+            if (pos.DistanceSquaredTo(targetPos) > encRadSq) continue;
+            float ang = (pos - targetPos).Angle();
+            flankAngles.Add(ang);
+            int q = ((int)MathF.Floor((ang + MathF.PI) / (MathF.PI * 0.5f))) & 3;
+            if ((encircleMask & (1 << q)) == 0) { encircleMask |= (1 << q); encirclingDirs++; }
+        }
+        bool widePincer = false;
+        for (int a = 0; a < flankAngles.Count && !widePincer; a++)
+            for (int b = a + 1; b < flankAngles.Count; b++)
+                if (MathF.Abs(Mathf.AngleDifference(flankAngles[a], flankAngles[b])) >= 2.25f) { widePincer = true; break; } // >= ~129 deg pincer
+        bool isEncircled = (encirclingDirs >= 3 || (encirclingDirs >= 2 && widePincer)) && ratio >= 1.40f;
+
+        bool isStarving = sq.Rations <= 5.0f;
+        if (!isStarving && world.Fortresses != null)
+        {
+            foreach (var f in world.Fortresses.Fortresses)
+                if (!f.IsCamp && f.OwnerFaction == fac && f.GrainStock <= 1.0f && f.Center.DistanceSquaredTo(targetPos) <= 65.0f * 65.0f)
+                { isStarving = true; break; }
+        }
+        bool isSoftened = rel == DiplomaticRelation.Truce || op >= 15.0f;
+
+        // Check anti-spam refusal lock
+        const float RefusalCooldownSec = 45.0f;
+        int sqAliveNow = Math.Max(1, world.GetSquadAliveCount(sq.Id));
+        bool canSurrender = true;
+        string blockReason = string.Empty;
+
+        if (sq.SurrenderRefuseCount >= 2)
+        {
+            canSurrender = false;
+            blockReason = "敌军已决意死战，本战不再受降";
+        }
+        else if (sq.SurrenderRefuseCount == 1)
+        {
+            float sinceRefuse = world.SimTime - sq.SurrenderRefusedAt;
+            bool heavyLossSince = sq.SurrenderRefuseAliveSnap > 0 && sqAliveNow <= (int)(sq.SurrenderRefuseAliveSnap * 0.72f);
+            bool newLeverage = !enemyGeneralAlive || isEncircled || isStarving || heavyLossSince;
+            if (sinceRefuse < RefusalCooldownSec)
+            {
+                canSurrender = false;
+                blockReason = $"刚拒降，需待 {(int)MathF.Ceiling(RefusalCooldownSec - sinceRefuse)}s 后再议";
+            }
+            else if (!newLeverage)
+            {
+                canSurrender = false;
+                blockReason = "此前已拒降，需斩将、合围或再重创方能重议";
+            }
+        }
+
+        if (canSurrender)
+        {
+            bool metMajorCondition =
+                (!enemyGeneralAlive && ratio >= 1.55f)
+                || ((isEncircled || isStarving) && ratio >= 1.40f)
+                || (isSoftened && (fac != FactionDefs.Imperial ? (ratio >= 1.45f || op >= 30.0f) : (!enemyGeneralAlive || isEncircled || op >= 40.0f)));
+            if (!metMajorCondition)
+            {
+                canSurrender = false;
+                if (enemyGeneralAlive && !isEncircled && !isStarving)
+                    blockReason = "敌将尚存且未成合围（需先斩将、合围断粮或谈判软化）";
+                else
+                    blockReason = "兵力威压不足（需形成优势合围或谈判软化）";
+            }
+        }
+
+        float surrenderChance = 0.0f;
+        if (canSurrender)
+        {
+            float factionMod = fac == FactionDefs.Bandit ? 0.12f
+                : (fac == FactionDefs.Militia ? 0.08f
+                : (fac == FactionDefs.Imperial ? -0.16f : 0.0f));
+            float condScore = (!enemyGeneralAlive ? 0.24f : 0.0f)
+                + (isEncircled ? 0.28f : 0.0f)
+                + (isStarving ? 0.22f : 0.0f)
+                + (isSoftened ? 0.18f : 0.0f)
+                + Math.Clamp((ratio - 1.45f) * 0.18f, -0.15f, 0.32f)
+                + Math.Clamp(leverage * 0.002f, -0.10f, 0.15f)
+                + factionMod;
+            surrenderChance = Math.Clamp(0.08f + condScore, 0.08f, 0.88f);
+        }
 
         float extortChance = Math.Clamp(0.25f + (ratio - 1.0f) * 0.38f + world.Reputation.Dread * 0.004f + leverage * 0.0025f, 0.05f, 0.92f);
 
@@ -135,6 +233,12 @@ public static class ParleySystem
             PlayerAvgStamina = pStam,
             TargetAvgStamina = tStam,
             PlayerHasHighGround = highGround,
+            EnemyGeneralAlive = enemyGeneralAlive,
+            IsEncircled = isEncircled,
+            IsStarving = isStarving,
+            IsNegotiatedSoftened = isSoftened,
+            CanDemandSurrender = canSurrender,
+            SurrenderBlockReason = blockReason,
             Leverage = leverage,
             GiftCost = GiftSilverCost,
             TruceCost = truceCost,
@@ -257,6 +361,8 @@ public static class ParleySystem
         var ctx = Evaluate(world, targetSquadId);
         var sq = world?.GetSquad(targetSquadId);
         if (ctx == null || sq == null) return new(false, "目标部队已不在场上");
+        if (!ctx.CanDemandSurrender)
+            return new(false, $"无法劝降：{ctx.SurrenderBlockReason}");
 
         if (world.Rng.Randf() <= ctx.SurrenderChance)
         {
@@ -265,9 +371,24 @@ public static class ParleySystem
             world.Reputation.AddAlignment(4.0f);
             return new(true, $"不战而屈人之兵！{converted} 名{ctx.FactionName}降卒归顺我军！（威望 +5）");
         }
+
+        // Stamp refusal lock on target AND all neighboring same-faction squads (blocks spam-clicking across nearby squads!)
+        var tgtPos = world.GetSquadCentroid(sq.Id);
+        const float stampRadSq = 72.0f * 72.0f;
+        foreach (var other in world.Squads)
+        {
+            if (other.Faction != sq.Faction || !other.SimActive) continue;
+            if (other.Id == sq.Id || world.GetSquadCentroid(other.Id).DistanceSquaredTo(tgtPos) <= stampRadSq)
+            {
+                other.SurrenderRefuseCount++;
+                other.SurrenderRefusedAt = world.SimTime;
+                other.SurrenderRefuseAliveSnap = world.GetSquadAliveCount(other.Id);
+            }
+        }
         world.Diplomacy.SetRelation(FactionDefs.Player, ctx.Faction, DiplomaticRelation.Hostile, world.SimTime);
-        world.Diplomacy.ModifyOpinion(FactionDefs.Player, ctx.Faction, -15.0f);
-        return new(false, $"{ctx.FactionName}宁死不降，拔刃相向！");
+        world.Diplomacy.ModifyOpinion(FactionDefs.Player, ctx.Faction, -18.0f);
+        string lockHint = sq.SurrenderRefuseCount >= 2 ? "（敌军已决意死战，不再受降）" : "（45s内拒降锁，需斩将或合围重创再议）";
+        return new(false, $"{ctx.FactionName}宁死不降，拔刃相向！{lockHint}");
     }
 
     public static ParleyOutcome ExecuteExtort(BattleWorld world, int targetSquadId)

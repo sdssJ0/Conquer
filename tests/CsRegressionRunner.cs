@@ -323,29 +323,18 @@ public partial class CsRegressionRunner : SceneTree
         for (int i = 0; i < 90; i++) w.Step(BattleWorld.FixedDt); // 3s
         bool ok = Assert(campSq.SanityAvg < 99.0f, $"Night awake drained SAN (san={campSq.SanityAvg:F2})");
 
-        // 2) Camp Sleep spawns 6-man auto-sentry and rapidly restores SAN
+        // 2) Camp Sleep keeps full squad intact (NO auto-detached sentries!) and rapidly restores SAN
         var k = w.Kernel;
         foreach (int sid in campSq.SoldierIds) k.SanityArr[sid] = 50.0f;
         campSq.SanityAvg = 50.0f;
         int sentryId = FieldOrders.StartCampSleep(w, campSq, spawnSentry: true);
-        var sentrySq = w.GetSquad(sentryId);
-        ok &= Assert(campSq.IsSleeping && sentrySq != null && sentrySq.IsSentry && w.GetSquadAliveCount(sentryId) == FieldOrders.AutoSentryCount,
-            $"StartCampSleep activated sleep and spawned {FieldOrders.AutoSentryCount}-man sentry");
+        ok &= Assert(campSq.IsSleeping && sentryId == -1 && w.GetSquadAliveCount(campSq.Id) == 18,
+            $"StartCampSleep activates sleep WITHOUT detaching sentries (sentryId={sentryId}, alive={w.GetSquadAliveCount(campSq.Id)})");
 
         for (int i = 0; i < 60; i++) w.Step(BattleWorld.FixedDt); // 2s
         ok &= Assert(campSq.SanityAvg > 53.0f, $"Camp sleep restored SAN rapidly (san={campSq.SanityAvg:F1})");
 
-        // 3) Sentry sighting enemy within 24m wakes camp cleanly (no Camp Panic!)
-        var sPos = w.GetSquadCentroid(sentryId);
-        foreach (int sid in raiderSq.SoldierIds) { k.PosXArr[sid] = sPos.X + 18.0f; k.PosYArr[sid] = sPos.Y; }
-        raiderSq.AnchorPos = sPos + new Vector2(18.0f, 0.0f);
-        for (int i = 0; i < 30; i++) w.Step(BattleWorld.FixedDt);
-        ok &= Assert(!campSq.IsSleeping && w.SimTime >= campSq.CampPanicUntil && w.Sanity.TotalSentryCleanWakes > 0,
-            $"Sentry woke camp cleanly without panic (sleeping={campSq.IsSleeping}, cleanWakes={w.Sanity.TotalSentryCleanWakes})");
-
-        // 4) Unguarded sleeping camp hit by NightRaid within 11m triggers Camp Panic & NightRaid shock!
-        foreach (int sid in sentrySq.SoldierIds) k.KillSoldier(k.HandlesArr[sid]);
-        FieldOrders.StartCampSleep(w, campSq, spawnSentry: false);
+        // 3) Unguarded sleeping camp hit by NightRaid within 11m triggers Camp Panic & NightRaid shock!
         float sanBeforeAmbush = campSq.SanityAvg;
         foreach (int sid in raiderSq.SoldierIds) { k.PosXArr[sid] = 8.0f; k.PosYArr[sid] = 0.0f; }
         raiderSq.AnchorPos = new Vector2(8.0f, 0.0f);
@@ -353,7 +342,7 @@ public partial class CsRegressionRunner : SceneTree
         ok &= Assert(!campSq.IsSleeping && w.SimTime < campSq.CampPanicUntil && campSq.SanityAvg < sanBeforeAmbush - 20.0f && w.Sanity.TotalNightRaidStrikes > 0,
             $"Unguarded NightRaid triggered Camp Panic & first-strike shock (panicUntil={campSq.CampPanicUntil:F1}, san={campSq.SanityAvg:F1}, strikes={w.Sanity.TotalNightRaidStrikes})");
 
-        if (ok) GD.Print("PASS: Phase 4 SAN, Camp Sleep, Auto-Sentry Clean Wake, Camp Panic & NightRaid Shock");
+        if (ok) GD.Print("PASS: Phase 4 SAN, Camp Sleep (No Auto-Sentries), Camp Panic & NightRaid Shock");
         return ok;
     }
 
@@ -543,7 +532,7 @@ public partial class CsRegressionRunner : SceneTree
         unit.Brace = 0.60f;
         int brace = EntityBuffers.PackPose(unit, visual, 3, 127);
         ok &= Assert((march >> 21) == 0 && (lowering >> 21) == 6 && (brace >> 21) == 7
-            && (int)(float)brace == brace && (brace & 255) == 127, "Spear readiness and wetness survive float packing");
+            && (int)(float)brace == brace && (brace & 63) == (127 >> 2), "Spear readiness and wetness survive float packing");
         return ok;
     }
 
@@ -1705,7 +1694,70 @@ public partial class CsRegressionRunner : SceneTree
             else footMaxX = MathF.Max(footMaxX, kM.PosXArr[sid]);
         }
         ok &= Assert(mountedMaxX <= footMaxX + 1.5f && footMaxX > 6.0f,
-            $"Merged Cavalry & General adapt to Infantry speed and never rush ahead (footMaxX={footMaxX:F1}m, mountedMaxX={mountedMaxX:F1}m)");
+            $"Merged Cavalry & General adapt to Infantry speed on normal march (footMaxX={footMaxX:F1}m, mountedMaxX={mountedMaxX:F1}m)");
+
+        // 1b) ForceMarch (double-RMB) unlocks cavalry full speed even in a mixed squad!
+        wMix.IssueSquadMoveOrder(mergedId, new Vector2(110.0f, 0.0f), 0.0f, forceMarch: true);
+        for (int t = 0; t < 45; t++) wMix.Step(BattleWorld.FixedDt);
+        float footFmMaxX = float.NegativeInfinity, mntFmMaxX = float.NegativeInfinity;
+        foreach (int sid in mergedSq.SoldierIds)
+        {
+            if (kM.AliveArr[sid] == 0) continue;
+            if (kM.IsUnitMounted(kM.UnitTypeIdArr[sid])) mntFmMaxX = MathF.Max(mntFmMaxX, kM.PosXArr[sid]);
+            else footFmMaxX = MathF.Max(footFmMaxX, kM.PosXArr[sid]);
+        }
+        ok &= Assert(mntFmMaxX > footFmMaxX + 1.5f,
+            $"Double-RMB ForceMarch unlocks cavalry speed in mixed squad (foot={footFmMaxX:F1}m, cav={mntFmMaxX:F1}m)");
+
+        // 1c) Alt+RMB KeepFormationMarch preserves intact rectangular formation & settles cleanly without orbiting stragglers!
+        var wForm = new BattleWorld(511);
+        wForm.Reset(511);
+        wForm.AiEnabled = false;
+        wForm.FogOfWarEnabled = false;
+        var rectSq = wForm.SpawnSquad(FactionDefs.Player, UnitDefs.Infantry, 30, new Vector2(0.0f, 0.0f), 0.0f, 10);
+        wForm.EnsureNavGridReady();
+        wForm.IssueSquadMoveOrder(rectSq.Id, new Vector2(22.0f, 0.0f), 0.0f, forceFormation: true, keepFormationMarch: true);
+        ok &= Assert(rectSq.KeepFormationMarch && rectSq.ForceFormation, "Alt+RMB sets KeepFormationMarch & ForceFormation");
+        for (int t = 0; t < 240; t++) wForm.Step(BattleWorld.FixedDt); // 8s -> arrive & settle
+        int movingStragglers = 0;
+        var kF = wForm.Kernel;
+        foreach (int sid in rectSq.SoldierIds)
+        {
+            if (kF.AliveArr[sid] == 0) continue;
+            float spdSq = kF.VelXArr[sid] * kF.VelXArr[sid] + kF.VelYArr[sid] * kF.VelYArr[sid];
+            if (spdSq > 0.35f) movingStragglers++;
+        }
+        ok &= Assert(rectSq.SettledReordered && movingStragglers <= 1 && rectSq.ColumnBlend < 0.05f,
+            $"KeepFormationMarch holds rectangle & settles cleanly without orbiting stragglers (reordered={rectSq.SettledReordered}, moving={movingStragglers}, colBlend={rectSq.ColumnBlend:F2})");
+
+        // 1d) Strict Surrender Prerequisites + Anti-Spam Refusal Lock
+        var wSur = new BattleWorld(512);
+        wSur.Reset(512);
+        wSur.AiEnabled = false;
+        wSur.FogOfWarEnabled = false;
+        wSur.SpawnSquad(FactionDefs.Player, UnitDefs.Infantry, 45, new Vector2(-30.0f, 0.0f), 0.0f, 9);
+        var eSur = wSur.SpawnSquad(FactionDefs.Imperial, UnitDefs.Infantry, 15, new Vector2(0.0f, 0.0f), MathF.PI, 5);
+        var eGen = wSur.Generals.AttachGeneralToSquad(wSur, eSur, "敌将");
+        var ctxBlocked = ParleySystem.Evaluate(wSur, eSur.Id);
+        ok &= Assert(!ctxBlocked.CanDemandSurrender && ctxBlocked.EnemyGeneralAlive,
+            $"Surrender blocked while enemy general alive & unencircled ({ctxBlocked.SurrenderBlockReason})");
+        // Kill enemy general + encircle from opposite flank -> surrender becomes eligible!
+        wSur.Kernel.KillSoldierDirect(eGen.SoldierId, -1, wSur.SimTime);
+        wSur.SpawnSquad(FactionDefs.Player, UnitDefs.Infantry, 15, new Vector2(24.0f, 0.0f), MathF.PI, 5);
+        wSur.SpawnSquad(FactionDefs.Player, UnitDefs.Infantry, 15, new Vector2(0.0f, 24.0f), -MathF.PI * 0.5f, 5);
+        var ctxReady = ParleySystem.Evaluate(wSur, eSur.Id);
+        ok &= Assert(ctxReady.CanDemandSurrender && !ctxReady.EnemyGeneralAlive && ctxReady.IsEncircled,
+            $"Killing general + encirclement unlocks surrender (chance={ctxReady.SurrenderChance:F2})");
+        // Simulate a refusal -> immediately blocks spam-clicking!
+        eSur.SurrenderRefuseCount = 1;
+        eSur.SurrenderRefusedAt = wSur.SimTime;
+        eSur.SurrenderRefuseAliveSnap = wSur.GetSquadAliveCount(eSur.Id);
+        var ctxLocked = ParleySystem.Evaluate(wSur, eSur.Id);
+        ok &= Assert(!ctxLocked.CanDemandSurrender, $"Refusal immediately locks anti-spam cooldown ({ctxLocked.SurrenderBlockReason})");
+
+        // 1e) Veterancy Rank bits packed cleanly into EntityBuffers.PackPose (bits 6..7)
+        int packedElite = EntityBuffers.PackPose(default, default, 0, 255, VeterancySystem.RankElite);
+        ok &= Assert(((packedElite >> 6) & 3) == VeterancySystem.RankElite, "EntityBuffers.PackPose encodes Elite rank cleanly in bits 6..7");
 
         // 2) Real Grain Consumption & Silver Coin Readout: army near Baggage Train & Camp visibly drains net grain!
         var wGrain = new BattleWorld(510);

@@ -16,6 +16,7 @@ varying vec3 hit_pose;
 varying vec2 unit_uv;
 varying vec2 world_m;
 varying vec2 wear;
+varying flat float vet_rank;
 
 void vertex() {
 	instance_tint = COLOR;
@@ -34,7 +35,8 @@ void vertex() {
 	float morale = float((packed_pose >> 8u) & 3u);
 	float color_bits = floor(COLOR.a * 255.0 + 0.5);
 	float seed = mod(color_bits, 16.0) / 15.0;
-	wear = vec2(float(packed_pose & 255u) / 255.0, floor(color_bits / 16.0) / 15.0);
+	wear = vec2(float(packed_pose & 63u) / 63.0, floor(color_bits / 16.0) / 15.0);
+	vet_rank = float((packed_pose >> 6u) & 3u);
 	float attack_age = max(0.0, sim_time - INSTANCE_CUSTOM.r);
 	float hit_age = max(0.0, sim_time - INSTANCE_CUSTOM.g);
 	float flash = max(0.0, 1.0 - hit_age / 0.09);
@@ -104,6 +106,19 @@ void fragment() {
 	paper *= 1.0 - 0.14 * smoothstep(0.35, 0.94, wear.y) * rim * mix(0.32, 1.0, abrasions);
 	vec3 tint = mix(paper, vec3(1.0, 0.976, 0.922),
 		hit_pose.x * coverage * 0.85);
+	// Clear Veteran (Rank 1: bright silver-gold rim) & Elite (Rank 2: rich imperial gold rim + crest) markers
+	if (vet_rank > 0.5) {
+		float edge_band = smoothstep(0.22, 0.44, length(unit_uv - 0.5)) * coverage;
+		if (vet_rank > 1.5) {
+			vec3 elite_gold = vec3(1.0, 0.84, 0.28);
+			tint = mix(tint, elite_gold, edge_band * 0.72);
+			float crest = 1.0 - smoothstep(0.06, 0.13, length(unit_uv - vec2(0.44, 0.50)));
+			tint = mix(tint, vec3(1.0, 0.90, 0.44), crest * coverage * 0.82);
+		} else {
+			vec3 vet_silver_gold = vec3(0.95, 0.88, 0.66);
+			tint = mix(tint, vet_silver_gold, edge_band * 0.54);
+		}
+	}
 	float final_alpha = ink.a;
 	if (wear.x > 0.045) {
 		vec2 shadow_uv = vec2(0.5) + (unit_uv - vec2(0.5) - local_shadow * wear.x) / (1.0 + 0.15 * wear.x);

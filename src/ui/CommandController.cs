@@ -102,6 +102,7 @@ public partial class CommandController : Node
     private Vector2 _rmbCurrentWorld;
     private bool _rmbAppendMode;
     private bool _rmbIsFormationDrag;
+    private bool _rmbHoldFormationMode;
     private float _lastArmyRmbTime = -1000.0f;
     private int _lastArmyRmbSquadId = -1;
     private float _lastLmbClickTime = -1000.0f;
@@ -141,6 +142,7 @@ public partial class CommandController : Node
         IsRmbDragging = false;
         _rmbIsFormationDrag = false;
         _rmbAppendMode = false;
+        _rmbHoldFormationMode = false;
         IsPatrolTargeting = false;
         IsSplitBrushActive = false;
         CancelCurvePaint();
@@ -375,6 +377,7 @@ public partial class CommandController : Node
                         IsRmbDragging = true;
                         _rmbIsFormationDrag = false;
                         _rmbAppendMode = mb.ShiftPressed || Input.IsKeyPressed(Key.Shift);
+                        _rmbHoldFormationMode = mb.AltPressed || Input.IsKeyPressed(Key.Alt);
                         _rmbStartScreen = mb.Position;
                         _rmbStartWorld = worldClick;
                         _rmbCurrentWorld = _rmbStartWorld;
@@ -413,6 +416,7 @@ public partial class CommandController : Node
                 else if (IsRmbDragging)
                 {
                     _rmbAppendMode = _rmbAppendMode || mb.ShiftPressed;
+                    _rmbHoldFormationMode = _rmbHoldFormationMode || mb.AltPressed || Input.IsKeyPressed(Key.Alt);
                     _rmbCurrentWorld = GetMouseWorldMeters();
                     if (!_rmbIsFormationDrag && mb.Position.DistanceTo(_rmbStartScreen) >= RmbFormationDragPx)
                         _rmbIsFormationDrag = true;
@@ -470,6 +474,7 @@ public partial class CommandController : Node
                     IsRmbDragging = false;
                     _rmbIsFormationDrag = false;
                     _rmbAppendMode = false;
+                    _rmbHoldFormationMode = false;
                     _previewOrders.Clear();
                 }
             }
@@ -873,18 +878,17 @@ public partial class CommandController : Node
             var sq = World.GetSquad(id);
             if (sq != null && sq.Faction == 0 && sq.IsSleeping) { anySleeping = true; break; }
         }
-        int sentries = 0;
         foreach (int id in SelectedSquadIds)
         {
             var sq = World.GetSquad(id);
             if (sq == null || sq.Faction != 0 || sq.IsDeserter) continue;
             if (anySleeping) FieldOrders.WakeFromSleep(World, sq, panicked: false);
-            else if (FieldOrders.StartCampSleep(World, sq, spawnSentry: true) >= 0) sentries++;
+            else FieldOrders.StartCampSleep(World, sq, spawnSentry: false);
         }
         if (anySleeping)
             TacticalHintRequested?.Invoke("部队已拔营苏醒");
         else
-            TacticalHintRequested?.Invoke(sentries > 0 ? $"部队已扎营休眠（自动派出 {sentries} 支外围哨兵队警戒）" : "部队已扎营休眠（视野缩至8m，快速恢复心神与体力）");
+            TacticalHintRequested?.Invoke("部队已扎营休眠（视野缩至8m，快速恢复心神与体力）");
         OrderSoundRequested?.Invoke("camp", World.GetPlayerArmyCenter());
     }
 
@@ -1623,7 +1627,11 @@ public partial class CommandController : Node
         else
         {
             bool isSiegeClick = IsEnemyWallAt(goal);
-            World.IssueSquadMoveOrder(sq.Id, goal, item.Visual.TargetFacing, forceMove, append, false, false, false, false, sprint);
+            bool keepForm = _rmbHoldFormationMode && !isSiegeClick;
+            float moveFacing = keepForm ? sq.AnchorFacing : item.Visual.TargetFacing;
+            World.IssueSquadMoveOrder(sq.Id, goal, moveFacing, forceMarch: forceMove, append: append,
+                rallyMode: false, preservePending: false, forceFormation: keepForm, preserveStandingOrder: false,
+                sprint: sprint, fromDeferred: false, keepFormationMarch: keepForm);
             if (isSiegeClick || sq.SiegeTargetWallId != -1)
             {
                 World.StampAttackPulse(clickPt, true);
@@ -1732,7 +1740,9 @@ public partial class CommandController : Node
                     if (item.ForcedCols > 0)
                         FormationPresets.ApplyCols(World, dragSq, item.ForcedCols);
                 }
-                World.IssueSquadMoveOrder(item.SquadId, item.Visual.TargetPos, item.Visual.TargetFacing, false, item.Append, false, false, true);
+                World.IssueSquadMoveOrder(item.SquadId, item.Visual.TargetPos, item.Visual.TargetFacing,
+                    forceMarch: false, append: item.Append, rallyMode: false, preservePending: false, forceFormation: true,
+                    preserveStandingOrder: false, sprint: false, fromDeferred: false, keepFormationMarch: _rmbHoldFormationMode);
                 StampGuide(item.SquadId);
             }
         }

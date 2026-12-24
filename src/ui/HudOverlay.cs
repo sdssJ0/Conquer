@@ -571,7 +571,7 @@ public partial class HudOverlay : CanvasLayer
 
         if (ctx.Relation != DiplomaticRelation.Allied)
         {
-            bool preferSurrender = ctx.SurrenderChance >= 0.25f;
+            bool preferSurrender = ctx.CanDemandSurrender && ctx.SurrenderChance >= 0.20f;
             opts.Add(preferSurrender
                 ? new RadialMenuControl.Option
                 {
@@ -855,7 +855,7 @@ public partial class HudOverlay : CanvasLayer
             {
                 Id = "camp_sleep",
                 Label = sq.IsSleeping ? "拔营苏醒" : "扎营休眠",
-                SubLabel = sq.IsSleeping ? "恢复行军视野" : (alive >= FieldOrders.MinSquadSizeForAutoSentry ? "回心神 · 自动派6哨" : "视野8m · 回心神体力"),
+                SubLabel = sq.IsSleeping ? "恢复行军视野" : "视野8m · 快速回心神体力",
                 Accent = new Color("#E5B24C"),
                 Enabled = true,
                 Callback = () => cc.ActionToggleCampSleep(),

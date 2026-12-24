@@ -221,12 +221,15 @@ public partial class InkEventDialog : Control
         });
         if (ctx.Relation != DiplomaticRelation.Allied)
         {
+            string surSub = ctx.CanDemandSurrender
+                ? $"成率 {ctx.SurrenderChance * 100.0f:F0}% · 满足{(ctx.IsEncircled ? "合围" : (!ctx.EnemyGeneralAlive ? "无主帅" : (ctx.IsStarving ? "断粮" : "谈判软化")))}"
+                : ctx.SurrenderBlockReason;
             choices.Add(new Choice
             {
                 Label = "阵前劝降 / 招安收编",
-                SubText = $"成率 {ctx.SurrenderChance * 100.0f:F0}% · 成功直接归顺",
+                SubText = surSub,
                 Accent = new Color("#E5B84B"),
-                Enabled = ctx.SurrenderChance >= 0.04f,
+                Enabled = ctx.CanDemandSurrender,
                 OnSelected = () => onNotice?.Invoke(ParleySystem.ExecuteDemandSurrender(world, ctx.TargetSquadId).NoticeCn),
             });
             choices.Add(new Choice

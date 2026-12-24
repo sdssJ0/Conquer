@@ -481,39 +481,7 @@ public static class FieldOrders
         sq.IdleSleep = false;
         sq.SettleChecks = 0;
 
-        int sentrySquadId = -1;
-        if (spawnSentry && !sq.IsSentry && alive >= MinSquadSizeForAutoSentry)
-        {
-            var k = world.Kernel;
-            var picked = new System.Collections.Generic.List<int>(AutoSentryCount);
-            foreach (int sid in sq.SoldierIds)
-            {
-                if (k.AliveArr[sid] == 0) continue;
-                if (world.Generals.GetGeneralBySoldierId(sid) != null) continue;
-                picked.Add(sid);
-                if (picked.Count >= AutoSentryCount) break;
-            }
-            if (picked.Count >= 4)
-            {
-                var fwd = Vector2.FromAngle(sq.AnchorFacing);
-                var campPos = sq.AnchorPos;
-                var sentryPt = campPos + fwd * SentryPatrolDistM;
-                if (!world.IsPointTraversable(sentryPt, sq.Faction))
-                    sentryPt = campPos + fwd.Orthogonal() * 9.0f;
-                if (!world.IsPointTraversable(sentryPt, sq.Faction))
-                    sentryPt = campPos;
-
-                sentrySquadId = world.DetachSoldiersToNewSquad(picked, sentryPt, sq.AnchorFacing, false);
-                var sentrySq = world.GetSquad(sentrySquadId);
-                if (sentrySq != null)
-                {
-                    sentrySq.SentryForSquadId = sq.Id;
-                    StartPatrol(world, sentrySq, sentryPt, false);
-                }
-            }
-        }
-
-        // Snapshot baseline after optional sentry detachment
+        // Snapshot baseline (no automatic sentry detachment — full squad rests intact!)
         var kernel = world.Kernel;
         sq.Orders.ReserveRestSlots(sq.SoldierIds.Count);
         sq.Orders.RestAlive = 0;
@@ -523,7 +491,7 @@ public static class FieldOrders
             sq.Orders.RestBaseline[i] = (sid, kernel.HpArr[sid]);
             if (kernel.AliveArr[sid] != 0) ++sq.Orders.RestAlive;
         }
-        return sentrySquadId;
+        return -1;
     }
 
     /// <summary>
