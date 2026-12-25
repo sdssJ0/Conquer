@@ -8,6 +8,7 @@ render_mode cull_disabled, diffuse_burley, specular_disabled;
 //    chopping contours into jagged blocks) + fwidth() anti-aliasing on steep cliff bands.
 
 uniform bool use_bspline_height = false;
+uniform bool use_rock_outcrop_mesh = true;
 uniform sampler2D height_tex : filter_linear, repeat_disable;
 uniform vec2 height_origin = vec2(0.0, 0.0);
 uniform float height_step = 2.0;
@@ -127,7 +128,8 @@ void fragment() {
 		n_world = normalize(vec3(-hx, 1.0, -hz));
 	}
 
-	if (rock_mask < 0.01) {
+	if (use_rock_outcrop_mesh || rock_mask < 0.01) {
+		// Smooth C² meadow & gentle foothill relief (sculpted 3D rock outcrops emerge cleanly via hardware Z-test!)
 		NORMAL = normalize(mat3(VIEW_MATRIX) * n_world);
 		ALBEDO = vec3(clamp(ao * 0.90, 0.65, 0.96));
 		ROUGHNESS = 0.96;

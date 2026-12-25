@@ -1105,30 +1105,25 @@ void fragment() {
 			float forest_bed = smoothstep(forest_density_band.x, forest_density_band.y, surface.x) * (1.0 - smoothstep(0.16, 0.26, slope));
 			meadow_col = mix(meadow_col, vec3(0.46, 0.49, 0.25), forest_bed * 0.24);
 
-			// 2. Crisp warm sandstone outcrop albedo with sedimentary strata color bands & dusty talus foot
-			//    (Matches LightingProxy3D rockMask; eliminates pale snow/clay wash!)
+			// 2. Clean warm cream-sandstone outcrop albedo + earthy dusty talus foot
+			//    (Sculpted 3D jittered-hex rock facets on LayerTerrain drive all crisp ridges, terraces & shadows!)
 			vec2 wp_exact = chunk_origin_m + local_m;
 			float edge_warp = sin(wp_exact.x * 0.075 + wp_exact.y * 0.045) * 0.06 + cos(wp_exact.x * 0.042 - wp_exact.y * 0.088) * 0.05;
 			float slope_rock = smoothstep(0.17, 0.40, slope + edge_warp) * smoothstep(4.2, 8.2, h);
 			float peak_rock = smoothstep(12.0, 17.5, h + edge_warp * 14.0) * 0.92;
 			float rock_raw = exposed * max(slope_rock, peak_rock);
-			float rock_mask = smoothstep(0.18, 0.62, rock_raw + (n_med - 0.5) * 0.16);
-			// Warm earthy talus collar where sandstone meets olive meadow
-			float talus_ring = smoothstep(0.05, 0.24, rock_raw) * (1.0 - rock_mask);
-			meadow_col = mix(meadow_col, vec3(0.54, 0.48, 0.31), talus_ring * 0.65);
+			float rock_mask = smoothstep(0.14, 0.46, rock_raw + (n_med - 0.5) * 0.14);
+			// Warm earthy talus collar where sculpted sandstone rock emerges from olive meadow
+			float talus_ring = smoothstep(0.04, 0.22, rock_raw) * (1.0 - rock_mask);
+			meadow_col = mix(meadow_col, vec3(0.55, 0.49, 0.33), talus_ring * 0.62);
 
-			// Tilted sedimentary color layers (cream buff, golden sandstone, warm ochre-tan seams) with fwidth AA
-			float s_warp = sin(wp_exact.x * 0.052 + wp_exact.y * 0.031) * 1.15 + cos(wp_exact.x * 0.027 - wp_exact.y * 0.061) * 0.85;
-			float s_tilt = wp_exact.x * 0.040 - wp_exact.y * 0.024;
-			float strata_p = (h + s_tilt + s_warp) / 2.55;
-			float strata_f = fract(strata_p);
-			float strata_aa = 1.0 - smoothstep(0.28, 0.65, fwidth(strata_p));
-			float layer_id = fract(floor(strata_p) * 0.37);
-			vec3 rock_cream = vec3(0.91, 0.80, 0.60);
-			vec3 rock_gold = vec3(0.81, 0.67, 0.46);
-			vec3 rock_ochre = vec3(0.69, 0.54, 0.36);
-			vec3 rock_band = mix(rock_gold, rock_cream, smoothstep(0.15, 0.78, layer_id * 0.65 + (1.0 - strata_f) * 0.35 * strata_aa));
-			rock_band = mix(rock_band, rock_ochre, smoothstep(0.58, 0.95, strata_f) * 0.44 * strata_aa);
+			// Clean warm sandstone stone base (no smooth concentric ribbon stripes fighting 3D rock facets!)
+			vec3 rock_cream = vec3(0.91, 0.82, 0.66);
+			vec3 rock_buff  = vec3(0.82, 0.71, 0.54);
+			vec3 rock_ochre = vec3(0.71, 0.58, 0.42);
+			float height_bright = smoothstep(6.0, 22.0, h);
+			vec3 rock_band = mix(rock_buff, rock_cream, clamp(height_bright * 0.55 + n_macro * 0.45, 0.0, 1.0));
+			rock_band = mix(rock_band, rock_ochre, smoothstep(0.52, 0.88, n_med) * 0.28 + (1.0 - height_bright) * 0.16);
 			col = mix(meadow_col, rock_band, rock_mask);
 
 			// Crisp miniature tactile micro-grain (sand/grass flock)
