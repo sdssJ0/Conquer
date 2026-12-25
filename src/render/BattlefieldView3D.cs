@@ -123,6 +123,18 @@ public partial class BattlefieldView3D : Node3D
     private ImageTexture _maskTex;
     private ImageTexture _flatMaskTex;
 
+    // Dedicated world-locked constant-resolution (0.75m/px, 384m span) smooth road field texture -> ZERO zoom deformation!
+    private const int RoadTexRes = 512;
+    private const float RoadTexPixelM = 0.75f;
+    private const float RoadTexSpanM = RoadTexRes * RoadTexPixelM; // 384m
+    private const float RoadTexSnapM = 24.0f;
+    private byte[] _roadTexBytes = new byte[RoadTexRes * RoadTexRes];
+    private Image _roadTexImg;
+    private ImageTexture _roadTex;
+    private Vector2 _lastRoadOriginM = new(float.NaN, float.NaN);
+    private TerrainField _lastRoadTerrainRef;
+    private int _lastRoadChunkCount = -1;
+
     // Zero-GC reusable optical 3D water surface buffers
     private float[] _waterSurfY = Array.Empty<float>();
     private float[] _waterDepthArr = Array.Empty<float>();
@@ -203,6 +215,7 @@ public partial class BattlefieldView3D : Node3D
             VertexColorUseAsAlbedo = true,
             ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
             Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
             NoDepthTest = false,
         };
         _previewMat = new StandardMaterial3D
@@ -210,6 +223,8 @@ public partial class BattlefieldView3D : Node3D
             VertexColorUseAsAlbedo = true,
             ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
             Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+            NoDepthTest = true,
         };
 
         var stoneShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_stone_diorama.gdshader");
@@ -414,7 +429,7 @@ public partial class BattlefieldView3D : Node3D
         var ringMesh = BuildRingMesh(_ringMat, 0.58f, 0.44f, 12);
         _selectRingBatch = CreateBatch("SelectionRings25D", ringMesh, MaxMarkerProxies, true, castShadow: false);
 
-        var dotMesh = new CylinderMesh { TopRadius = 0.36f, BottomRadius = 0.36f, Height = 0.08f, RadialSegments = 8, Material = _previewMat };
+        var dotMesh = BuildPreviewGhostMesh(_previewMat);
         _previewDotBatch = CreateBatch("PreviewDots25D", dotMesh, MaxMarkerProxies, true, castShadow: false);
 
         _overlayLinesIm = new ImmediateMesh();
@@ -423,6 +438,7 @@ public partial class BattlefieldView3D : Node3D
             VertexColorUseAsAlbedo = true,
             ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
             Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
             NoDepthTest = true,
         };
         _overlayLinesMesh = new MeshInstance3D
@@ -434,6 +450,12 @@ public partial class BattlefieldView3D : Node3D
             Visible = false,
         };
         AddChild(_overlayLinesMesh);
+
+        _roadTexImg = Image.CreateEmpty(RoadTexRes, RoadTexRes, false, Image.Format.L8);
+        _roadTex = ImageTexture.CreateFromImage(_roadTexImg);
+        _terrainMat.SetShaderParameter("road_mask_tex", _roadTex);
+        _terrainMat.SetShaderParameter("road_size_xz", new Vector2(RoadTexSpanM, RoadTexSpanM));
+        _terrainMat.SetShaderParameter("has_road_tex", false);
     }
 
     public override void _Ready()
@@ -487,20 +509,24 @@ public partial class BattlefieldView3D : Node3D
         // dipping to 18–25° golden dusk/dawn, and 44° cool silver moonlight.
         float t = Mathf.PosMod(timeOfDay, 1.0f);
         float dayU = Math.Clamp((t - 0.22f) / 0.56f, 0.0f, 1.0f);
-        float sunArc = MathF.Sin(dayU * MathF.PI);
+        // CRITICAL: Clamp Sin >= 0! In IEEE-754 float32, MathF.Sin(1.0f * MathF.PI) == -8.74e-8f,
+        // and MathF.Pow(negative, 0.85f) produces NaN -> poisoning sun/sky/fog into a pitch-black screen from 18:43 to 23:59!
+        float sunArc = MathF.Max(0.0f, MathF.Sin(dayU * MathF.PI));
         float dayElevDeg = Mathf.Lerp(17.0f, 54.0f, MathF.Pow(sunArc, 0.85f));
         float elevDeg = Mathf.Lerp(dayElevDeg, 44.0f, night);
         float elevRad = elevDeg * (MathF.PI / 180.0f);
 
         var horiz = new Vector2(ld.X, ld.Y);
-        if (horiz.LengthSquared() < 1e-4f) horiz = new Vector2(-0.55f, -0.83f);
+        if (!float.IsFinite(horiz.X) || !float.IsFinite(horiz.Y) || horiz.LengthSquared() < 1e-4f)
+            horiz = new Vector2(-0.55f, -0.83f);
         horiz = horiz.Normalized();
         float cosE = MathF.Cos(elevRad);
         float sinE = MathF.Sin(elevRad);
         var toLight = new Vector3(horiz.X * cosE, sinE, horiz.Y * cosE).Normalized();
         var toBounce = new Vector3(-horiz.X * 0.9135f, 0.4067f, -horiz.Y * 0.9135f).Normalized();
 
-        if (_lastSunDir == Vector3.Zero || toLight.AngleTo(_lastSunDir) >= 0.012f)
+        if (float.IsFinite(toLight.X) && float.IsFinite(toLight.Y) && float.IsFinite(toLight.Z)
+            && (_lastSunDir == Vector3.Zero || toLight.AngleTo(_lastSunDir) >= 0.012f))
         {
             _lastSunDir = toLight;
             _sunLight.LookAtFromPosition(toLight * 180.0f, Vector3.Zero, Vector3.Up);
@@ -516,9 +542,9 @@ public partial class BattlefieldView3D : Node3D
 
         float lowSun = 1.0f - SmoothStep(20.0f, 40.0f, dayElevDeg);
         var daySunCol = new Color(1.0f, 0.93f, 0.80f).Lerp(new Color(1.0f, 0.70f, 0.40f), lowSun * 0.85f);
-        var moonCol = new Color(0.58f, 0.74f, 1.0f);
+        var moonCol = new Color(0.62f, 0.76f, 1.0f);
         _sunLight.LightColor = daySunCol.Lerp(moonCol, night);
-        _sunLight.LightEnergy = Mathf.Lerp(1.88f, 0.56f, night) * Mathf.Lerp(1.0f, 0.36f, weatherSoften);
+        _sunLight.LightEnergy = Mathf.Lerp(1.88f, 0.72f, night) * Mathf.Lerp(1.0f, 0.42f, weatherSoften);
         _sunLight.ShadowBlur = Mathf.Lerp(1.15f, 2.35f, weatherSoften);
         _sunLight.ShadowOpacity = Mathf.Lerp(0.92f, 0.50f, weatherSoften) * Mathf.Lerp(1.0f, 0.76f, night);
 
@@ -526,9 +552,9 @@ public partial class BattlefieldView3D : Node3D
         _bounceLight.LightEnergy = 0.24f * (1.0f - night) * (1.0f - 0.50f * weatherSoften);
 
         var dayAmb = new Color(0.44f, 0.58f, 0.80f);
-        var nightAmb = new Color(0.16f, 0.24f, 0.42f);
+        var nightAmb = new Color(0.20f, 0.30f, 0.50f);
         _envResource.AmbientLightColor = dayAmb.Lerp(nightAmb, night);
-        _envResource.AmbientLightEnergy = Mathf.Lerp(0.36f, 0.54f, weatherSoften) * Mathf.Lerp(1.0f, 0.58f, night);
+        _envResource.AmbientLightEnergy = Mathf.Lerp(0.36f, 0.54f, weatherSoften) * Mathf.Lerp(1.0f, 0.68f, night);
 
         // Sky & depth fog follow time of day and weather cleanly!
         var dayFog = new Color(0.76f, 0.80f, 0.76f).Lerp(new Color(0.84f, 0.68f, 0.52f), lowSun * 0.65f);
@@ -622,16 +648,64 @@ public partial class BattlefieldView3D : Node3D
         }
 
         SyncTerrainAndRocks(world, terrainLayer, cameraCenterM, viewHalfSizeM);
+        SyncRoadMaskTexture(world, terrainLayer, cameraCenterM);
         SyncFortresses(world);
         SyncVillages(world);
         SyncRoadsides(world, terrainLayer);
         SyncTrees(world, forestCanopy);
         SyncSoldiers(world, interactionState, cameraCenterM, viewHalfSizeM);
         SyncArrows(world, cameraCenterM, viewHalfSizeM, clockSec);
-        SyncPreviewMarkers(world, interactionState);
+        SyncPreviewMarkers(world, interactionState, viewHalfSizeM);
         SyncFireLights(world, cameraCenterM, viewHalfSizeM, clockSec);
 
         LastSyncMs = (Time.GetTicksUsec() - t0) * 0.001f;
+    }
+
+    /// <summary>
+    /// Maintains a world-anchored constant-resolution (0.75m/px, 384m x 384m) smooth road distance-field texture
+    /// completely independent of camera zoom — eliminates road stair-stepping &amp; zoom deformation!
+    /// </summary>
+    private void SyncRoadMaskTexture(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM)
+    {
+        var terrain = world.Terrain;
+        if (terrain == null || terrain.IsFlat || terrainLayer == null || terrainLayer.ChunkNodes.Count == 0)
+        {
+            _terrainMat?.SetShaderParameter("has_road_tex", false);
+            return;
+        }
+
+        float snapX = MathF.Floor((centerM.X - RoadTexSpanM * 0.5f) / RoadTexSnapM) * RoadTexSnapM;
+        float snapZ = MathF.Floor((centerM.Y - RoadTexSpanM * 0.5f) / RoadTexSnapM) * RoadTexSnapM;
+        var origin = new Vector2(snapX, snapZ);
+
+        int chunkCount = terrainLayer.ChunkNodes.Count;
+        bool dirty = terrain != _lastRoadTerrainRef
+            || terrainLayer.RoadsChanged
+            || chunkCount != _lastRoadChunkCount
+            || float.IsNaN(_lastRoadOriginM.X)
+            || origin.DistanceSquaredTo(_lastRoadOriginM) >= RoadTexSnapM * RoadTexSnapM * 0.5f;
+        if (!dirty) return;
+
+        _lastRoadTerrainRef = terrain;
+        _lastRoadChunkCount = chunkCount;
+        _lastRoadOriginM = origin;
+
+        int off = 0;
+        for (int rz = 0; rz < RoadTexRes; rz++)
+        {
+            float wz = origin.Y + (rz + 0.5f) * RoadTexPixelM;
+            for (int cx = 0; cx < RoadTexRes; cx++)
+            {
+                float wx = origin.X + (cx + 0.5f) * RoadTexPixelM;
+                float rv = terrainLayer.SampleLoadedRoadField(new Vector2(wx, wz));
+                _roadTexBytes[off++] = ToByte(rv);
+            }
+        }
+        _roadTexImg.SetData(RoadTexRes, RoadTexRes, false, Image.Format.L8, _roadTexBytes);
+        _roadTex.Update(_roadTexImg);
+        _terrainMat.SetShaderParameter("road_origin_xz", origin);
+        _terrainMat.SetShaderParameter("road_size_xz", new Vector2(RoadTexSpanM, RoadTexSpanM));
+        _terrainMat.SetShaderParameter("has_road_tex", true);
     }
 
     private void EnsureTerrainBuffers(int gridN)
@@ -1687,19 +1761,22 @@ public partial class BattlefieldView3D : Node3D
         mm.VisibleInstanceCount = count;
     }
 
-    private void SyncPreviewMarkers(BattleWorld world, InteractionState interaction)
+    private void SyncPreviewMarkers(BattleWorld world, InteractionState interaction, Vector2 viewHalfSizeM)
     {
         var mm = _previewDotBatch.Multimesh;
         var terrain = world.Terrain;
+        // Scale ribbon thickness gently with zoom so guide lines stay crisp & unmistakable at every distance!
+        float zoomScale = Math.Clamp(MathF.Max(viewHalfSizeM.X, viewHalfSizeM.Y) / 72.0f, 0.72f, 2.25f);
+        float ribbonHalfW = 0.24f * zoomScale;
+        float outlineHalfW = 0.42f * zoomScale;
 
-        // 3D Ground Box-Selection Outline + RMB Command Guide Lines (restores full 2.5D UI feedback!)
         _overlayLinesIm.ClearSurfaces();
-        bool hasLines = false;
-        void BeginLinesIfNeeded()
+        bool hasGeo = false;
+        void BeginTrisIfNeeded()
         {
-            if (hasLines) return;
-            _overlayLinesIm.SurfaceBegin(Mesh.PrimitiveType.Lines);
-            hasLines = true;
+            if (hasGeo) return;
+            _overlayLinesIm.SurfaceBegin(Mesh.PrimitiveType.Triangles);
+            hasGeo = true;
         }
         float SampleOverlayY(Vector2 p)
         {
@@ -1710,61 +1787,153 @@ public partial class BattlefieldView3D : Node3D
                 float rm = EvalRockMaskAt(terrain, null, p, h, sl);
                 if (rm > 0.22f) h = MathF.Max(h, EvalMonolithVisualY(p.X, p.Y, h, sl, rm));
             }
-            return h + 0.35f;
+            return h + 0.42f;
         }
-        void AddGroundSegment(Vector2 a, Vector2 b, Color col, int steps = 8)
+        void AddTri(Vector3 a, Vector3 b, Vector3 c, Color col)
         {
-            BeginLinesIfNeeded();
+            BeginTrisIfNeeded();
             _overlayLinesIm.SurfaceSetColor(col);
+            _overlayLinesIm.SurfaceAddVertex(a);
+            _overlayLinesIm.SurfaceAddVertex(b);
+            _overlayLinesIm.SurfaceAddVertex(c);
+        }
+        void AddRibbonQuad(Vector2 p0, Vector2 p1, Vector2 perp, float halfW, Color col, float yLift = 0.0f)
+        {
+            var a0 = p0 - perp * halfW; var b0 = p0 + perp * halfW;
+            var a1 = p1 - perp * halfW; var b1 = p1 + perp * halfW;
+            var va0 = new Vector3(a0.X, SampleOverlayY(a0) + yLift, a0.Y);
+            var vb0 = new Vector3(b0.X, SampleOverlayY(b0) + yLift, b0.Y);
+            var va1 = new Vector3(a1.X, SampleOverlayY(a1) + yLift, a1.Y);
+            var vb1 = new Vector3(b1.X, SampleOverlayY(b1) + yLift, b1.Y);
+            AddTri(va0, vb0, vb1, col);
+            AddTri(va0, vb1, va1, col);
+        }
+        void AddGuideRibbon(Vector2 a, Vector2 b, Color coreCol, bool addArrowhead, int steps = 10)
+        {
+            var diff = b - a;
+            float dist = diff.Length();
+            if (dist < 0.8f) return;
+            var dir = diff / dist;
+            var perp = new Vector2(-dir.Y, dir.X);
+            var darkBorder = new Color(0.06f, 0.05f, 0.04f, coreCol.A * 0.72f);
+
+            float headLen = addArrowhead ? MathF.Min(dist * 0.40f, 1.85f * zoomScale) : 0.0f;
+            var shaftEnd = b - dir * (headLen * 0.75f);
+
             for (int i = 0; i < steps; i++)
             {
-                var p0 = a.Lerp(b, (float)i / steps);
-                var p1 = a.Lerp(b, (float)(i + 1) / steps);
-                _overlayLinesIm.SurfaceAddVertex(new Vector3(p0.X, SampleOverlayY(p0), p0.Y));
-                _overlayLinesIm.SurfaceAddVertex(new Vector3(p1.X, SampleOverlayY(p1), p1.Y));
+                var p0 = a.Lerp(shaftEnd, (float)i / steps);
+                var p1 = a.Lerp(shaftEnd, (float)(i + 1) / steps);
+                AddRibbonQuad(p0, p1, perp, outlineHalfW, darkBorder, -0.02f);
+                AddRibbonQuad(p0, p1, perp, ribbonHalfW, coreCol, 0.02f);
+            }
+
+            if (addArrowhead && headLen > 0.3f)
+            {
+                var tip = b;
+                var baseC = b - dir * headLen;
+                float wingW = headLen * 0.62f;
+                var lOut = baseC - perp * (wingW + 0.25f * zoomScale);
+                var rOut = baseC + perp * (wingW + 0.25f * zoomScale);
+                var tipOut = tip + dir * (0.28f * zoomScale);
+                AddTri(new Vector3(lOut.X, SampleOverlayY(lOut) - 0.01f, lOut.Y),
+                       new Vector3(rOut.X, SampleOverlayY(rOut) - 0.01f, rOut.Y),
+                       new Vector3(tipOut.X, SampleOverlayY(tipOut) - 0.01f, tipOut.Y), darkBorder);
+
+                var lIn = baseC - perp * wingW;
+                var rIn = baseC + perp * wingW;
+                AddTri(new Vector3(lIn.X, SampleOverlayY(lIn) + 0.04f, lIn.Y),
+                       new Vector3(rIn.X, SampleOverlayY(rIn) + 0.04f, rIn.Y),
+                       new Vector3(tip.X, SampleOverlayY(tip) + 0.04f, tip.Y), coreCol);
             }
         }
 
+        // 1. LMB Box-Selection Ribbon Frame + Soft Fill
         if (interaction != null && interaction.IsBoxSelecting && interaction.SelectionRectWorld.Size.LengthSquared() > 0.05f)
         {
             var r = interaction.SelectionRectWorld;
-            var cBox = interaction.IsSoldierBox ? new Color(0.35f, 0.78f, 1.0f, 0.92f) : new Color(0.98f, 0.84f, 0.30f, 0.95f);
+            var cBox = interaction.IsSoldierBox ? new Color(0.42f, 0.88f, 1.0f, 0.98f) : new Color(1.0f, 0.88f, 0.34f, 0.98f);
             var tl = r.Position;
             var tr = new Vector2(r.End.X, r.Position.Y);
             var br = r.End;
             var bl = new Vector2(r.Position.X, r.End.Y);
-            AddGroundSegment(tl, tr, cBox, 6);
-            AddGroundSegment(tr, br, cBox, 6);
-            AddGroundSegment(br, bl, cBox, 6);
-            AddGroundSegment(bl, tl, cBox, 6);
+            AddGuideRibbon(tl, tr, cBox, false, 6);
+            AddGuideRibbon(tr, br, cBox, false, 6);
+            AddGuideRibbon(br, bl, cBox, false, 6);
+            AddGuideRibbon(bl, tl, cBox, false, 6);
         }
 
-        if (interaction?.PreviewOrders == null || interaction.PreviewOrders.Count == 0)
+        // 2. Persistent Shrinking Guide Ribbons for Selected Squads' Active Orders (disappears on arrival!)
+        bool hasPreview = interaction?.PreviewOrders != null && interaction.PreviewOrders.Count > 0;
+        if (!hasPreview && interaction?.SelectedSquadIds != null)
+        {
+            foreach (int sqId in interaction.SelectedSquadIds)
+            {
+                var sq = world.GetSquad(sqId);
+                if (sq == null || !sq.SimActive || sq.Faction != FactionDefs.Player) continue;
+                var origin = world.GetSquadCentroid(sq.Id);
+                Vector2 dest = Vector2.Inf;
+                Color gCol = new(1.0f, 0.86f, 0.32f, 0.88f);
+                if (sq.AttackId >= 0)
+                {
+                    var tgt = world.GetSquad(sq.AttackId);
+                    if (tgt != null && tgt.SimActive)
+                    {
+                        dest = world.GetSquadCentroid(tgt.Id);
+                        gCol = new Color(1.0f, 0.32f, 0.24f, 0.92f);
+                    }
+                }
+                else if (sq.SiegeTargetWallId >= 0 && world.Fortresses != null && sq.SiegeTargetWallId < world.Fortresses.WallSegments.Count)
+                {
+                    dest = world.Fortresses.WallSegments[sq.SiegeTargetWallId].Center;
+                    gCol = new Color(1.0f, 0.42f, 0.20f, 0.92f);
+                }
+                else if ((sq.OrderKind == OrderKind.Move || sq.OrderKind == OrderKind.Patrol) && sq.PathWaypoints != null && sq.PathWaypoints.Length > 0)
+                {
+                    dest = sq.PathWaypoints[sq.PathWaypoints.Length - 1];
+                }
+                if (float.IsFinite(dest.X) && origin.DistanceSquaredTo(dest) > 2.2f * 2.2f)
+                    AddGuideRibbon(origin, dest, gCol, true, 10);
+            }
+        }
+
+        // 3. Active RMB Preview Order Ribbons + High-Contrast Glowing Formation Destination Ghosts!
+        if (!hasPreview)
         {
             mm.VisibleInstanceCount = 0;
-            if (hasLines) _overlayLinesIm.SurfaceEnd();
-            _overlayLinesMesh.Visible = hasLines;
+            if (hasGeo) _overlayLinesIm.SurfaceEnd();
+            _overlayLinesMesh.Visible = hasGeo;
             return;
         }
 
         int count = 0;
+        float ghostScale = Math.Clamp(zoomScale * 0.88f, 0.85f, 1.45f);
+        var ghostBasis = Basis.FromScale(new Vector3(ghostScale, 1.0f, ghostScale));
         foreach (var item in interaction.PreviewOrders)
         {
             var col = !item.PreviewValid
-                ? new Color(0.92f, 0.28f, 0.24f, 0.85f)
-                : (item.Mode == "detach" ? new Color(0.28f, 0.65f, 0.96f, 0.85f) : new Color(0.95f, 0.74f, 0.22f, 0.85f));
+                ? new Color(1.0f, 0.30f, 0.24f, 0.98f)
+                : (item.Mode == "detach" ? new Color(0.36f, 0.84f, 1.0f, 0.98f) : new Color(1.0f, 0.88f, 0.32f, 0.98f));
             var guideCol = (item.GuideEnemyId >= 0 || item.GuideSiege)
-                ? new Color(0.95f, 0.28f, 0.22f, 0.92f)
+                ? new Color(1.0f, 0.30f, 0.22f, 0.98f)
                 : col;
+
             if (float.IsFinite(item.GuideOrigin.X) && item.GuideOrigin.DistanceSquaredTo(item.TargetPos) > 1.0f)
-                AddGroundSegment(item.GuideOrigin, item.TargetPos, guideCol, 10);
+                AddGuideRibbon(item.GuideOrigin, item.TargetPos, guideCol, true, 10);
+
+            // Bold facing direction arrow at destination center so formation orientation reads at a glance
+            if (item.PreviewValid && float.IsFinite(item.TargetFacing))
+            {
+                var fDir = Vector2.FromAngle(item.TargetFacing);
+                AddGuideRibbon(item.TargetPos - fDir * 0.5f, item.TargetPos + fDir * (3.0f * zoomScale), col, true, 2);
+            }
 
             if (item.WorldSlots != null && item.WorldSlots.Length > 0)
             {
                 for (int i = 0; i < item.WorldSlots.Length && count < MaxMarkerProxies; i++)
                 {
                     var p = item.WorldSlots[i];
-                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, SampleOverlayY(p) - 0.18f, p.Y)));
+                    mm.SetInstanceTransform(count, new Transform3D(ghostBasis, new Vector3(p.X, SampleOverlayY(p) - 0.10f, p.Y)));
                     mm.SetInstanceColor(count, col);
                     count++;
                 }
@@ -1776,15 +1945,15 @@ public partial class BattlefieldView3D : Node3D
                 {
                     var l = item.LocalSlots[i];
                     var p = item.TargetPos + new Vector2(l.X * c - l.Y * s, l.X * s + l.Y * c);
-                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, SampleOverlayY(p) - 0.18f, p.Y)));
+                    mm.SetInstanceTransform(count, new Transform3D(ghostBasis, new Vector3(p.X, SampleOverlayY(p) - 0.10f, p.Y)));
                     mm.SetInstanceColor(count, col);
                     count++;
                 }
             }
         }
         mm.VisibleInstanceCount = count;
-        if (hasLines) _overlayLinesIm.SurfaceEnd();
-        _overlayLinesMesh.Visible = hasLines;
+        if (hasGeo) _overlayLinesIm.SurfaceEnd();
+        _overlayLinesMesh.Visible = hasGeo;
     }
 
     private void SyncFireLights(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM, float clockSec)
@@ -2071,6 +2240,37 @@ public partial class BattlefieldView3D : Node3D
             Vector3 i0 = new(MathF.Cos(a0) * innerR, 0, MathF.Sin(a0) * innerR), i1 = new(MathF.Cos(a1) * innerR, 0, MathF.Sin(a1) * innerR);
             st.AddVertex(i0); st.AddVertex(o1); st.AddVertex(o0);
             st.AddVertex(i0); st.AddVertex(i1); st.AddVertex(o1);
+        }
+        return st.Commit();
+    }
+
+    /// <summary>
+    /// High-contrast glowing 3D destination ghost marker: outer crisp ring + luminous center beacon dome
+    /// so every single formation slot stands out unmistakably on bright sandstone, green grass, snow &amp; night!
+    /// </summary>
+    private static ArrayMesh BuildPreviewGhostMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat); st.SetNormal(Vector3.Up);
+        const int segs = 12;
+        const float outerR = 0.54f;
+        const float innerR = 0.36f;
+        const float coreR = 0.24f;
+        for (int i = 0; i < segs; i++)
+        {
+            float a0 = MathF.Tau * i / segs, a1 = MathF.Tau * (i + 1) / segs;
+            Vector3 o0 = new(MathF.Cos(a0) * outerR, 0.04f, MathF.Sin(a0) * outerR);
+            Vector3 o1 = new(MathF.Cos(a1) * outerR, 0.04f, MathF.Sin(a1) * outerR);
+            Vector3 i0 = new(MathF.Cos(a0) * innerR, 0.04f, MathF.Sin(a0) * innerR);
+            Vector3 i1 = new(MathF.Cos(a1) * innerR, 0.04f, MathF.Sin(a1) * innerR);
+            st.AddVertex(i0); st.AddVertex(o1); st.AddVertex(o0);
+            st.AddVertex(i0); st.AddVertex(i1); st.AddVertex(o1);
+
+            // Raised glowing center puck for clear 3D readability from 52° oblique camera
+            Vector3 cTop = new(0.0f, 0.22f, 0.0f);
+            Vector3 c0 = new(MathF.Cos(a0) * coreR, 0.06f, MathF.Sin(a0) * coreR);
+            Vector3 c1 = new(MathF.Cos(a1) * coreR, 0.06f, MathF.Sin(a1) * coreR);
+            st.AddVertex(c0); st.AddVertex(c1); st.AddVertex(cTop);
         }
         return st.Commit();
     }

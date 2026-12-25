@@ -5,7 +5,11 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 // Renders velvety olive meadows, sandy dirt roads, fortress courtyards, animated optical rivers/fords,
 // seasonal Spring/Summer/Autumn/Winter palettes, and Fog of War directly in the main 3D scene!
 
-uniform sampler2D surface_mask_tex : filter_linear, repeat_disable; // R=rockMask, G=roadMask, B=waterDepthNorm, A=court/ford
+uniform sampler2D surface_mask_tex : filter_linear, repeat_disable; // R=rockMask, G=roadMask(legacy), B=waterDepthNorm, A=court/ford
+uniform sampler2D road_mask_tex    : filter_linear, repeat_disable; // Dedicated world-locked 0.75m/px smooth road distance field (zero zoom deformation!)
+uniform vec2 road_origin_xz = vec2(0.0);
+uniform vec2 road_size_xz   = vec2(384.0);
+uniform bool has_road_tex   = false;
 uniform sampler2D riverbed_pebbles_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D riverbed_normal_tex  : hint_normal, filter_linear_mipmap, repeat_enable;
 uniform bool has_riverbed_tex = false;
@@ -84,13 +88,27 @@ void fragment() {
 	vec3 court_col = vec3(0.62, 0.54, 0.39) * (0.94 + 0.12 * n_micro);
 	col = mix(col, court_col, court_mask * 0.78);
 
-	// 3. Winding warm dirt roads with natural dusty shoulders
-	float road_edge = smoothstep(0.12, 0.44, road_mask + (n_med - 0.5) * 0.18);
-	float road_core = smoothstep(0.38, 0.68, road_mask + (n_fine - 0.5) * 0.12);
-	vec3 dirt_shoulder = vec3(0.51, 0.42, 0.28);
-	vec3 dirt_track = vec3(0.67, 0.55, 0.38) * (0.93 + 0.14 * n_micro);
-	col = mix(col, dirt_shoulder, road_edge * 0.52 * (1.0 - court_mask * 0.5));
-	col = mix(col, dirt_track, road_core * 0.88 * (1.0 - court_mask * 0.5));
+	// 3. World-Locked High-Res Blended Ancient Dirt Roads (ZERO zoom deformation + seamless grass verge!)
+	float road_val = road_mask;
+	if (has_road_tex && road_size_xz.x > 1.0) {
+		vec2 ruv = (wxz - road_origin_xz) / road_size_xz;
+		if (all(greaterThanEqual(ruv, vec2(0.002))) && all(lessThanEqual(ruv, vec2(0.998)))) {
+			road_val = texture(road_mask_tex, ruv).r;
+		}
+	}
+	float road_dry = 1.0 - smoothstep(0.06, 0.22, water_norm);
+	float road_noise = (n_med - 0.5) * 0.14 + (n_fine - 0.5) * 0.08;
+	float verge_mask = smoothstep(0.18, 0.52, road_val + road_noise) * road_dry * (1.0 - court_mask * 0.65);
+	float track_mask = smoothstep(0.46, 0.78, road_val + road_noise * 0.65) * road_dry * (1.0 - court_mask * 0.65);
+	// Subtle twin wheel-ruts & compacted center crown
+	float rut_band = smoothstep(0.56, 0.72, road_val) * (1.0 - smoothstep(0.80, 0.96, road_val));
+	float pebble_grit = _noise2(wxz * 3.2) * 0.55 + n_micro * 0.45;
+	vec3 verge_col = mix(meadow * 0.94, vec3(0.50, 0.45, 0.27), 0.65) * (0.94 + 0.12 * n_fine);
+	vec3 track_col = vec3(0.64, 0.54, 0.37) * (0.90 + 0.18 * pebble_grit);
+	track_col = mix(track_col, vec3(0.54, 0.44, 0.29), rut_band * 0.32); // worn slightly darker ruts
+	col = mix(col, verge_col, verge_mask * 0.72);
+	col = mix(col, track_col, track_mask * 0.86);
+	float road_core = track_mask;
 
 	// 4. Winter snow cover on gentle slopes & meadows
 	vec3 wn = normalize(v_world_normal);

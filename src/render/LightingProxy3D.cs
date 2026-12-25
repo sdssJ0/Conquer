@@ -682,7 +682,8 @@ public partial class LightingProxy3D : Node2D
         // dipping dramatically to ~20-28° at Dawn/Dusk (5x-7x longer golden shadows!), and ~48° moonlight.
         float t = Mathf.PosMod(timeOfDay, 1.0f);
         float dayU = Math.Clamp((t - 0.22f) / 0.56f, 0.0f, 1.0f);
-        float sunArc = MathF.Sin(dayU * MathF.PI);
+        // Clamp Sin >= 0: in float32, MathF.Sin(MathF.PI) == -8.74e-8f, and Pow(neg, 1.15f) == NaN!
+        float sunArc = MathF.Max(0.0f, MathF.Sin(dayU * MathF.PI));
         float dayElevDeg = Mathf.Lerp(15.0f, 75.0f, MathF.Pow(sunArc, 1.15f));
         float elevDeg = Mathf.Lerp(dayElevDeg, 48.0f, night);
         float elevRad = elevDeg * (MathF.PI / 180.0f);

@@ -141,6 +141,31 @@ public partial class TerrainLayer : Node2D
             return RoadField.GetPixel(x, y).R > 1.0f - MathF.Min(2.95f, clearance) / 3.0f;
         }
 
+        public float SampleRoadField(Vector2 p)
+        {
+            float v = 0.0f;
+            foreach (var stop in Stops)
+            {
+                float d = p.DistanceTo(stop.Center);
+                float r = stop.Radius + 1.8f;
+                if (d < r) v = MathF.Max(v, 1.0f - Mathf.SmoothStep(stop.Radius * 0.45f, r, d));
+            }
+            if (RoadField == null) return v;
+            var q = (p - Position / RenderConstants.PixelsPerMeter) * RoadMask.Scale + Vector2.One;
+            float fx = Math.Clamp(q.X, 0.0f, RoadMask.Size - 1.001f);
+            float fy = Math.Clamp(q.Y, 0.0f, RoadMask.Size - 1.001f);
+            int x0 = (int)fx, y0 = (int)fy;
+            int x1 = Math.Min(x0 + 1, RoadMask.Size - 1);
+            int y1 = Math.Min(y0 + 1, RoadMask.Size - 1);
+            float tx = fx - x0, ty = fy - y0;
+            float r00 = RoadField.GetPixel(x0, y0).R;
+            float r10 = RoadField.GetPixel(x1, y0).R;
+            float r01 = RoadField.GetPixel(x0, y1).R;
+            float r11 = RoadField.GetPixel(x1, y1).R;
+            float rv = Mathf.Lerp(Mathf.Lerp(r00, r10, tx), Mathf.Lerp(r01, r11, tx), ty);
+            return MathF.Max(v, rv);
+        }
+
         public bool SetLod(int newLod)
         {
             if (newLod == LodLevel) return false;
@@ -384,6 +409,14 @@ public partial class TerrainLayer : Node2D
         const float csM = TerrainField.ChunkSizeM;
         var key = new Vector2I((int)MathF.Floor(p.X / csM), (int)MathF.Floor(p.Y / csM));
         return ChunkNodes.TryGetValue(key, out var node) && node.OnRoad(p, clearance);
+    }
+
+    public float SampleLoadedRoadField(Vector2 p)
+    {
+        if (ChunkNodes.Count == 0) return 0.0f;
+        const float csM = TerrainField.ChunkSizeM;
+        var key = new Vector2I((int)MathF.Floor(p.X / csM), (int)MathF.Floor(p.Y / csM));
+        return ChunkNodes.TryGetValue(key, out var node) ? node.SampleRoadField(p) : 0.0f;
     }
 
     public void SetTerrainShaderParam(StringName paramName, Variant value)

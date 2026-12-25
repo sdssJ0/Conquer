@@ -34,8 +34,22 @@ public partial class Battlefield25DAudit : SceneTree
         if (img == null || img.IsEmpty()) throw new InvalidOperationException("Empty framebuffer: " + name);
         string p = Path.Combine(_outDir, name + ".png");
         if (img.SavePng(p) != Error.Ok) throw new InvalidOperationException("Failed to save: " + p);
+        // Verify non-black framebuffer (guards against evening/night NaN black-screen regressions!)
+        double lumSum = 0.0;
+        int samples = 0;
+        for (int y = img.GetHeight() / 6; y < img.GetHeight() * 5 / 6; y += 32)
+        {
+            for (int x = img.GetWidth() / 6; x < img.GetWidth() * 5 / 6; x += 32)
+            {
+                var c = img.GetPixel(x, y);
+                lumSum += c.R * 0.299 + c.G * 0.587 + c.B * 0.114;
+                samples++;
+            }
+        }
+        double avgLum = samples > 0 ? lumSum / samples : 0.0;
+        if (avgLum < 0.06) throw new InvalidOperationException($"BLACK SCREEN DETECTED in {name}: avgLum={avgLum:F4}");
         var v3 = _game.BattlefieldView3D;
-        GD.Print($"CAPTURED 25D {name} | is25D={_game.Is25DMode} trees={v3.ActiveTreeCount} pines={v3.ActivePineCount} boulders={v3.ActiveBoulderCount} shrubs={v3.ActiveShrubCount} soldiers={v3.ActiveSoldierCount} fires={v3.ActiveFireCount} syncMs={v3.LastSyncMs:F2}");
+        GD.Print($"CAPTURED 25D {name} | avgLum={avgLum:F3} is25D={_game.Is25DMode} trees={v3.ActiveTreeCount} pines={v3.ActivePineCount} boulders={v3.ActiveBoulderCount} shrubs={v3.ActiveShrubCount} soldiers={v3.ActiveSoldierCount} fires={v3.ActiveFireCount} syncMs={v3.LastSyncMs:F2}");
     }
 
     public override bool _Process(double delta)
@@ -59,6 +73,9 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.FocusOnMeters(fortPos + new Vector2(-26.0f, 2.0f));
                     _game.Camera3D.SetDistanceImmediate(86.0f);
                     _game.Camera3D.SetYawImmediate(-0.26f); // classic ~15° isometric 3/4 view showing river, troops & castle!
+                    // Issue a move order to selected player squad so the bold 3D ribbon guide line is verified in capture!
+                    if (_game.CommandController.SelectedSquadIds.Count > 0)
+                        _game.World.IssueSquadMoveOrder(_game.CommandController.SelectedSquadIds[0], fortPos + new Vector2(-18.0f, 4.0f), 0.0f);
                     _game.World.EnvClock.SetTimeOfDay(0.44f);
                     _game.World.SyncEnvConditions();
                     break;
@@ -69,7 +86,8 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 85:
                     SaveFrame("b25d_siege_dusk");
-                    _game.World.EnvClock.SetTimeOfDay(0.02f);
+                    // Test 21:07 (t=0.88 -> dayU==1.0f), the EXACT evening/night window that previously caused NaN black screen!
+                    _game.World.EnvClock.SetTimeOfDay(0.88f);
                     _game.World.SyncEnvConditions();
                     break;
                 case 105:
@@ -79,6 +97,16 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 145:
                     _game.TimeScale = 0.0f;
+                    _game.World.FogOfWarEnabled = true;
+                    _game.World.RefreshVision();
+                    _game.Camera3D.FocusOnMeters(new Vector2(0.0f, 0.0f));
+                    _game.Camera3D.SetDistanceImmediate(96.0f);
+                    _game.Camera3D.SetYawImmediate(-0.20f);
+                    _game.World.EnvClock.SetTimeOfDay(0.86f); // 20:38 evening/night WITH Fog of War ON!
+                    _game.World.SyncEnvConditions();
+                    break;
+                case 178:
+                    SaveFrame("b25d_infinite_night_fow");
                     _game.World.FogOfWarEnabled = false;
                     _game.World.RefreshVision();
                     _game.Camera3D.FocusOnMeters(new Vector2(190.0f, 120.0f));
