@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Conquerer.Data;
 using Conquerer.Sim;
 using Godot;
@@ -19,9 +20,9 @@ namespace Conquerer.Render;
 /// </summary>
 public partial class BattlefieldView3D : Node3D
 {
-    private const float TerrainMarginM = 108.0f;
+    private const float TerrainMarginM = 80.0f;
     private const float TerrainStepM = 2.0f;
-    private const float TerrainRebuildShiftM = 18.0f;
+    private const float TerrainRebuildShiftM = 28.0f;
     private const int MaxTreeProxies = 4096;
     private const int MaxPineProxies = 2048;
     private const int MaxBoulderProxies = 768;
@@ -102,6 +103,7 @@ public partial class BattlefieldView3D : Node3D
     private ShaderMaterial _timberMat;
     private ShaderMaterial _trunkMat;
     private ShaderMaterial _bannerMat;
+    private ShaderMaterial[] _bannerFactionMats;
     private ShaderMaterial _waterWellMat;
     private ShaderMaterial[] _fogMats;
     private Texture2D _fogPaperTex;
@@ -115,12 +117,15 @@ public partial class BattlefieldView3D : Node3D
     private float _lastTerrainHalfSpan = -1.0f;
     private TerrainField _lastTerrainRef;
     private int _lastLandformVer = -1;
+    private int _lastTerrainChunkVer = -1;
+    private bool _terrainHasPendingChunks;
     private int _lastStructureVer = -1;
     private int _lastFortCount = -1;
     private int _lastBridgeVer = -1;
     private TerrainField _lastBridgeTerrainRef;
     private int _lastVillageVer = -1;
     private int _lastRoadsideVer = -1;
+    private int _lastWaystationVer = -1;
     private int _lastTreeVer = -1;
     private Vector4 _lastFogRect;
     private bool _lastFogEnabled;
@@ -142,11 +147,11 @@ public partial class BattlefieldView3D : Node3D
     private Image _heightImg;
     private ImageTexture _heightTex;
 
-    // Dedicated world-locked constant-resolution (0.75m/px, 384m span) smooth road field texture -> ZERO zoom deformation!
-    private const int RoadTexRes = 512;
-    private const float RoadTexPixelM = 0.75f;
+    // Dedicated world-locked constant-resolution (1.0m/px, 384m span) smooth road field texture -> ZERO zoom deformation!
+    private const int RoadTexRes = 384;
+    private const float RoadTexPixelM = 1.0f;
     private const float RoadTexSpanM = RoadTexRes * RoadTexPixelM; // 384m
-    private const float RoadTexSnapM = 24.0f;
+    private const float RoadTexSnapM = 36.0f;
     private byte[] _roadTexBytes = new byte[RoadTexRes * RoadTexRes];
     private Image _roadTexImg;
     private ImageTexture _roadTex;
@@ -267,7 +272,14 @@ public partial class BattlefieldView3D : Node3D
         // Timber, tree trunks, banners & wells also use our FoW-aware diorama shader so ZERO props ever glow through unexplored fog!
         _timberMat = MakeStoneShaderMat(stoneShader, new Color(0.45f, 0.30f, 0.18f), new Color(0.28f, 0.18f, 0.10f), 1.40f, 0.12f, 0.0f, false);
         _trunkMat = MakeStoneShaderMat(stoneShader, new Color(0.34f, 0.23f, 0.14f), new Color(0.22f, 0.14f, 0.08f), 1.60f, 0.0f, 0.0f, false);
-        _bannerMat = MakeStoneShaderMat(stoneShader, new Color(0.76f, 0.25f, 0.17f), new Color(0.52f, 0.16f, 0.10f), 1.00f, 0.0f, 0.0f, false);
+        // Neutral ivory-grey banner + per-faction capturable waystation banners (all FoW-aware!)
+        _bannerMat = MakeStoneShaderMat(stoneShader, new Color(0.84f, 0.81f, 0.74f), new Color(0.58f, 0.55f, 0.48f), 1.00f, 0.0f, 0.0f, false);
+        _bannerFactionMats = new ShaderMaterial[FactionDefs.MaxFactions];
+        for (int fi = 0; fi < FactionDefs.MaxFactions; fi++)
+        {
+            var fc = FactionDefs.GetColor(fi);
+            _bannerFactionMats[fi] = MakeStoneShaderMat(stoneShader, fc, fc * 0.65f, 1.00f, 0.0f, 0.0f, false);
+        }
         _waterWellMat = MakeStoneShaderMat(stoneShader, new Color(0.24f, 0.44f, 0.48f), new Color(0.18f, 0.34f, 0.38f), 1.00f, 0.0f, 0.0f, false);
 
         _roofTerracottaMat = MakeRoofShaderMat(roofShader, new Color(0.62f, 0.26f, 0.14f), new Color(0.74f, 0.52f, 0.35f), new Color(0.38f, 0.15f, 0.08f), 2.15f, 1.45f);
@@ -316,7 +328,7 @@ public partial class BattlefieldView3D : Node3D
         _shrubMat.SetShaderParameter("wind_strength", 0.03f);
         _shrubMat.SetShaderParameter("is_conifer", 0.0f);
 
-        _fogMats = new[]
+        var fogMatList = new List<ShaderMaterial>
         {
             _terrainMat, _rockMat, _waterMat,
             _canopyMat, _pineCanopyMat, _shrubMat,
@@ -324,6 +336,8 @@ public partial class BattlefieldView3D : Node3D
             _timberMat, _trunkMat, _bannerMat, _waterWellMat,
             _roofTerracottaMat, _roofVillageMat,
         };
+        fogMatList.AddRange(_bannerFactionMats);
+        _fogMats = fogMatList.ToArray();
         if (_fogPaperTex != null)
         {
             _terrainMat.SetShaderParameter("fog_paper", _fogPaperTex);
@@ -658,15 +672,15 @@ public partial class BattlefieldView3D : Node3D
         _rockMat?.SetShaderParameter("season_snow", st.Snow);
         _currentSeasonSnow = st.Snow;
 
-        // River V3: low-saturation ancient-scroll translucent celadon palette + smooth day/night sky haze adaptation
+        // Style B Zelda/Ghibli stylized clear-stream water sky reflection & day/dusk/night lighting adaptation
         if (_waterMat != null)
         {
-            var hazeCol = new Color(0.74f, 0.73f, 0.68f)
-                .Lerp(new Color(0.84f, 0.66f, 0.50f), lowSun * 0.55f)
-                .Lerp(new Color(0.20f, 0.27f, 0.36f), night);
+            var hazeCol = new Color(0.56f, 0.84f, 0.94f)
+                .Lerp(new Color(0.92f, 0.72f, 0.54f), lowSun * 0.60f)
+                .Lerp(new Color(0.18f, 0.28f, 0.42f), night);
             if (weather == WorldClock.Weather.Rain || weather == WorldClock.Weather.Fog)
-                hazeCol = hazeCol.Lerp(new Color(0.62f, 0.65f, 0.64f), 0.45f);
-            float dayScale = Math.Clamp(1.0f - night * 0.80f - lowSun * 0.12f, 0.16f, 1.05f);
+                hazeCol = hazeCol.Lerp(new Color(0.58f, 0.68f, 0.72f), 0.50f);
+            float dayScale = Math.Clamp(1.0f - night * 0.78f - lowSun * 0.10f, 0.18f, 1.08f);
             _waterMat.SetShaderParameter("sky_haze_color", new Vector3(hazeCol.R, hazeCol.G, hazeCol.B));
             _waterMat.SetShaderParameter("day_light_scale", dayScale);
             _waterMat.SetShaderParameter("season_snow", st.Snow);
@@ -727,8 +741,9 @@ public partial class BattlefieldView3D : Node3D
             }
         }
 
-        SyncTerrainAndRocks(world, terrainLayer, cameraCenterM, viewHalfSizeM);
-        SyncRoadMaskTexture(world, terrainLayer, cameraCenterM);
+        bool terrainRebuilt = SyncTerrainAndRocks(world, terrainLayer, cameraCenterM, viewHalfSizeM);
+        if (!terrainRebuilt)
+            SyncRoadMaskTexture(world, terrainLayer, cameraCenterM);
         SyncFortresses(world);
         SyncBridges(world);
         SyncVillages(world);
@@ -1052,17 +1067,17 @@ public partial class BattlefieldView3D : Node3D
         _lastRoadChunkCount = chunkCount;
         _lastRoadOriginM = origin;
 
-        int off = 0;
-        for (int rz = 0; rz < RoadTexRes; rz++)
+        Parallel.For(0, RoadTexRes, rz =>
         {
             float wz = origin.Y + (rz + 0.5f) * RoadTexPixelM;
+            int off = rz * RoadTexRes;
             for (int cx = 0; cx < RoadTexRes; cx++)
             {
                 float wx = origin.X + (cx + 0.5f) * RoadTexPixelM;
                 float rv = terrainLayer.SampleLoadedRoadField(new Vector2(wx, wz));
-                _roadTexBytes[off++] = ToByte(rv);
+                _roadTexBytes[off + cx] = ToByte(rv);
             }
-        }
+        });
         _roadTexImg.SetData(RoadTexRes, RoadTexRes, false, Image.Format.L8, _roadTexBytes);
         _roadTex.Update(_roadTexImg);
         _terrainMat.SetShaderParameter("road_origin_xz", origin);
@@ -1096,22 +1111,25 @@ public partial class BattlefieldView3D : Node3D
         _waterRemap = new int[vCount];
     }
 
-    private void SyncTerrainAndRocks(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM, Vector2 halfSizeM)
+    private bool SyncTerrainAndRocks(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM, Vector2 halfSizeM)
     {
         var terrain = world.Terrain;
-        if (terrain == null) return;
+        if (terrain == null) return false;
 
-        float neededHalf = MathF.Min(265.0f, MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM);
-        bool terrainChanged = terrain != _lastTerrainRef || world.LandformVersion != _lastLandformVer
+        float neededHalf = MathF.Min(235.0f, MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM);
+        bool firstInit = terrain != _lastTerrainRef || float.IsNaN(_lastTerrainCenter.X);
+        bool chunkArrived = _terrainHasPendingChunks && terrain.ChunkVersion != _lastTerrainChunkVer;
+        bool terrainChanged = firstInit || chunkArrived || world.LandformVersion != _lastLandformVer
             || world.StructureVersion != _lastStructureVer || (terrainLayer != null && terrainLayer.RoadsChanged);
-        bool movedFar = float.IsNaN(_lastTerrainCenter.X)
+        bool movedFar = firstInit
             || centerM.DistanceSquaredTo(_lastTerrainCenter) > TerrainRebuildShiftM * TerrainRebuildShiftM
-            || MathF.Abs(neededHalf - _lastTerrainHalfSpan) > 26.0f;
+            || MathF.Abs(neededHalf - _lastTerrainHalfSpan) > 28.0f;
 
-        if (!terrainChanged && !movedFar) return;
+        if (!terrainChanged && !movedFar) return false;
 
         _lastTerrainRef = terrain;
         _lastLandformVer = world.LandformVersion;
+        _lastTerrainChunkVer = terrain.ChunkVersion;
         _lastTerrainCenter = centerM;
         _lastTerrainHalfSpan = neededHalf;
 
@@ -1129,7 +1147,8 @@ public partial class BattlefieldView3D : Node3D
             _shrubBatch.Multimesh.VisibleInstanceCount = 0;
             ActiveBoulderCount = 0;
             ActiveShrubCount = 0;
-            return;
+            _terrainHasPendingChunks = false;
+            return true;
         }
 
         _fortFlatBounds.Clear();
@@ -1139,45 +1158,57 @@ public partial class BattlefieldView3D : Node3D
         if (world.Villages != null)
             foreach (var v in world.Villages.Villages) _villageCenters.Add(v.Center);
 
-        float step = neededHalf > 180.0f ? 3.2f : TerrainStepM;
+        float step = neededHalf > 165.0f ? 3.2f : TerrainStepM;
         int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / step);
         int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / step);
-        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 176);
+        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 160);
         int rows = cols;
         EnsureTerrainBuffers(cols);
 
+        // Pre-warm overlapping chunks ONLY on first terrain load; during live camera panning,
+        // read strictly from already-resident chunks so dragging camera NEVER stalls on cold chunk generation!
+        if (firstInit && terrain.FieldMode == TerrainField.Mode.InfiniteStream)
+        {
+            var loC = TerrainField.WorldToChunkCoord(new Vector2(baseGx * step, baseGz * step));
+            var hiC = TerrainField.WorldToChunkCoord(new Vector2((baseGx + cols - 1) * step, (baseGz + rows - 1) * step));
+            for (int cy = loC.Y; cy <= hiC.Y; cy++)
+                for (int cx = loC.X; cx <= hiC.X; cx++)
+                    terrain.GetOrGenerateChunk(new Vector2I(cx, cy));
+            _lastTerrainChunkVer = terrain.ChunkVersion;
+        }
+
         bool isFixedGrid = terrain.FieldMode == TerrainField.Mode.FixedGrid;
-        bool anyWater = false;
-        int vi = 0;
-        int mOff = 0;
-        for (int rz = 0; rz < rows; rz++)
+        var fortsList = world.Fortresses?.Fortresses;
+        int anyWaterFlag = 0;
+        int missingChunkFlag = 0;
+
+        Parallel.For(0, rows, rz =>
         {
             int gz = baseGz + rz;
             float wz = gz * step;
+            int rowBase = rz * cols;
+            bool rowWater = false;
+            bool rowMissing = false;
             for (int cx = 0; cx < cols; cx++)
             {
+                int vi = rowBase + cx;
+                int mOff = vi * 4;
                 int gx = baseGx + cx;
                 float wx = gx * step;
                 var p = new Vector2(wx, wz);
 
-                float h = terrain.GetHeight(p);
-                var g = terrain.GetGradient(p);
+                if (!terrain.TrySampleRenderVertexThreadSafe(p, out float h, out var g, out float waterDepth, out float riverSdf, out float surfSample, out var waterFlow))
+                    rowMissing = true;
                 float slope = g.Length();
 
-                float waterDepth = terrain.GetWaterDepth(p);
-                var riverGeo = terrain.GetRiverGeometry(p);
                 float waterNorm = waterDepth > 0.005f
                     ? Math.Clamp(0.18f + waterDepth * 0.45f, 0.18f, 1.0f)
-                    : Math.Clamp((2.0f - riverGeo.X) * 0.08f, 0.0f, 0.15f);
+                    : Math.Clamp((2.0f - riverSdf) * 0.08f, 0.0f, 0.15f);
 
-                bool isFord = waterDepth > TerrainField.ShallowWaterMin && !terrain.IsDeepWater(p);
-                bool nearWater = waterDepth > 0.005f || riverGeo.X < 3.2f;
-                if (nearWater) anyWater = true;
+                bool isFord = waterDepth > TerrainField.ShallowWaterMin && (terrain.RiverFrozen || waterDepth <= TerrainField.DeepWaterDepth);
+                bool nearWater = waterDepth > 0.005f || riverSdf < 3.2f;
+                if (nearWater) rowWater = true;
 
-                // River V3 Asymmetric Bed Profile:
-                //   Shallow fords: ~0.30..0.56m vertical water depth -> warm #B8A98C sand bed clearly visible (passable!)
-                //   Deep channels: ~1.85..2.55m vertical water depth -> smooth Beer-Lambert sink to calm celadon-slate #435A5B!
-                //   Gentle sandbar slope on inner bank vs steeper cutbank on outer bend!
                 float bedCarve = 0.0f;
                 float surfY;
                 if (isFixedGrid)
@@ -1189,33 +1220,32 @@ public partial class BattlefieldView3D : Node3D
                             : Math.Clamp(0.52f + waterDepth * 1.15f, 0.80f, 2.55f);
                         bedCarve = 0.78f + subDepth;
                     }
-                    else if (riverGeo.X < 2.8f)
+                    else if (riverSdf < 2.8f)
                     {
-                        bedCarve = (1.0f - SmoothStep(0.0f, 2.8f, riverGeo.X)) * 0.78f;
+                        bedCarve = (1.0f - SmoothStep(0.0f, 2.8f, riverSdf)) * 0.78f;
                     }
                     surfY = h - 0.78f;
                 }
                 else
                 {
-                    float bankIncise = (riverGeo.X < 2.6f) ? (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, riverGeo.X))) * 0.42f : 0.0f;
+                    float bankIncise = (riverSdf < 2.6f) ? (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, riverSdf))) * 0.42f : 0.0f;
                     float subExtra = waterDepth > 0.005f ? (isFord ? 0.06f : waterDepth * 0.42f) : 0.0f;
                     bedCarve = bankIncise + subExtra;
-                    surfY = terrain.GetWaterSurfaceHeight(p) - 0.28f;
+                    surfY = surfSample - 0.28f;
                 }
 
                 _waterSurfY[vi] = surfY;
                 _waterDepthArr[vi] = waterDepth;
-                _waterFlowArr[vi] = nearWater ? terrain.GetWaterFlow(p) : Vector2.Zero;
+                _waterFlowArr[vi] = nearWater ? waterFlow : Vector2.Zero;
                 _waterFordArr[vi] = isFord ? 1.0f : 0.0f;
                 _waterNearArr[vi] = nearWater;
 
                 bool inCourt = false;
-                if (world.Fortresses != null)
+                if (fortsList != null)
                 {
-                    var forts = world.Fortresses.Fortresses;
-                    for (int fi = 0; fi < forts.Count; fi++)
+                    for (int fi = 0; fi < fortsList.Count; fi++)
                     {
-                        var fort = forts[fi];
+                        var fort = fortsList[fi];
                         if (!fort.IsCamp && fort.Bounds.HasPoint(p) && fort.ContainsInterior(p))
                         {
                             inCourt = true;
@@ -1231,26 +1261,26 @@ public partial class BattlefieldView3D : Node3D
                     else if (terrainLayer.IsOnLoadedRoad(p, 1.35f)) roadMask = 0.45f;
                 }
 
-                float rockMask = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
-                // SINGLE-TRUTH GEOMETRY: Every dry land & mountain vertex sits at EXACT Y = terrain.GetHeight(p)!
-                // Zero floating rock shell, zero recess offset -> zero soldier/tree/building/click clipping!
+                float rockMask = EvalRockMaskFast(terrainLayer, p, h, slope, waterDepth, riverSdf);
                 float baseMeshY = h - bedCarve;
 
                 _heights[vi] = baseMeshY;
                 _verts[vi] = new Vector3(wx, baseMeshY, wz);
                 _norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
                 _colors[vi] = new Color(rockMask, 0.5f, 0.96f, 1.0f);
-                // UV2 passes exact physical water_depth (surfY - baseMeshY) & smooth river proximity mask to River V3 terrain shader!
-                float nearRiverMask = waterDepth > 0.005f ? 1.0f : (1.0f - SmoothStep(1.2f, 4.2f, MathF.Max(0.0f, riverGeo.X)));
+                float nearRiverMask = waterDepth > 0.005f ? 1.0f : (1.0f - SmoothStep(1.2f, 4.2f, MathF.Max(0.0f, riverSdf)));
                 _uv2[vi] = new Vector2(surfY - baseMeshY, nearRiverMask);
 
-                _maskBytes[mOff++] = ToByte(rockMask);
-                _maskBytes[mOff++] = ToByte(roadMask);
-                _maskBytes[mOff++] = ToByte(waterNorm);
-                _maskBytes[mOff++] = ToByte(inCourt ? 0.0f : (isFord ? 1.0f : 0.5f));
-                vi++;
+                _maskBytes[mOff] = ToByte(rockMask);
+                _maskBytes[mOff + 1] = ToByte(roadMask);
+                _maskBytes[mOff + 2] = ToByte(waterNorm);
+                _maskBytes[mOff + 3] = ToByte(inCourt ? 0.0f : (isFord ? 1.0f : 0.5f));
             }
-        }
+            if (rowWater) System.Threading.Interlocked.Exchange(ref anyWaterFlag, 1);
+            if (rowMissing) System.Threading.Interlocked.Exchange(ref missingChunkFlag, 1);
+        });
+        bool anyWater = anyWaterFlag != 0;
+        _terrainHasPendingChunks = missingChunkFlag != 0;
 
         // Recompute carved riverbank normals so recessed FixedGrid/stream channels shade with true 3D bank relief
         if (anyWater)
@@ -1344,7 +1374,8 @@ public partial class BattlefieldView3D : Node3D
         // Unified single-truth terrain renders sculpted rock slabs directly at exact Y = terrain.GetHeight(p)
         // -> disable the old floating offset rock shell so ZERO soldiers/trees/buildings ever clip!
         _rockMesh.Visible = false;
-        SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 195.0f));
+        SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 165.0f));
+        return true;
     }
 
     private void SyncOpticalWaterMesh(bool anyWater, int cols, int rows)
@@ -1427,6 +1458,32 @@ public partial class BattlefieldView3D : Node3D
         _waterArrayMesh = freshWaterMesh;
         _waterMesh.Mesh = _waterArrayMesh;
         _waterMesh.Visible = true;
+    }
+
+    private float EvalRockMaskFast(TerrainLayer terrainLayer, Vector2 p, float h, float slope, float waterDepth, float riverSdf)
+    {
+        float edgeWarp = MathF.Sin(p.X * 0.068f + p.Y * 0.042f) * 0.055f + MathF.Cos(p.X * 0.039f - p.Y * 0.082f) * 0.045f;
+        float slopeRock = SmoothStep(0.20f, 0.44f, slope + edgeWarp) * SmoothStep(4.5f, 8.8f, h);
+        float peakRock = SmoothStep(12.5f, 18.0f, h + edgeWarp * 12.0f) * 0.92f;
+        float rockMask = MathF.Max(slopeRock, peakRock);
+        if (rockMask <= 0.001f) return 0.0f;
+        if (waterDepth > 0.01f || riverSdf < 2.2f) return 0.0f;
+        if (terrainLayer != null && terrainLayer.IsOnLoadedRoad(p, 2.4f)) return 0.0f;
+
+        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+        {
+            var b = _fortFlatBounds[fi];
+            float dx = MathF.Max(MathF.Max(b.Position.X - p.X, 0.0f), p.X - b.End.X);
+            float dy = MathF.Max(MathF.Max(b.Position.Y - p.Y, 0.0f), p.Y - b.End.Y);
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            if (d < 11.0f) rockMask *= SmoothStep(2.0f, 11.0f, d);
+        }
+        for (int vi2 = 0; vi2 < _villageCenters.Count; vi2++)
+        {
+            float d = p.DistanceTo(_villageCenters[vi2]);
+            if (d < 26.0f) rockMask *= SmoothStep(13.0f, 26.0f, d);
+        }
+        return rockMask;
     }
 
     private float EvalRockMaskAt(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float h, float slope)
@@ -1628,6 +1685,16 @@ public partial class BattlefieldView3D : Node3D
         _rockMesh.Visible = true;
     }
 
+    private bool IsBlockedForMicroPropFast(TerrainLayer terrainLayer, Vector2 p, float roadClearance)
+    {
+        if (terrainLayer != null && terrainLayer.IsOnLoadedRoad(p, roadClearance)) return true;
+        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+            if (_fortFlatBounds[fi].Grow(2.5f).HasPoint(p)) return true;
+        for (int vi = 0; vi < _villageCenters.Count; vi++)
+            if (p.DistanceSquaredTo(_villageCenters[vi]) < 15.0f * 15.0f) return true;
+        return false;
+    }
+
     private bool IsBlockedForMicroProp(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float roadClearance)
     {
         if (terrain.GetWaterDepth(p) > 0.01f || terrain.GetRiverGeometry(p).X < 2.2f) return true;
@@ -1661,12 +1728,11 @@ public partial class BattlefieldView3D : Node3D
                 var p = new Vector2(
                     (gx + 0.5f) * bCell + (Hash2D(gx, gz, 13) - 0.5f) * (bCell * 0.78f),
                     (gz + 0.5f) * bCell + (Hash2D(gx, gz, 29) - 0.5f) * (bCell * 0.78f));
-
-                float slope = terrain.GetGradient(p).Length();
-                float h = terrain.GetHeight(p);
+                if (!terrain.TrySampleRenderVertexThreadSafe(p, out float h, out var gB, out float wdB, out float rSdfB, out _, out _)) continue;
+                float slope = gB.Length();
                 // Keep land boulders strictly on steeper non-walkable crag margins so armies never march through them!
                 bool cliffSkirt = (slope >= 0.48f && slope <= 0.82f && h >= 5.5f);
-                if (!cliffSkirt || IsBlockedForMicroProp(terrain, terrainLayer, p, 2.2f)) continue;
+                if (!cliffSkirt || wdB > 0.01f || rSdfB < 2.2f || IsBlockedForMicroPropFast(terrainLayer, p, 2.2f)) continue;
 
                 float rScale = Mathf.Lerp(0.55f, 1.48f, MathF.Pow(Hash2D(gx, gz, 43), 1.45f));
                 float sx = rScale * Mathf.Lerp(0.85f, 1.32f, Hash2D(gx, gz, 53));
@@ -1699,15 +1765,13 @@ public partial class BattlefieldView3D : Node3D
                 var p = new Vector2(
                     (gx + 0.5f) * rCell + (Hash2D(gx, gz, 313) - 0.5f) * (rCell * 0.80f),
                     (gz + 0.5f) * rCell + (Hash2D(gx, gz, 317) - 0.5f) * (rCell * 0.80f));
-                float wd = terrain.GetWaterDepth(p);
-                float rDist = terrain.GetRiverGeometry(p).X;
+                if (!terrain.TrySampleRenderVertexThreadSafe(p, out float h, out _, out float wd, out float rDist, out float wsH, out _)) continue;
                 if (terrain.TryGetBridgeDeckHeight(p, out _)) continue;
-                bool isFordHere = wd > TerrainField.ShallowWaterMin && !terrain.IsDeepWater(p);
+                bool isFordHere = wd > TerrainField.ShallowWaterMin && (terrain.RiverFrozen || wd <= TerrainField.DeepWaterDepth);
                 bool isBankOrEdge = (wd > 0.04f && !isFordHere && wd < 1.25f) || (rDist >= -0.2f && rDist <= 1.6f);
                 if (!isBankOrEdge) continue;
 
-                float h = terrain.GetHeight(p);
-                float surfYHere = isFixedMap ? (h - 0.78f) : (terrain.GetWaterSurfaceHeight(p) - 0.28f);
+                float surfYHere = isFixedMap ? (h - 0.78f) : (wsH - 0.28f);
                 float bedY = isFixedMap
                     ? h - (wd > 0.005f ? (0.78f + Math.Clamp(0.52f + wd * 1.15f, 0.80f, 2.55f)) : (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, rDist))) * 0.78f)
                     : h - ((rDist < 2.6f ? (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, rDist))) * 0.42f : 0.0f) + wd * 0.42f);
@@ -1748,9 +1812,9 @@ public partial class BattlefieldView3D : Node3D
                 for (int k = 0; k < clusterN && sCount < MaxShrubProxies; k++)
                 {
                     var p = k == 0 ? baseP : baseP + new Vector2(Hash2D(gx, gz, 173) - 0.5f, Hash2D(gx, gz, 179) - 0.5f) * 2.2f;
-                    float h = terrain.GetHeight(p);
-                    float slope = terrain.GetGradient(p).Length();
-                    if (h < 0.45f || h > 10.5f || slope > 0.21f || IsBlockedForMicroProp(terrain, terrainLayer, p, 2.0f)) continue;
+                    if (!terrain.TrySampleRenderVertexThreadSafe(p, out float h, out var gS, out float wdS, out float rSdfS, out _, out _)) continue;
+                    float slope = gS.Length();
+                    if (h < 0.45f || h > 10.5f || slope > 0.21f || wdS > 0.01f || rSdfS < 2.2f || IsBlockedForMicroPropFast(terrainLayer, p, 2.0f)) continue;
 
                     float rad = Mathf.Lerp(0.38f, 0.78f, Hash2D(gx + k * 7, gz, 137)) * (k == 0 ? 1.0f : 0.72f);
                     float tall = rad * Mathf.Lerp(0.55f, 0.80f, Hash2D(gx + k * 7, gz, 139));
@@ -1996,8 +2060,11 @@ public partial class BattlefieldView3D : Node3D
 
     private void SyncRoadsides(BattleWorld world, TerrainLayer terrainLayer)
     {
-        if (terrainLayer == null || terrainLayer.RoadsideLayoutVersion == _lastRoadsideVer) return;
+        if (terrainLayer == null) return;
+        int wsVer = world.Waystations?.Version ?? 0;
+        if (terrainLayer.RoadsideLayoutVersion == _lastRoadsideVer && wsVer == _lastWaystationVer) return;
         _lastRoadsideVer = terrainLayer.RoadsideLayoutVersion;
+        _lastWaystationVer = wsVer;
         foreach (Node ch in _roadsideRoot.GetChildren()) ch.QueueFree();
 
         var terrain = world.Terrain;
@@ -2005,6 +2072,7 @@ public partial class BattlefieldView3D : Node3D
         {
             var chunkNode = kv.Value;
             if (chunkNode.Stops == null || chunkNode.Stops.Count == 0) continue;
+            world.Waystations?.RegisterFromStops(chunkNode.Stops);
             var origin = chunkNode.Position / RenderConstants.PixelsPerMeter;
             var chunkRect = new Rect2(origin, Vector2.One * TerrainField.ChunkSizeM);
 
@@ -2037,16 +2105,20 @@ public partial class BattlefieldView3D : Node3D
                 }
                 else
                 {
+                    int owner = world.Waystations != null ? world.Waystations.GetOwnerAt(stop.Center) : -1;
+                    Material flagMat = (owner >= 0 && owner < _bannerFactionMats.Length) ? _bannerFactionMats[owner] : _bannerMat;
                     var wp = ToWorld(new Vector2(1.25f, 0.0f));
                     float wy = terrain != null ? terrain.GetHeight(wp) : cy;
                     AddPitchedHouse(_roadsideRoot, new Vector3(wp.X, wy, wp.Y), 6.0f, 1.9f, 1.75f, 5.0f, -stop.Angle, _stoneWallMat, _roofTerracottaMat, true);
                     var postP = ToWorld(new Vector2(-3.9f, -1.6f));
                     float py = terrain != null ? terrain.GetHeight(postP) : cy;
-                    AddMesh(_roadsideRoot, new CylinderMesh { TopRadius = 0.12f, BottomRadius = 0.16f, Height = 3.2f, RadialSegments = 6, Material = _timberMat }, new Vector3(postP.X, py + 1.6f, postP.Y), 0.0f);
-                    AddBox(_roadsideRoot, new Vector3(postP.X + 0.65f, py + 2.65f, postP.Y), new Vector3(1.3f, 0.72f, 0.12f), -stop.Angle, _bannerMat);
+                    float poleH = owner >= 0 ? 4.4f : 3.4f;
+                    AddMesh(_roadsideRoot, new CylinderMesh { TopRadius = 0.13f, BottomRadius = 0.18f, Height = poleH, RadialSegments = 6, Material = _timberMat }, new Vector3(postP.X, py + poleH * 0.5f, postP.Y), 0.0f);
+                    AddBox(_roadsideRoot, new Vector3(postP.X + 0.85f, py + poleH - 0.55f, postP.Y), new Vector3(1.65f, 0.92f, 0.14f), -stop.Angle, flagMat);
                 }
             }
         }
+        _lastWaystationVer = world.Waystations?.Version ?? wsVer;
     }
 
     private void SyncTrees(BattleWorld world, ForestCanopyLayer forestCanopy)

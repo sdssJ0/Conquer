@@ -15,6 +15,9 @@ public partial class Battlefield25DAudit : SceneTree
     private Main _game;
     private int _frame;
     private string _outDir;
+    private double _panSyncSum;
+    private double _panSyncMax;
+    private int _panSamples;
 
     public override void _Initialize()
     {
@@ -118,11 +121,24 @@ public partial class Battlefield25DAudit : SceneTree
                     SaveFrame("b25d_infinite_night_fow");
                     _game.World.FogOfWarEnabled = false;
                     _game.World.RefreshVision();
-                    _game.Camera3D.FocusOnMeters(new Vector2(190.0f, 120.0f));
+                    _game.Camera3D.FocusOnMeters(new Vector2(30.0f, 120.0f));
                     _game.Camera3D.SetDistanceImmediate(116.0f);
                     _game.Camera3D.SetYawImmediate(-0.35f);
                     _game.World.EnvClock.SetTimeOfDay(0.44f);
                     _game.World.SyncEnvConditions();
+                    _panSyncSum = 0.0;
+                    _panSyncMax = 0.0;
+                    _panSamples = 0;
+                    break;
+                case int pf when pf >= 196 && pf <= 215:
+                    // Continuous smooth camera pan (160m across infinite terrain with FoW OFF) to measure real sync perf!
+                    _game.Camera3D.FocusOnMeters(new Vector2(30.0f + (pf - 195) * 8.0f, 120.0f));
+                    double sm = _game.BattlefieldView3D.LastSyncMs;
+                    _panSyncSum += sm;
+                    if (sm > _panSyncMax) _panSyncMax = sm;
+                    _panSamples++;
+                    if (pf == 215)
+                        GD.Print($"PAN_PERF_AUDIT (FoW=OFF, 160m pan) frames={_panSamples} avgSyncMs={(_panSyncSum / Math.Max(1, _panSamples)):F2} maxSyncMs={_panSyncMax:F2}");
                     break;
                 case 225:
                     SaveFrame("b25d_mountain_day");
@@ -221,6 +237,37 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 320:
                     SaveFrame("b25d_road_bridge_or_range");
+                    // Audit Capturable Roadside Flag Waystations: starts neutral -> captured by arriving player squad -> grants live vision under FoW!
+                    if (_game.World.Waystations.Stations.Count > 0)
+                    {
+                        var ws = _game.World.Waystations.Stations[0];
+                        int initialOwner = ws.OwnerFaction;
+                        var capturer = _game.World.SpawnSquad(FactionDefs.Player, UnitDefs.Cavalry, 6, ws.Center + new Vector2(2.5f, 0.0f), 0.0f);
+                        for (int st = 0; st < 8; st++)
+                            _game.World.Waystations.Step(_game.World, 0.25f);
+                        int afterPlayerOwner = ws.OwnerFaction;
+                        // Move capturer soldiers 400m away and enable FoW to verify waystation ITSELF provides permanent live vision!
+                        foreach (int sid in capturer.SoldierIds)
+                        {
+                            _game.World.Kernel.PosXArr[sid] += 400.0f;
+                            _game.World.Kernel.PosYArr[sid] += 400.0f;
+                        }
+                        capturer.AnchorPos += new Vector2(400.0f, 400.0f);
+                        _game.World.FogOfWarEnabled = true;
+                        _game.Camera3D.FocusOnMeters(ws.Center);
+                        _game.World.RefreshVision();
+                        float wsClarity = _game.World.VisionSystem.SampleClarityWorld(ws.Center);
+                        _game.World.FogOfWarEnabled = false;
+                        GD.Print($"WAYSTATION_AUDIT count={_game.World.Waystations.Stations.Count} initialOwner={initialOwner} afterCapture={afterPlayerOwner} liveVisionClarity={wsClarity:F2}");
+                        if (afterPlayerOwner != FactionDefs.Player)
+                            throw new InvalidOperationException($"Waystation failed to capture: owner={afterPlayerOwner}");
+                        if (wsClarity < 0.70f)
+                            throw new InvalidOperationException($"Captured waystation failed to provide live vision: clarity={wsClarity:F2}");
+                    }
+                    else
+                    {
+                        GD.Print("WAYSTATION_AUDIT count=0 (no roadside stops streamed in current sample radius)");
+                    }
                     _game.CurrentMapMode = (int)Main.MapMode.MountainPass;
                     _game.Call("OnResetBattle");
                     _game.TimeScale = 0.0f;

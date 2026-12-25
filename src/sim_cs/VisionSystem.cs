@@ -321,6 +321,15 @@ public sealed class VisionSystem
                     kernel.MarkVisionExploredCircle(f.KeepPos, f.IsCamp ? 24.0f : 34.0f);
                 }
             }
+            if (world.Waystations != null)
+            {
+                foreach (var ws in world.Waystations.Stations)
+                {
+                    if (ws.OwnerFaction != 0) continue;
+                    float wh = SampleBufEffHeight(ws.Center, world);
+                    PushObserver(ws.Center, wh, wh + VisionDefs.EyeHeightTower * 0.85f, WaystationSystem.VisionRangeM * envVisMult);
+                }
+            }
             return;
         }
 
@@ -386,6 +395,17 @@ public sealed class VisionSystem
                         }
                     }
                 }
+            }
+        }
+
+        if (world.Waystations != null)
+        {
+            foreach (var ws in world.Waystations.Stations)
+            {
+                if (ws.OwnerFaction != 0 && (world.Diplomacy == null || !world.Diplomacy.IsAllied(0, ws.OwnerFaction)))
+                    continue;
+                float wh = SampleBufEffHeight(ws.Center, world);
+                PushObserver(ws.Center, wh, wh + VisionDefs.EyeHeightTower * 0.85f, WaystationSystem.VisionRangeM * envVisMult);
             }
         }
     }

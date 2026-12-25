@@ -51,6 +51,7 @@ public sealed class RoadStream : IDisposable
     }
 
     public readonly Dictionary<Vector2I, TileData> Tiles = new();
+    public event Action<List<RoadNetwork.Settlement>> SettlementsCollected;
     private TerrainField _source;
     private Survey _ground;
     private TerrainField _groundSource;
@@ -82,6 +83,8 @@ public sealed class RoadStream : IDisposable
                     Tiles[k] = new TileData(RoadMask.Upload(v.Pixels), v.Stops, v.RoadBridges);
                     if (v.RoadBridges != null && v.RoadBridges.Count > 0)
                         field.ApplyRoadBridges(v.RoadBridges);
+                    if (v.Stops != null && v.Stops.Count > 0)
+                        SettlementsCollected?.Invoke(v.Stops);
                 }
             }
             _worker.TileResult.Clear();

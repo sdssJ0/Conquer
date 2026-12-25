@@ -613,6 +613,84 @@ public partial class TerrainField : RefCounted
         return GetHeight(pos);
     }
 
+    /// <summary>
+    /// Thread-safe, zero-allocation single-lookup sampler for 3D terrain mesh generation (Parallel.For safe!).
+    /// Never cold-generates uncached infinite chunks on the main thread; returns false if chunk is not yet resident.
+    /// </summary>
+    public bool TrySampleRenderVertexThreadSafe(
+        Vector2 pos,
+        out float height,
+        out Vector2 grad,
+        out float waterDepth,
+        out float riverSdf,
+        out float waterSurfaceH,
+        out Vector2 waterFlow)
+    {
+        if (IsFlat)
+        {
+            height = 0.0f; grad = Vector2.Zero; waterDepth = 0.0f;
+            riverSdf = 999.0f; waterSurfaceH = 0.0f; waterFlow = Vector2.Zero;
+            return true;
+        }
+        if (FieldMode == Mode.InfiniteStream)
+        {
+            var cc = WorldToChunkCoord(pos);
+            if (!Chunks.TryGetValue(cc, out var chunk))
+            {
+                height = 3.2f; grad = Vector2.Zero; waterDepth = 0.0f;
+                riverSdf = 999.0f; waterSurfaceH = 2.0f; waterFlow = Vector2.Zero;
+                return false;
+            }
+            float fx = Math.Clamp((pos.X - chunk.Origin.X) * 0.5f, 0.0f, ChunkGridN - 1);
+            float fy = Math.Clamp((pos.Y - chunk.Origin.Y) * 0.5f, 0.0f, ChunkGridN - 1);
+            int x0 = Math.Min((int)MathF.Floor(fx), ChunkGridN - 2);
+            int y0 = Math.Min((int)MathF.Floor(fy), ChunkGridN - 2);
+            float tx = fx - x0, ty = fy - y0;
+            int r0 = y0 * ChunkGridN, r1 = (y0 + 1) * ChunkGridN;
+
+            var hg = chunk.HeightGrid;
+            float h00 = hg[r0 + x0], h10 = hg[r0 + x0 + 1], h01 = hg[r1 + x0], h11 = hg[r1 + x0 + 1];
+            height = (h00 + (h10 - h00) * tx) + ((h01 + (h11 - h01) * tx) - (h00 + (h10 - h00) * tx)) * ty;
+            grad = new Vector2(
+                ((h10 - h00) * (1.0f - ty) + (h11 - h01) * ty) * 0.5f,
+                ((h01 - h00) * (1.0f - tx) + (h11 - h10) * tx) * 0.5f);
+
+            var wg = chunk.WaterDepthGrid;
+            float d0 = wg[r0 + x0] + (wg[r0 + x0 + 1] - wg[r0 + x0]) * tx;
+            float d1 = wg[r1 + x0] + (wg[r1 + x0 + 1] - wg[r1 + x0]) * tx;
+            waterDepth = d0 + (d1 - d0) * ty;
+
+            var fg = chunk.WaterFlowGrid;
+            waterFlow = fg[r0 + x0].Lerp(fg[r0 + x0 + 1], tx).Lerp(fg[r1 + x0].Lerp(fg[r1 + x0 + 1], tx), ty);
+
+            float hfx = fx + ChunkHaloPad, hfy = fy + ChunkHaloPad;
+            int ix = Math.Clamp((int)hfx, 0, chunk.HaloN - 2);
+            int iy = Math.Clamp((int)hfy, 0, chunk.HaloN - 2);
+            float htx = hfx - ix, hty = hfy - iy;
+            int hr0 = iy * chunk.HaloN + ix, hr1 = hr0 + chunk.HaloN;
+            var rs = chunk.RiverSdfHalo;
+            float s0 = rs[hr0] + (rs[hr0 + 1] - rs[hr0]) * htx;
+            float s1 = rs[hr1] + (rs[hr1 + 1] - rs[hr1]) * htx;
+            riverSdf = s0 + (s1 - s0) * hty;
+
+            var ws = chunk.WaterSurfaceHalo;
+            float w0 = ws[hr0] + (ws[hr0 + 1] - ws[hr0]) * htx;
+            float w1 = ws[hr1] + (ws[hr1 + 1] - ws[hr1]) * htx;
+            waterSurfaceH = w0 + (w1 - w0) * hty;
+            return true;
+        }
+        else
+        {
+            height = GetHeight(pos);
+            grad = GetGradient(pos);
+            waterDepth = GetWaterDepth(pos);
+            riverSdf = GetRiverGeometry(pos).X;
+            waterSurfaceH = height;
+            waterFlow = GetWaterFlow(pos);
+            return true;
+        }
+    }
+
     public Vector2 GetWaterFlow(Vector2 pos)
     {
         if (IsFlat) return Vector2.Zero;

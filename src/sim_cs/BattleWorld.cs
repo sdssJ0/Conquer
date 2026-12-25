@@ -71,6 +71,8 @@ public partial class BattleWorld : RefCounted
     public readonly DiplomacySystem Diplomacy = new();
     public readonly ReputationSystem Reputation = new();
     public readonly VillageSystem Villages = new();
+    public readonly WaystationSystem Waystations = new();
+    private void OnRoadSettlementsCollected(List<RoadNetwork.Settlement> stops) => Waystations.RegisterFromStops(stops);
     public readonly WorldEventSystem WorldEvents = new();
     private int _syncedDiplomacyVer = -1;
     public readonly WorldClock EnvClock = new();
@@ -222,6 +224,9 @@ public partial class BattleWorld : RefCounted
         Diplomacy.ResetDefaults();
         Reputation.Reset();
         Villages.Reset((int)Rng.Seed);
+        Waystations.Reset();
+        RoadStream.SettlementsCollected -= OnRoadSettlementsCollected;
+        RoadStream.SettlementsCollected += OnRoadSettlementsCollected;
         WorldEvents.Reset();
         Discipline.Reset();
         Sanity.Reset();
@@ -1443,6 +1448,7 @@ public partial class BattleWorld : RefCounted
         Generals.Step(this, dt);
         Logistics.Step(this, dt);
         Villages.Step(this, dt);
+        Waystations.Step(this, dt);
         WorldEvents.Step(this, dt);
 
         if (_deathDirty)

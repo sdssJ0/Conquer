@@ -49,7 +49,9 @@ public partial class TerrainLayer : Node2D
         public Color[] TreeColors = Array.Empty<Color>();
         public long RevealStart = -1;
         public HaloTextureSlot Slot;
+        public Vector2 OriginMeters;
         public Image RoadField;
+        public byte[] RoadFieldR;
         public bool RoadReady;
         public List<RoadNetwork.Settlement> Stops = new();
         public int LodLevel;
@@ -72,6 +74,7 @@ public partial class TerrainLayer : Node2D
             pSlot.Mat.SetShaderParameter("road_enabled", false);
 
             var originM = new Vector2(coord.X * TerrainField.ChunkSizeM, coord.Y * TerrainField.ChunkSizeM);
+            OriginMeters = originM;
             pSlot.Mat.SetShaderParameter("data_tex_a", pSlot.TexA);
             pSlot.Mat.SetShaderParameter("data_tex_b", pSlot.TexB);
             pSlot.Mat.SetShaderParameter("river_hydrology_tex", pSlot.TexRiver);
@@ -110,7 +113,36 @@ public partial class TerrainLayer : Node2D
             }
             RoadReady = true;
             RoadField = mask;
-            if (mask == null) return;
+            if (mask == null)
+            {
+                RoadFieldR = null;
+                return;
+            }
+            // Cache flat pure-C# Red-channel byte grid ONCE on the main thread so Parallel.For terrain/road
+            // mask builds are 100% thread-safe with zero Godot NativeCalls interop per pixel!
+            int mw = mask.GetWidth();
+            int mh = mask.GetHeight();
+            int mCount = mw * mh;
+            var rBuf = new byte[mCount];
+            var fmt = mask.GetFormat();
+            if (fmt == Image.Format.L8 || fmt == Image.Format.R8)
+            {
+                byte[] raw = mask.GetData();
+                Buffer.BlockCopy(raw, 0, rBuf, 0, Math.Min(raw.Length, mCount));
+            }
+            else if (fmt == Image.Format.Rg8 || fmt == Image.Format.La8 || fmt == Image.Format.Rgb8 || fmt == Image.Format.Rgba8)
+            {
+                byte[] raw = mask.GetData();
+                int stride = Math.Max(1, raw.Length / Math.Max(1, mCount));
+                for (int i = 0; i < mCount; i++) rBuf[i] = raw[i * stride];
+            }
+            else
+            {
+                for (int y = 0; y < mh; y++)
+                    for (int x = 0; x < mw; x++)
+                        rBuf[y * mw + x] = (byte)Math.Clamp((int)(mask.GetPixel(x, y).R * 255.0f + 0.5f), 0, 255);
+            }
+            RoadFieldR = rBuf;
             Slot.Mat.SetShaderParameter("road_field", ImageTexture.CreateFromImage(mask));
             Slot.Mat.SetShaderParameter("road_enabled", true);
             Slot.Mat.SetShaderParameter("road_opacity", fade ? 0.0f : 1.0f);
@@ -132,36 +164,47 @@ public partial class TerrainLayer : Node2D
 
         public bool OnRoad(Vector2 p, float clearance)
         {
-            foreach (var stop in Stops)
+            var stops = Stops;
+            for (int i = 0; i < stops.Count; i++)
+            {
+                var stop = stops[i];
                 if (p.DistanceTo(stop.Center) < stop.Radius + clearance) return true;
-            if (RoadField == null) return false;
-            var q = (p - Position / RenderConstants.PixelsPerMeter) * RoadMask.Scale + Vector2.One;
+            }
+            var rf = RoadFieldR;
+            if (rf == null) return false;
+            var q = (p - OriginMeters) * RoadMask.Scale + Vector2.One;
             int x = Math.Clamp((int)MathF.Floor(q.X), 0, RoadMask.Size - 1);
             int y = Math.Clamp((int)MathF.Floor(q.Y), 0, RoadMask.Size - 1);
-            return RoadField.GetPixel(x, y).R > 1.0f - MathF.Min(2.95f, clearance) / 3.0f;
+            return rf[y * RoadMask.Size + x] * (1.0f / 255.0f) > 1.0f - MathF.Min(2.95f, clearance) / 3.0f;
         }
 
         public float SampleRoadField(Vector2 p)
         {
             float v = 0.0f;
-            foreach (var stop in Stops)
+            var stops = Stops;
+            for (int i = 0; i < stops.Count; i++)
             {
+                var stop = stops[i];
                 float d = p.DistanceTo(stop.Center);
                 float r = stop.Radius + 1.8f;
                 if (d < r) v = MathF.Max(v, 1.0f - Mathf.SmoothStep(stop.Radius * 0.45f, r, d));
             }
-            if (RoadField == null) return v;
-            var q = (p - Position / RenderConstants.PixelsPerMeter) * RoadMask.Scale + Vector2.One;
+            var rf = RoadFieldR;
+            if (rf == null) return v;
+            var q = (p - OriginMeters) * RoadMask.Scale + Vector2.One;
             float fx = Math.Clamp(q.X, 0.0f, RoadMask.Size - 1.001f);
             float fy = Math.Clamp(q.Y, 0.0f, RoadMask.Size - 1.001f);
             int x0 = (int)fx, y0 = (int)fy;
             int x1 = Math.Min(x0 + 1, RoadMask.Size - 1);
             int y1 = Math.Min(y0 + 1, RoadMask.Size - 1);
             float tx = fx - x0, ty = fy - y0;
-            float r00 = RoadField.GetPixel(x0, y0).R;
-            float r10 = RoadField.GetPixel(x1, y0).R;
-            float r01 = RoadField.GetPixel(x0, y1).R;
-            float r11 = RoadField.GetPixel(x1, y1).R;
+            const float inv255 = 1.0f / 255.0f;
+            int row0 = y0 * RoadMask.Size;
+            int row1 = y1 * RoadMask.Size;
+            float r00 = rf[row0 + x0] * inv255;
+            float r10 = rf[row0 + x1] * inv255;
+            float r01 = rf[row1 + x0] * inv255;
+            float r11 = rf[row1 + x1] * inv255;
             float rv = Mathf.Lerp(Mathf.Lerp(r00, r10, tx), Mathf.Lerp(r01, r11, tx), ty);
             return MathF.Max(v, rv);
         }

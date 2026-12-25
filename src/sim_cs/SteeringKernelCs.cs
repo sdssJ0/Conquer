@@ -611,22 +611,24 @@ public sealed class SteeringKernelCs
                 bool blockedByParkedAlly = false;
                 bool hasParkedAllyAhead = false;
                 bool hasNearbyAllyForBrace = false;
-                bool inNarrowCorridor = myOnWall || myOnRampOrLadder || myInWater || inChokepoint;
+                bool myOnBridge = useTerrain && terrain.TrySampleBridge(sPx, sPy, out _);
+                bool inNarrowCorridor = myOnWall || myOnRampOrLadder || myInWater || myOnBridge || inChokepoint;
                 float anchorRemSq = (sq.AnchorX - sq.TargetX) * (sq.AnchorX - sq.TargetX) + (sq.AnchorY - sq.TargetY) * (sq.AnchorY - sq.TargetY);
                 bool settlingFormation = !isRally && sq.HasLongGoal == 0 && sq.AttackTarget < 0 && sq.SiegeTargetWallId < 0
                     && !usingFlowNow && !usedRampFunnel && sq.ForceMarch == 0 && anchorRemSq <= 1.0f;
-                bool allyPassThrough = sState != 2 && !sParked && !inRallyZone
-                    && (myOnRampOrLadder || usedRampFunnel || usingFlowNow || sq.HasLongGoal != 0 || anchorRemSq > 1.0f
-                        || distToSlot > 1.15f || distToSteer > 1.15f);
+                bool reformingOverlap = !isRally && sq.AttackTarget < 0 && sq.SiegeTargetWallId < 0
+                    && anchorRemSq <= 4.0f && distToSlot > 0.72f;
+                bool allowPartialOverlap = sState != 2 && !sParked && !inRallyZone
+                    && (inNarrowCorridor || usedRampFunnel || reformingOverlap);
                 byte previousBypassSide = allyBypassSide[i];
                 bool slowForwardProgress = sVx * marchDirX + sVy * marchDirY < maxSpeed * 0.65f;
-                bool canBypassAlly = !allyPassThrough && !settlingFormation && !inNarrowCorridor && !usingFlowNow && !usedRampFunnel
+                bool canBypassAlly = !allowPartialOverlap && !settlingFormation && !inNarrowCorridor && !usingFlowNow && !usedRampFunnel
                     && !isRouting && !sParked && sState != 2 && distToSteer > 1.45f
                     && (previousBypassSide != 0 || slowForwardProgress);
                 byte bypassSide = 0;
                 float nearestBlocker = float.PositiveInfinity;
-                float allySepScale = inNarrowCorridor ? 0.28f : (settlingFormation ? 0.45f : 0.72f);
-                float allyRelaxScale = inNarrowCorridor ? 0.16f : (settlingFormation ? 0.22f : 0.30f);
+                float allySepScale = inNarrowCorridor ? 0.36f : (settlingFormation ? 0.52f : 0.78f);
+                float allyRelaxScale = inNarrowCorridor ? 0.20f : (settlingFormation ? 0.24f : 0.32f);
 
                 for (int k = 0; k < sepCount; k++)
                 {
@@ -641,14 +643,23 @@ public sealed class SteeringKernelCs
                     if (canBrace && isAlly && distSq <= 2.2f * 2.2f)
                         hasNearbyAllyForBrace = true;
 
-                    // Skip ally-to-ally physical volume while marching / adjusting formation / climbing stairs & walls!
-                    if (isAlly && allyPassThrough)
-                        continue;
-
                     byte oUt = unitTypeId[otherId];
-                    float minSep = myRadius + unitStats[oUt].Radius;
+                    float fullMinSep = myRadius + unitStats[oUt].Radius;
+
+                    // Open ground & normal road march keep FULL ally spacing (no overlap!).
+                    // Only in narrow corridors (bridges/gates/walls/fords/passes), active formation reforming,
+                    // faster mounted units overtaking slower foot soldiers during ForceMarch/Sprint/Attack,
+                    // or two different friendly squads crossing paths do we allow CONTROLLED PARTIAL OVERLAP
+                    // (~56% min radius kept solid -> soldiers always expose half their silhouette so army strength stays readable!).
+                    bool crossingOtherSquad = isAlly && sState != 2 && !sParked && squadId[otherId] != squadId[i]
+                        && (velX[otherId] * marchDirX + velY[otherId] * marchDirY < maxSpeed * 0.30f);
+                    bool speedClassOvertake = isAlly && sState != 2 && !sParked
+                        && (sq.ForceMarch != 0 || sq.AttackTarget >= 0)
+                        && (isMounted != unitStats[oUt].IsMounted);
+                    bool partialOverlapHere = isAlly && (allowPartialOverlap || crossingOtherSquad || speedClassOvertake);
+                    float minSep = partialOverlapHere ? (fullMinSep * 0.56f) : fullMinSep;
                     float minSepSq = minSep * minSep;
-                    if (canBypassAlly && isAlly && distSq > 0.00001f && distSq < nearestBlocker)
+                    if (canBypassAlly && isAlly && !partialOverlapHere && distSq > 0.00001f && distSq < nearestBlocker)
                     {
                         float ahead = -dx * marchDirX - dy * marchDirY;
                         float lateral = dx * marchDirY - dy * marchDirX;
@@ -685,15 +696,22 @@ public sealed class SteeringKernelCs
                         float oMass = unitStats[oUt].Mass;
                         float massPushMult = (oMass / (myMass + oMass)) * 2.0f;
                         float ov = (minSep - dist) / minSep;
-                        float sepW = (isAlly ? allySepScale : 1.0f) * massPushMult;
+                        float sepW = (isAlly ? (partialOverlapHere ? 0.46f : allySepScale) : 1.0f) * massPushMult;
                         if (isAlly && myInWater && useTerrain && terrain.GetWaterDepth(shPx[otherId], shPy[otherId]) <= 0.05f)
                             sepW *= 0.35f;
+                        // During partial-overlap crossing, bias push slightly sideways so crossing units slip past without deadlocking
+                        if (partialOverlapHere)
+                        {
+                            float sideSign = ((i ^ otherId) & 1) == 0 ? 1.0f : -1.0f;
+                            pushX = pushX * 0.72f + (-marchDirY * sideSign) * 0.28f;
+                            pushY = pushY * 0.72f + (marchDirX * sideSign) * 0.28f;
+                        }
                         sepX += pushX * (ov * sepW);
                         sepY += pushY * (ov * sepW);
                         float relD = minSep * 0.92f;
                         if (dist < relD)
                         {
-                            float rs = (relD - dist) * (isAlly ? allyRelaxScale : 0.36f) * massPushMult;
+                            float rs = (relD - dist) * (isAlly ? (partialOverlapHere ? 0.24f : allyRelaxScale) : 0.36f) * massPushMult;
                             if (isAlly && myInWater && useTerrain && terrain.GetWaterDepth(shPx[otherId], shPy[otherId]) <= 0.05f)
                                 rs *= 0.35f;
                             relX += pushX * rs;

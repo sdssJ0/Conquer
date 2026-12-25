@@ -84,6 +84,8 @@ public partial class Main : Node2D
     private int _terrainDebugView;
     private int _lastAtmoVer3D = -1;
     private BattleWorld _lastAtmoWorld3D;
+    private float _nextMinimapSyncSec;
+    private float _nextEncounterCamSec;
 
     public override void _Ready()
     {
@@ -431,7 +433,11 @@ public partial class Main : Node2D
         float activeZoom = GetActiveCameraZoom();
         AudioEngine?.UpdateListener(World, camCenterM, activeZoom, TimeScale > 0.0f && !MenuOverlay.IsOpen, dt);
 
-        if (World.IsInfiniteWorld) World.UpdateEncounterCamera(camCenterM, true);
+        if (World.IsInfiniteWorld && _wallTimeSec >= _nextEncounterCamSec)
+        {
+            _nextEncounterCamSec = _wallTimeSec + 0.20f;
+            World.UpdateEncounterCamera(camCenterM, true);
+        }
         if (World.IsInfiniteWorld && World.MacroPlanner != null)
         {
             float scanRadius = MathF.Max(BattleWorld.InfiniteActivationRadiusM, viewHalfM.Length() + 56.0f + CameraFortressRefreshM);
@@ -447,9 +453,9 @@ public partial class Main : Node2D
         CommandController.PruneInvalidSelections();
         float renderSimTime = World.SimTime + MathF.Min(_accumulator, BattleWorld.FixedDt);
         var ist = CommandController.BuildInteractionState();
-        // Expand FoW texture coverage in tilted 2.5D perspective so even the far top horizon stays inside fog_rect!
-        var viewHalfFor2D = Is25DMode ? viewHalfM * 1.48f : viewHalfM;
-        BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfFor2D, activeZoom, TimeScale <= 0.0f, true, renderSimTime);
+        // Expand FoW texture coverage in tilted 2.5D perspective only when FoW is enabled!
+        var viewHalfFor2D = (Is25DMode && World.FogOfWarEnabled) ? viewHalfM * 1.48f : viewHalfM;
+        BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfFor2D, activeZoom, TimeScale <= 0.0f, true, renderSimTime, lightMode25D: Is25DMode);
         if (Is25DMode && BattlefieldView3D != null)
         {
             if (World.EnvClock != null && (World != _lastAtmoWorld3D || World.EnvClock.Version != _lastAtmoVer3D))
@@ -467,7 +473,11 @@ public partial class Main : Node2D
         ulong hudStart = Time.GetTicksUsec();
         Hud.UpdateStats(World, TimeScale, _avgTickMs, _avgRenderSyncMs, CommandController, _peak2sMs, camCenterM, BattlefieldView.TerrainLayer);
         ulong mapStart = Time.GetTicksUsec();
-        if (Hud.Visible) Hud.SyncMinimap(World, camCenterM, viewHalfM);
+        if (Hud.Visible && _wallTimeSec >= _nextMinimapSyncSec)
+        {
+            _nextMinimapSyncSec = _wallTimeSec + 0.05f; // ~20Hz smooth minimap sync (saves 80% minimap CPU at 120fps)
+            Hud.SyncMinimap(World, camCenterM, viewHalfM);
+        }
         World.PerfStats["minimap_ms"] = (Time.GetTicksUsec() - mapStart) * 0.001f;
         if (FortressPanel != null && Hud.Visible) FortressPanel.UpdatePanel(World, CommandController);
         if (SandboxPanel != null && Hud.Visible) SandboxPanel.UpdatePanel(World);

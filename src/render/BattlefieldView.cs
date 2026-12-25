@@ -96,7 +96,8 @@ public partial class BattlefieldView : Node2D
         float cameraZoom = 1.0f,
         bool isPaused = false,
         bool cullOffscreenUnits = false,
-        float renderSimTime = -1.0f)
+        float renderSimTime = -1.0f,
+        bool lightMode25D = false)
     {
         EnsureInitialized();
         ulong viewStart = Time.GetTicksUsec();
@@ -111,19 +112,41 @@ public partial class BattlefieldView : Node2D
             ForestCanopy.RoadsChanged();
         }
         var visibleArea = new Rect2(cameraCenterM - half, half * 2.0f);
-        TerrainEcology.Sync(world, visibleArea, cameraZoom, TerrainLayer.ChunkNodes);
+        if (!lightMode25D)
+            TerrainEcology.Sync(world, visibleArea, cameraZoom, TerrainLayer.ChunkNodes);
         LastTerrainSyncMs = (Time.GetTicksUsec() - tTer) / 1000.0f;
+
+        ulong fogStart = Time.GetTicksUsec();
+        if (!lightMode25D || (world != null && world.FogOfWarEnabled))
+            FogOfWarLayer.Sync(world, cameraCenterM, half, isPaused);
+        ulong canopyStart = Time.GetTicksUsec();
+        ForestCanopy.SetPaused(isPaused);
+        ForestCanopy.Sync(world, visibleArea, TerrainLayer.ChunkNodes, FogOfWarLayer);
+
+        if (lightMode25D)
+        {
+            // In 2.5D mode BattlefieldView is hidden — skip all 2D-only draw passes (EntityBatch, Structures,
+            // Villages, 2D VFX, TacticalOverlay, Lighting3D) to eliminate wasted CPU spikes when panning!
+            LastStructureSyncMs = 0.0f;
+            LastRenderSyncMs = (Time.GetTicksUsec() - viewStart) / 1000.0f;
+            if (world != null)
+            {
+                world.PerfStats["terrain_redraw_ms"] = LastTerrainSyncMs;
+                world.PerfStats["structure_redraw_ms"] = 0.0f;
+                world.PerfStats["entity_batch_ms"] = 0.0f;
+                world.PerfStats["lighting3d_ms"] = 0.0f;
+                world.PerfStats["fog_ms"] = (canopyStart - fogStart) * 0.001f;
+                world.PerfStats["canopy_ms"] = (Time.GetTicksUsec() - canopyStart) * 0.001f;
+                world.PerfStats["tactical_ms"] = 0.0f;
+            }
+            return;
+        }
 
         ulong tStr = Time.GetTicksUsec();
         VillageLayer.Sync(world, visibleArea, cameraZoom);
         StructureLayer.Sync(world, cameraCenterM, half);
         LastStructureSyncMs = (Time.GetTicksUsec() - tStr) / 1000.0f;
 
-        ulong fogStart = Time.GetTicksUsec();
-        FogOfWarLayer.Sync(world, cameraCenterM, half, isPaused);
-        ulong canopyStart = Time.GetTicksUsec();
-        ForestCanopy.SetPaused(isPaused);
-        ForestCanopy.Sync(world, visibleArea, TerrainLayer.ChunkNodes, FogOfWarLayer);
         ForestCanopy.SyncHover(world, selectionState, visibleArea);
 
         ulong tacticalStart = Time.GetTicksUsec();
