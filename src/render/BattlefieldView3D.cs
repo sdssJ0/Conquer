@@ -1369,8 +1369,20 @@ public partial class BattlefieldView3D : Node3D
             _waterRemap[gridIdx] = mapped;
 
             var tv = _verts[gridIdx];
-            _waterVerts.Add(new Vector3(tv.X, _waterSurfY[gridIdx], tv.Z));
-            _waterNorms.Add(Vector3.Up);
+            float sy = _waterSurfY[gridIdx];
+            _waterVerts.Add(new Vector3(tv.X, sy, tv.Z));
+            // Real sloped water surface normal so downhill mountain streams reflect sun & trigger rapids foam!
+            int gx = gridIdx % cols;
+            int gz = gridIdx / cols;
+            float syL = gx > 0 && _waterNearArr[gridIdx - 1] ? _waterSurfY[gridIdx - 1] : sy;
+            float syR = gx < cols - 1 && _waterNearArr[gridIdx + 1] ? _waterSurfY[gridIdx + 1] : sy;
+            float syU = gz > 0 && _waterNearArr[gridIdx - cols] ? _waterSurfY[gridIdx - cols] : sy;
+            float syD = gz < rows - 1 && _waterNearArr[gridIdx + cols] ? _waterSurfY[gridIdx + cols] : sy;
+            float spanX = (gx > 0 && _waterNearArr[gridIdx - 1] ? 1.0f : 0.0f) + (gx < cols - 1 && _waterNearArr[gridIdx + 1] ? 1.0f : 0.0f);
+            float spanZ = (gz > 0 && _waterNearArr[gridIdx - cols] ? 1.0f : 0.0f) + (gz < rows - 1 && _waterNearArr[gridIdx + cols] ? 1.0f : 0.0f);
+            float gX = spanX > 0.5f ? (syR - syL) / (spanX * TerrainStepM) : 0.0f;
+            float gZ = spanZ > 0.5f ? (syD - syU) / (spanZ * TerrainStepM) : 0.0f;
+            _waterNorms.Add(new Vector3(-Math.Clamp(gX, -0.35f, 0.35f), 1.0f, -Math.Clamp(gZ, -0.35f, 0.35f)).Normalized());
             float dNorm = Math.Clamp(_waterDepthArr[gridIdx] / 1.85f, 0.0f, 1.0f);
             var fl = _waterFlowArr[gridIdx];
             float fx = Math.Clamp(fl.X * 0.5f + 0.5f, 0.0f, 1.0f);

@@ -5,7 +5,11 @@ using Godot;
 namespace Conquerer.Sim;
 
 /// <summary>
-/// Seeded mountain landmarks (gorge, summit, switchback, mesa, pass, basin).
+/// Seeded strategic landforms integrated into macro mountain provinces:
+///   0=gorge (deep mountain ambush gorge), 1=summit (alpine peak),
+///   3=mesa (foothill single-ramp tactical plateau), 4=pass (mountain saddle pass),
+///   5=basin (mountain-ringed fertile valley).
+/// KindIndex 2 (legacy synthetic switchback) is intentionally retired.
 /// Local x crosses the route and y follows it.
 /// </summary>
 public partial class LandformPlanner : RefCounted
@@ -15,7 +19,7 @@ public partial class LandformPlanner : RefCounted
     public const float MinOriginDist = 220.0f;
     public static readonly StringName[] Kinds =
     {
-        new("gorge"), new("summit"), new("switchback"), new("mesa"), new("pass"), new("basin"),
+        new("gorge"), new("summit"), new("retired"), new("mesa"), new("pass"), new("basin"),
     };
     public const int CacheSize = 96;
 
@@ -185,46 +189,85 @@ public partial class LandformPlanner : RefCounted
     private static Site Plan(int seedValue, MacroHydrology hydro, Func<Vector2, float> drainageSampler, Vector2I cell)
     {
         var rng = new RandomNumberGenerator { Seed = (ulong)GD.Hash(new Vector3I(cell.X, cell.Y, seedValue)) };
-        int kindIdx = rng.RandiRange(0, Kinds.Length - 1);
+
+        // Scan candidate centers inside this 416m cell to measure true surrounding mountain support.
+        // Open plains (support < 8.8m) NEVER receive standalone cookie-cutter gorges or isolated mountains!
+        float bestSupport = 0.0f;
+        var bestCenter = Vector2.Zero;
+        var bestAxis = Vector2.Right;
+
+        for (int i = 0; i < 8; i++)
+        {
+            var center = (new Vector2(cell.X + 0.5f, cell.Y + 0.5f)) * Cell
+                + new Vector2(rng.RandfRange(-86.0f, 86.0f), rng.RandfRange(-86.0f, 86.0f));
+            if (center.Length() < MinOriginDist) continue;
+            if (!IsDry(hydro, center, 16.0f)) continue;
+
+            float cH = drainageSampler(center);
+            if (cH < 6.5f) continue;
+
+            // Evaluate 4 ridge orientations so gorges & passes align with the real mountain massif:
+            // high flanking shoulders perpendicular to axis + lower approaches along axis ends!
+            float bestOrientScore = float.NegativeInfinity;
+            var chosenAxis = Vector2.FromAngle(rng.RandfRange(0.0f, Mathf.Tau));
+            float chosenSupport = 0.0f;
+            float baseAngle = rng.RandfRange(0.0f, MathF.PI * 0.25f);
+            for (int a = 0; a < 4; a++)
+            {
+                var axis = Vector2.FromAngle(baseAngle + a * (MathF.PI * 0.25f));
+                var across = axis.Orthogonal() * 48.0f;
+                var along = axis * 68.0f;
+                float flankAvg = 0.5f * (drainageSampler(center - across) + drainageSampler(center + across));
+                float endAvg = 0.5f * (drainageSampler(center - along) + drainageSampler(center + along));
+                float support = cH * 0.42f + flankAvg * 0.58f;
+                float orientScore = support + (flankAvg - endAvg) * 0.35f;
+                if (orientScore > bestOrientScore)
+                {
+                    bestOrientScore = orientScore;
+                    chosenAxis = axis;
+                    chosenSupport = support;
+                }
+            }
+
+            if (chosenSupport > bestSupport)
+            {
+                bestSupport = chosenSupport;
+                bestCenter = center;
+                bestAxis = chosenAxis;
+            }
+        }
+
+        // Strict geographic province gating:
+        //   < 8.8m  -> open plains (return null: keep plains clean & open!)
+        //   8.8..15m -> foothill transition (tactical single-ramp mesa or ridge pass)
+        //   >= 15m  -> deep continuous mountain range (embedded gorge, mountain pass, enclosed basin, or summit)
+        if (bestSupport < 8.8f) return null;
+
+        float roll = rng.Randf();
+        int kindIdx;
+        if (bestSupport >= 15.0f)
+        {
+            if (roll < 0.36f) kindIdx = 0;      // gorge (strictly embedded inside mountains!)
+            else if (roll < 0.66f) kindIdx = 4; // pass (mountain saddle chokepoint)
+            else if (roll < 0.86f) kindIdx = 5; // basin (mountain-ringed valley)
+            else kindIdx = 1;                   // summit (towering alpine peak)
+        }
+        else
+        {
+            // Foothills: tactical single-ramp mesa (archer high ground + cav downhill charge) or foothill pass
+            kindIdx = roll < 0.65f ? 3 : 4;
+        }
+
         var place = new Site
         {
             KindIndex = kindIdx,
             Kind = Kinds[kindIdx],
+            Center = bestCenter,
+            Axis = bestAxis,
             Phase = rng.RandfRange(0.0f, Mathf.Tau),
-            Relief = rng.RandfRange(23.0f, 31.0f),
+            Relief = kindIdx == 3 ? rng.RandfRange(16.0f, 22.0f) : rng.RandfRange(24.0f, 32.0f),
             Stretch = rng.RandfRange(0.86f, 1.14f),
         };
-        float best = 0.0f;
-        for (int i = 0; i < 5; i++)
-        {
-            var center = (new Vector2(cell.X + 0.5f, cell.Y + 0.5f)) * Cell + new Vector2(rng.RandfRange(-65f, 65f), rng.RandfRange(-65f, 65f));
-            if (center.Length() < MinOriginDist) continue;
-            var axis = Vector2.FromAngle(rng.RandfRange(0.0f, Mathf.Tau));
-            var across = axis.Orthogonal() * 43.0f;
-            float support = drainageSampler(center) * 0.5f + 0.25f * (drainageSampler(center - across) + drainageSampler(center + across));
-            if (support < 7.0f || support <= best) continue;
-            if (!IsDry(hydro, center, 26.0f)) continue;
-            best = support;
-            place.Center = center;
-            place.Axis = axis;
-        }
-        if (best == 0.0f)
-        {
-            for (int i = 0; i < 7; i++)
-            {
-                var center = (new Vector2(cell.X + 0.5f, cell.Y + 0.5f)) * Cell + new Vector2(rng.RandfRange(-68f, 68f), rng.RandfRange(-68f, 68f));
-                if (center.Length() < MinOriginDist) continue;
-                var axis = Vector2.FromAngle(rng.RandfRange(0.0f, Mathf.Tau));
-                var across = axis.Orthogonal() * 43.0f;
-                float support = drainageSampler(center) * 0.5f + 0.25f * (drainageSampler(center - across) + drainageSampler(center + across));
-                if (support < 4.2f || support <= best) continue;
-                if (!IsDry(hydro, center, 14.0f)) continue;
-                best = support;
-                place.Center = center;
-                place.Axis = axis;
-            }
-        }
-        if (best == 0.0f) return null;
         place.Prepare();
         return place;
     }

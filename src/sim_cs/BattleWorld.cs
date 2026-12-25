@@ -1347,6 +1347,8 @@ public partial class BattleWorld : RefCounted
                     NavGrid.IsPointInsideWindow, warmSquads);
             if (RoadStream.Prepare(Terrain, NavGrid.Origin, NavGrid.Width, NavGrid.Height, prepSquads, true))
                 DoNavGridRebuild(NavGrid.Origin, NavGrid.Width, NavGrid.Height);
+            else if (Terrain != null && Kernel.TerrainFieldInternal.SyncedBridgeVersion != Terrain.BridgeVersion)
+                DoNavGridRebuild(NavGrid.Origin, NavGrid.Width, NavGrid.Height);
         }
 
         if (IsInfiniteWorld && NavGrid.Planner.HasDeferredOrders)

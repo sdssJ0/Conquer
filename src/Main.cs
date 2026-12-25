@@ -27,7 +27,7 @@ public partial class Main : Node2D
     public const float PeakWindowSec = 2.0f;
     public const int DefaultMaxFps = 120;
     public const int LowPowerMaxFps = 60;
-    public const bool DefaultFogOfWar = true;
+    public const bool DefaultFogOfWar = false;
     public const float CameraFortressRefreshM = 32.0f;
 
     private static readonly string[] TerrainDebugViews =

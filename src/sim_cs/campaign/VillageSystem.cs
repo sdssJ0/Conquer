@@ -221,7 +221,7 @@ public sealed class VillageSystem
         var area = new Rect2(new Vector2(cell.X * VillageCellM, cell.Y * VillageCellM), Vector2.One * VillageCellM).Grow(-26.0f);
         var playerPos = world.GetPlayerArmyCenter();
 
-        for (int attempt = 0; attempt < 18; attempt++)
+        for (int attempt = 0; attempt < 26; attempt++)
         {
             Vector2 cand;
             if (cell == new Vector2I(0, 0) && attempt < 6)
@@ -265,7 +265,7 @@ public sealed class VillageSystem
         if (checkRes && !world.Terrain.Chunks.ContainsKey(TerrainField.WorldToChunkCoord(p))) return false;
         if (world.Terrain.GetWaterDepth(p) > TerrainField.ShallowWaterMin) return false;
         if (world.Terrain.IsCliff(p)) return false;
-        if (world.Terrain.GetGradient(p).Length() > 0.28f) return false;
+        if (world.Terrain.GetGradient(p).Length() > 0.33f) return false;
         // Sample 4 cardinal offsets at 11m
         Vector2[] offsets = { new(11, 0), new(-11, 0), new(0, 11), new(0, -11) };
         for (int i = 0; i < offsets.Length; i++)
@@ -292,6 +292,8 @@ public sealed class VillageSystem
             float roll = rng.Randf();
             if (world.Terrain != null && world.Terrain.IsInForest(center) && roll > 0.35f)
                 kind = VillageKind.Hunter;
+            else if (Villages.Count == 1 && roll < 0.46f)
+                kind = roll < 0.18f ? VillageKind.Pasture : (roll < 0.34f ? VillageKind.Smithy : VillageKind.Hunter);
             else if (roll < 0.46f) kind = VillageKind.Grain;
             else if (roll < 0.66f) kind = VillageKind.Pasture;
             else if (roll < 0.85f) kind = VillageKind.Smithy;

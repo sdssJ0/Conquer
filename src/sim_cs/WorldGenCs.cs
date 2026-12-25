@@ -839,26 +839,70 @@ public partial class WorldGenCs : RefCounted
 
     private double SampleUpland(WorkerState st, double wx, double wy, LandformSiteData[] sites)
     {
+        double native = BaseUpland(st, wx, wy);
         int siteIdx = FindLandformSite(sites, wx, wy);
         if (siteIdx < 0)
-            return BaseUpland(st, wx, wy);
+            return native;
         ref readonly var site = ref sites[siteIdx];
         SiteLocal(in site, wx, wy, out double lx, out double ly);
+        double radius = Math.Sqrt(lx * lx + ly * ly);
         double grain = st.GullyNoise.GetNoise2D((float)wx, (float)wy);
-        SiteProfile(in site, lx, ly, Math.Sqrt(lx * lx + ly * ly), grain, out double featX, out double featY, out double featZ);
-        double exposed = Smoothstep(0.3, 6.0, featX);
-        double tgtX = featX, tgtY = featY * exposed, tgtZ = exposed;
-        if (featZ >= 1.0)
-        {
-            st.ProfileX = tgtX; st.ProfileY = tgtY; st.ProfileZ = tgtZ;
-            return PlainHeight(st, wx, wy) + featX;
-        }
-        double native = BaseUpland(st, wx, wy);
+        SiteProfile(in site, lx, ly, radius, grain, out double featX, out double featY, out double featZ);
+        if (featZ <= 0.0001) return native;
+
+        double plainH = PlainHeight(st, wx, wy);
         double floorH = native - st.ProfileX;
-        st.ProfileX = Lerp(st.ProfileX, tgtX, featZ);
-        st.ProfileY = Lerp(st.ProfileY, tgtY, featZ);
-        st.ProfileZ = Lerp(st.ProfileZ, tgtZ, featZ);
-        return floorH + st.ProfileX;
+        double ch = SiteChannel(in site, ly);
+        double d = Math.Abs(lx - ch);
+        double resultH;
+
+        // Geomorphological integration: gorges, passes & basins CARVE naturally into the existing
+        // mountain range rather than stamping standalone circular blobs onto flat plains!
+        if (site.Kind == 0) // Mountain Gorge (embedded inside deep mountains)
+        {
+            double gap = 7.5 + 1.8 * Math.Sin(ly * 0.062 + site.Phase) + 0.035 * Math.Abs(ly);
+            double ends = 1.0 - Smoothstep(58.0, 114.0, Math.Abs(ly) + grain * 5.0);
+            double floorCut = (1.0 - Smoothstep(gap, gap + 14.0, d)) * ends;
+            double gorgeFloorH = plainH + 2.4 + 0.8 * (0.5 + 0.5 * grain);
+            // Outer shoulders merge smoothly into surrounding mountain massif (never dropping below native!)
+            double rimH = Math.Max(native, plainH + featX);
+            resultH = Lerp(native, Lerp(rimH, Math.Min(native, gorgeFloorH), floorCut), featZ);
+        }
+        else if (site.Kind == 4) // Mountain Pass (saddle cut through mountain ridge)
+        {
+            double ends = 1.0 - Smoothstep(56.0, 108.0, Math.Abs(ly) + grain * 4.5);
+            double saddleCut = (1.0 - Smoothstep(8.0, 26.0, d)) * ends;
+            double passFloorH = plainH + 4.8 * (1.0 - Smoothstep(0.0, 82.0, Math.Abs(ly))) + 1.2;
+            double buttressH = Math.Max(native, plainH + featX);
+            resultH = Lerp(native, Lerp(buttressH, Math.Min(native, passFloorH), saddleCut), featZ);
+        }
+        else if (site.Kind == 5) // Enclosed Mountain Basin (sheltered valley + 2 entry gaps)
+        {
+            double bowl = 1.0 - Smoothstep(36.0, 56.0, radius + grain * 5.0);
+            double entryCut = (1.0 - Smoothstep(7.5, 20.0, d)) * (1.0 - Smoothstep(68.0, 112.0, Math.Abs(ly)));
+            double interiorCut = Math.Max(bowl, entryCut);
+            double basinFloorH = plainH + 1.6 + 0.5 * (0.5 + 0.5 * grain);
+            double rimH = Math.Max(native, plainH + featX);
+            resultH = Lerp(native, Lerp(rimH, Math.Min(native, basinFloorH), interiorCut), featZ);
+        }
+        else if (site.Kind == 3) // Foothill Tactical Single-Ramp Mesa (3 cliff sides + 1 smooth ramp)
+        {
+            double rampCut = (1.0 - Smoothstep(6.5, 22.0, d)) * (1.0 - Smoothstep(-22.0, -8.0, ly));
+            double mesaH = plainH + featX;
+            double blended = rampCut > 0.05 ? Lerp(Math.Max(native, mesaH), mesaH, rampCut) : Math.Max(native, mesaH);
+            resultH = Lerp(native, blended, featZ);
+        }
+        else // Alpine Summit: seamlessly adds prominent peak onto native mountain
+        {
+            resultH = Lerp(native, Math.Max(native, floorH + featX), featZ);
+        }
+
+        double lift = Math.Max(0.0, resultH - floorH);
+        double exposed = Smoothstep(0.6, 6.5, lift);
+        st.ProfileX = lift;
+        st.ProfileY = Lerp(st.ProfileY, featY * exposed, featZ);
+        st.ProfileZ = Lerp(st.ProfileZ, exposed, featZ);
+        return resultH;
     }
 
     private void EvalNaturalInto(WorkerState st, double wx, double wy, float[] flatSegs, LandformSiteData[] sites,
@@ -1032,18 +1076,39 @@ public partial class WorldGenCs : RefCounted
             smoothValleyD = Lerp(valleyDist, Math.Min(valleyDist, smD), blendSm);
         }
 
-        double valleyInner = valleyHw + Math.Clamp(valleyHw * 2.2, 6.0, 16.0);
-        double valleyOuter = valleyHw + Math.Clamp(valleyHw * 9.5, 32.0, 82.0);
+        double smoothUplandH = SampleUpland(st, wx, wy, sites);
+
+        // Preserve true downhill mountain river surface elevation (NEVER flatten highland rivers to 0~2m!).
+        // Only relax toward OutletBaseH far outside the river valley.
+        double surfCap = Math.Max(OutletBaseH, smoothUplandH - RiverBankFreeboard);
+        double farFade = Smoothstep(valleyHw + 28.0, valleyHw + 78.0, smoothValleyD);
+        double surfH = Math.Min(Lerp(valleySurface, OutletBaseH, farFade), surfCap);
+
+        // Adaptive valley geometry:
+        //   - Mountain canyon reaches: tight steep rock gorges rising cleanly right beside the river!
+        //   - Gentle mountain / foothill reaches: softer walkable river valleys!
+        //   - Open plains: broad natural alluvial valleys!
+        double mtnAboveRiver = Math.Max(0.0, smoothUplandH - surfH);
+        double isMountainReach = Smoothstep(3.0, 12.5, mtnAboveRiver);
+        double valleyStyleN = st.PassNoise.GetNoise2D((float)(wx * 0.72), (float)(wy * 0.72));
+        double canyonStyle = Smoothstep(-0.34, 0.32, valleyStyleN);
+        double canyonTight = isMountainReach * canyonStyle;
+
+        double gentleInner = valleyHw + Math.Clamp(valleyHw * 1.55, 4.8, 11.5);
+        double gentleOuter = valleyHw + Math.Clamp(valleyHw * 5.8, 22.0, 52.0);
+        double canyonInner = valleyHw + 2.0;
+        double canyonOuter = valleyHw + Math.Clamp(valleyHw * 2.05, 11.0, 20.0);
+        double valleyInner = Lerp(gentleInner, canyonInner, canyonTight);
+        double valleyOuter = Lerp(gentleOuter, canyonOuter, canyonTight);
         double basinMask = Smoothstep(valleyInner, valleyOuter, smoothValleyD);
 
-        double smoothUplandH = SampleUpland(st, wx, wy, sites);
         double uplandH = smoothUplandH;
         if (smoothUplandH > 6.0 && basinMask > 0.001)
         {
             double chiselW = Smoothstep(6.2, 11.4, smoothUplandH) * basinMask;
             if (chiselW > 0.001)
             {
-                // Preserve smooth walkable passes/switchbacks along handcrafted landform routes
+                // Preserve smooth walkable passes along handcrafted landform routes
                 int routeSiteIdx = FindLandformSite(sites, wx, wy);
                 if (routeSiteIdx >= 0 && sites[routeSiteIdx].HasRoute)
                 {
@@ -1063,23 +1128,25 @@ public partial class WorldGenCs : RefCounted
                 }
             }
         }
-        double surfCap = Math.Max(OutletBaseH, uplandH - RiverBankFreeboard);
-        double surfH = Math.Min(Lerp(valleySurface, OutletBaseH, basinMask), surfCap);
         double spawnDistSq = wx * wx + wy * wy;
         double openValleyH = PlainHeight(st, wx, wy);
         double bankH = surfH + RiverBankFreeboard;
         double bankBaseH = Math.Max(bankH, Lerp(bankH, openValleyH, basinMask));
-        double bankFlat = Smoothstep(2.0, 13.5, riverSdf);
-        double hAbsShaped = Lerp(bankH, bankBaseH + (uplandH - openValleyH) * basinMask, bankFlat);
-        double headwater = (1.0 - Smoothstep(3.3, 5.0, valleyHw)) * Smoothstep(6.0, 9.0, uplandH);
-        double valleyEdge = Smoothstep(0.0, 10.0, smoothValleyD - valleyHw);
+        // Tight canyon banks rise crisply right off the waterline; lowland banks ease gently!
+        double bankFlat = Smoothstep(1.4, Lerp(11.5, 4.2, canyonTight), riverSdf);
+        double plainShaped = Lerp(bankH, bankBaseH + Math.Max(0.0, uplandH - openValleyH) * basinMask, bankFlat);
+        // Mountain valley shaping carves only down to the local river's true downhill bankH — preserving mountain relief!
+        double mountainShaped = Lerp(bankH, Math.Max(bankH, uplandH), bankFlat * basinMask);
+        double hAbsShaped = Lerp(plainShaped, mountainShaped, isMountainReach);
+        double headwater = (1.0 - Smoothstep(3.3, 5.2, valleyHw)) * Smoothstep(6.0, 10.0, uplandH);
+        double valleyEdge = Smoothstep(0.0, Lerp(11.0, 5.5, canyonTight), smoothValleyD - valleyHw);
         if (renderProfile)
         {
             double land = Lerp(bankFlat * basinMask, valleyEdge, headwater);
             st.RenderMountainX = st.ProfileY * land;
             st.RenderMountainY = st.ProfileZ * land;
         }
-        hAbsShaped = Lerp(hAbsShaped, Lerp(bankH, uplandH, valleyEdge), headwater);
+        hAbsShaped = Lerp(hAbsShaped, Lerp(bankH, Math.Max(bankH, uplandH), valleyEdge), headwater * 0.65);
 
         double carvedH;
         double waterDepth = 0.0;
@@ -1322,8 +1389,11 @@ public partial class WorldGenCs : RefCounted
         double warpY = st.ForestWarpY.GetNoise2D((float)wx, (float)wy) * _macroWarpAmp;
         double raw = 0.8 * st.ForestMacro.GetNoise2D((float)(wx + warpX), (float)(wy + warpY)) +
                      0.2 * st.ForestDetail.GetNoise2D((float)(wx + warpX * 0.5), (float)(wy + warpY * 0.5));
-        double altitude = 0.026 * Smoothstep(13.0, HighlandTopM, height);
-        double density = Math.Clamp(0.5 + raw * 0.70 - altitude, 0.0, 1.0) * Smoothstep(2.4, 5.0, shore);
+        double altitude = 0.024 * Smoothstep(14.5, HighlandTopM + 6.0, height);
+        // Tactical ambush woods: naturally cluster along foothill flanks (4.5..13.5m) & defilade hill shoulders
+        // while keeping open plains readable for cavalry maneuvers and bare rock cliffs crisp!
+        double foothillBoost = Smoothstep(4.2, 6.8, height) * (1.0 - Smoothstep(11.5, 16.5, height)) * 0.16;
+        double density = Math.Clamp(0.46 + raw * 0.72 + foothillBoost - altitude, 0.0, 1.0) * Smoothstep(2.4, 5.0, shore);
         if (density <= 0.0) return 0.0;
 
         int siteIdx = FindLandformSite(sites, wx, wy);

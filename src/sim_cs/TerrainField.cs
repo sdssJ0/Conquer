@@ -57,6 +57,7 @@ public partial class TerrainField : RefCounted
         public Vector2 Normal;   // Unit vector along the river
         public float DeckHeight; // Base deck elevation (plus subtle arch at center)
         public bool IsStone;
+        public bool IsRoadBridge;
     }
 
     public sealed class TerrainChunk
@@ -312,19 +313,7 @@ public partial class TerrainField : RefCounted
         ulong t0 = Time.GetTicksUsec();
         var chunk = new TerrainChunk(coord);
         WorldGen?.FillChunk(chunk, MacroPlanner);
-        if (WorldGen?.Hydrology != null)
-        {
-            var bc = MacroHydrology.WorldToBasinCoord(chunk.Origin + Vector2.One * (ChunkSizeM * 0.5f));
-            if (_bridgeBasinsSynced.Add(bc))
-            {
-                var basin = WorldGen.Hydrology.GetOrBuildBasin(bc);
-                if (basin != null && basin.Bridges.Count > 0)
-                {
-                    Bridges.AddRange(basin.Bridges);
-                    BridgeVersion++;
-                }
-            }
-        }
+        SyncBasinBridgesForPoint(chunk.Origin + Vector2.One * (ChunkSizeM * 0.5f));
         chunk.GenTimeMs = (Time.GetTicksUsec() - t0) / 1000.0f;
         chunk.LastAccessStamp = _accessClock;
         LastChunkGenMs = chunk.GenTimeMs;
@@ -338,11 +327,93 @@ public partial class TerrainField : RefCounted
     {
         if (Chunks.ContainsKey(source.ChunkCoord)) return;
         var chunk = new TerrainChunk(source.ChunkCoord, source);
+        SyncBasinBridgesForPoint(chunk.Origin + Vector2.One * (ChunkSizeM * 0.5f));
         _accessClock++;
         chunk.LastAccessStamp = _accessClock;
         Chunks[chunk.ChunkCoord] = chunk;
         ChunkVersion++;
         if (Chunks.Count > MaxCachedChunks) EvictLruChunk();
+    }
+
+    private const float NonRoadBridgePruneRadiusM = 110.0f;
+
+    private void SyncBasinBridgesForPoint(Vector2 pos)
+    {
+        if (WorldGen?.Hydrology == null) return;
+        var bc = MacroHydrology.WorldToBasinCoord(pos);
+        if (!_bridgeBasinsSynced.Add(bc)) return;
+        var basin = WorldGen.Hydrology.GetOrBuildBasin(bc);
+        if (basin == null || basin.Bridges.Count == 0) return;
+
+        float pruneSq = NonRoadBridgePruneRadiusM * NonRoadBridgePruneRadiusM;
+        bool changed = false;
+        for (int i = 0; i < basin.Bridges.Count; i++)
+        {
+            var nb = basin.Bridges[i];
+            bool nearRoadBridge = false;
+            for (int j = 0; j < Bridges.Count; j++)
+            {
+                if (Bridges[j].IsRoadBridge && Bridges[j].Center.DistanceSquaredTo(nb.Center) < pruneSq)
+                {
+                    nearRoadBridge = true;
+                    break;
+                }
+            }
+            if (!nearRoadBridge)
+            {
+                Bridges.Add(nb);
+                changed = true;
+            }
+        }
+        if (changed) BridgeVersion++;
+    }
+
+    /// <summary>
+    /// Registers bridges wherever a road crosses a river, and automatically deletes any nearby
+    /// non-road bridges (within pruneNonRoadRadiusM) so ONLY the road-connected bridge remains!
+    /// </summary>
+    public bool ApplyRoadBridges(IReadOnlyList<BridgeDef> roadBridges, float pruneNonRoadRadiusM = NonRoadBridgePruneRadiusM)
+    {
+        if (roadBridges == null || roadBridges.Count == 0) return false;
+        float pruneSq = pruneNonRoadRadiusM * pruneNonRoadRadiusM;
+        const float roadDedupSq = 42.0f * 42.0f;
+        bool changed = false;
+
+        for (int i = 0; i < roadBridges.Count; i++)
+        {
+            var rb = roadBridges[i];
+            if (rb == null) continue;
+            rb.IsRoadBridge = true;
+
+            bool dupRoad = false;
+            for (int j = 0; j < Bridges.Count; j++)
+            {
+                if (Bridges[j].IsRoadBridge && Bridges[j].Center.DistanceSquaredTo(rb.Center) < roadDedupSq)
+                {
+                    dupRoad = true;
+                    break;
+                }
+            }
+
+            // Always prune any nearby non-road bridge so no stray bridge sits next to a road bridge!
+            for (int j = Bridges.Count - 1; j >= 0; j--)
+            {
+                if (!Bridges[j].IsRoadBridge && Bridges[j].Center.DistanceSquaredTo(rb.Center) < pruneSq)
+                {
+                    Bridges.RemoveAt(j);
+                    changed = true;
+                }
+            }
+
+            if (!dupRoad)
+            {
+                Bridges.Add(rb);
+                changed = true;
+            }
+        }
+
+        if (changed) BridgeVersion++;
+        return changed;
     }
 
     private void EvictLruChunk()

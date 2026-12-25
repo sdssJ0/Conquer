@@ -51,6 +51,7 @@ uniform bool is_opengl_depth = false;
 varying vec3 v_world_pos;
 varying vec2 v_flow_dir;
 varying float v_ford_mask;
+varying float v_stream_slope;
 
 float hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
@@ -81,11 +82,10 @@ float flow_wave_height(vec2 world_xz, vec2 dir, float t) {
 	float p1 = fract(p0 + 0.5);
 	float w  = abs(2.0 * p0 - 1.0);
 
-	vec2 perp = vec2(-dir.y, dir.x);
-	vec2 aligned_uv = vec2(dot(world_xz, dir) * 0.65, dot(world_xz, perp)) * ripple_scale;
-
-	float h0 = wave_height(aligned_uv - vec2(p0 * 1.6, 0.0));
-	float h1 = wave_height(aligned_uv - vec2(p1 * 1.6, 0.0) + vec2(4.1, 7.9));
+	// Pure world-space dual-phase advection (NEVER dot(world_xz, varying_dir) -> zero moire at any world coord!)
+	vec2 base_uv = world_xz * ripple_scale;
+	float h0 = wave_height(base_uv - dir * (p0 * 1.6));
+	float h1 = wave_height(base_uv - dir * (p1 * 1.6) + vec2(4.1, 7.9));
 	return mix(h0, h1, w);
 }
 
@@ -94,14 +94,11 @@ vec2 sample_flow_slope_tex(vec2 world_xz, vec2 dir, float t) {
 	float p1 = fract(p0 + 0.5);
 	float w  = abs(2.0 * p0 - 1.0);
 
-	vec2 perp = vec2(-dir.y, dir.x);
-	// 顺流方向拉长 1.5 倍，低频柔波带 Mipmap 抗锯齿
-	vec2 aligned = vec2(dot(world_xz, dir) * 0.042, dot(world_xz, perp) * 0.064);
-	vec3 n0 = texture(water_normal_a, aligned - vec2(p0 * 0.85, 0.0)).xyz * 2.0 - 1.0;
-	vec3 n1 = texture(water_normal_a, aligned - vec2(p1 * 0.85, 0.0) + vec2(0.37, 0.61)).xyz * 2.0 - 1.0;
-	vec2 ts = mix(n0.xy, n1.xy, w);
-	// 映射回世界 XZ 斜率
-	return dir * ts.x + perp * ts.y;
+	// Translation-invariant world-space dual-phase normal advection -> zero bend moire even at 10km from origin!
+	vec2 base_uv = world_xz * 0.052;
+	vec3 n0 = texture(water_normal_a, base_uv - dir * (p0 * 0.85)).xyz * 2.0 - 1.0;
+	vec3 n1 = texture(water_normal_a, base_uv - dir * (p1 * 0.85) + vec2(0.37, 0.61)).xyz * 2.0 - 1.0;
+	return mix(n0.xy, n1.xy, w);
 }
 
 vec3 reconstruct_world_pos(vec2 uv, float raw_depth, mat4 inv_proj, mat4 inv_view) {
@@ -116,6 +113,8 @@ vec3 reconstruct_world_pos(vec2 uv, float raw_depth, mat4 inv_proj, mat4 inv_vie
 
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 wn_geom = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	v_stream_slope = clamp(length(wn_geom.xz), 0.0, 0.45);
 	// 顶点色约定：COLOR.gb 存储流向 (vx, vz) * 0.5 + 0.5，COLOR.a 为浅滩掩码
 	vec2 raw_flow = use_vertex_flow ? (COLOR.gb * 2.0 - 1.0) : default_flow_dir;
 	float fl = length(raw_flow);
@@ -126,12 +125,13 @@ void vertex() {
 void fragment() {
 	vec2 dir = normalize(v_flow_dir);
 	float freeze_t = smoothstep(0.38, 0.68, season_snow);
-	float t = water_time * flow_speed * (1.0 - 0.92 * freeze_t);
+	float rapids_t = smoothstep(0.025, 0.105, v_stream_slope) * (1.0 - freeze_t);
+	float t = water_time * flow_speed * (1.0 - 0.92 * freeze_t) * (1.0 + rapids_t * 1.15);
 
 	// 远景自动衰减波纹倾角（从 0.11 线性衰减至 0.03），杜绝 2.5D 高俯视远景细碎高光噪点
 	float cam_dist = length(CAMERA_POSITION_WORLD - v_world_pos);
 	float dist_atten = mix(1.0, 0.28, smoothstep(55.0, 210.0, cam_dist));
-	float eff_ripple = ripple_strength * dist_atten * (1.0 - 0.80 * freeze_t);
+	float eff_ripple = ripple_strength * dist_atten * (1.0 - 0.80 * freeze_t) * (1.0 + rapids_t * 0.45);
 
 	// 1. 低频水面斜率（柔和宽广静谧水波，避免斑驳碎闪）
 	vec2 slope;
@@ -177,9 +177,16 @@ void fragment() {
 	float ripple_lap = sin(final_vdepth * 22.0 - water_time * 1.6) * 0.025;
 	float depth_foam_zone = 1.0 - smoothstep(0.02, foam_depth_max, final_vdepth + ripple_lap);
 	float foam_mask = smoothstep(0.32, 0.68, depth_foam_zone + (foam_noise - 0.5) * 0.45);
-	// 浅滩处保留极轻水流涟漪感，同时保持克制透明
+	// 浅滩处保留极轻水流涟漪感 + 山溪急流段顺流白沫（世界空间平移无弯曲莫尔条纹）
 	float ford_rip = v_ford_mask * smoothstep(0.64, 0.88, foam_noise) * 0.11;
-	foam_mask = clamp(foam_mask * foam_opacity + ford_rip, 0.0, 0.56) * smoothstep(0.0, 0.03, vertical_depth) * (1.0 - freeze_t * 0.75);
+	float rp0 = fract(t * 0.45);
+	float rp1 = fract(rp0 + 0.5);
+	float rw  = abs(2.0 * rp0 - 1.0);
+	float rf0 = smooth_noise(v_world_pos.xz * 0.72 - dir * (rp0 * 2.6));
+	float rf1 = smooth_noise(v_world_pos.xz * 0.72 - dir * (rp1 * 2.6) + vec2(9.3, 4.7));
+	float rapid_streak = mix(rf0, rf1, rw);
+	float rapid_foam = rapids_t * smoothstep(0.54, 0.86, rapid_streak) * 0.34;
+	foam_mask = clamp(foam_mask * foam_opacity + ford_rip + rapid_foam, 0.0, 0.60) * smoothstep(0.0, 0.03, vertical_depth) * (1.0 - freeze_t * 0.75);
 
 	// 7. 温和的古卷雾天菲涅尔补光（随昼夜明暗衰减，杜绝夜间自发光穿帮）
 	vec3 view_dir_world = normalize(CAMERA_POSITION_WORLD - v_world_pos);

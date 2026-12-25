@@ -50,7 +50,16 @@ public sealed partial class RoadNetwork
             var s = Gen.EvalRaw(p);
             float penalty = 0.28f * s.ForestWeight + 0.016f * MathF.Abs(k.Y);
             if (s.WaterDepth > 0.0f)
-                penalty += (s.FordT > 0.6f && s.WaterDepth < 1.0f) ? 2.0f : 1000.0f;
+            {
+                if (s.FordT > 0.6f && s.WaterDepth < 1.0f)
+                    penalty += 2.0f;
+                else if (IsNearBasinBridge(p))
+                    penalty += 0.4f;
+                else if (s.RiverHw <= 9.5f)
+                    penalty += 14.0f; // Allows roads to bridge moderate rivers cleanly where needed
+                else
+                    penalty += 1000.0f;
+            }
             else if (s.RiverDist - s.RiverHw < 4.0f)
                 penalty += 0.8f;
             foreach (var wall in Walls)
@@ -72,6 +81,22 @@ public sealed partial class RoadNetwork
         public override float _EstimateCost(Vector2I a, Vector2I b) =>
             Point(a).DistanceTo(Point(b)) * 1.12f;
 
+        private bool IsNearBasinBridge(Vector2 p)
+        {
+            var hydro = Gen?.Hydrology;
+            if (hydro == null) return false;
+            var basin = hydro.GetOrBuildBasin(MacroHydrology.WorldToBasinCoord(p));
+            if (basin == null) return false;
+            for (int i = 0; i < basin.Bridges.Count; i++)
+            {
+                var b = basin.Bridges[i];
+                var d = p - b.Center;
+                if (MathF.Abs(d.Dot(b.Axis)) <= b.HalfLength + 2.0f && MathF.Abs(d.Dot(b.Normal)) <= b.HalfWidth + 1.5f)
+                    return true;
+            }
+            return false;
+        }
+
         private Vector2 Obstruction(Vector2[] line)
         {
             float prev = Gen.SampleFortressTerrain(line[0]).X;
@@ -89,7 +114,9 @@ public sealed partial class RoadNetwork
                     var s = Gen.SampleFortressTerrain(p);
                     if (s.Y > 0.0f)
                     {
-                        if (s.Y >= 1.0f || Gen.EvalRaw(p).FordT < 0.6f) return p;
+                        var raw = Gen.EvalRaw(p);
+                        if (!(raw.FordT >= 0.6f && s.Y < 1.0f) && !IsNearBasinBridge(p) && raw.RiverHw > 9.5f)
+                            return p;
                     }
                     else if (MathF.Abs(s.X - prev) > ds * 0.76f || (s.X > 5.0f && Gen.EvalRawSlope(p) > 0.79f))
                     {
@@ -247,7 +274,8 @@ public sealed partial class RoadNetwork
         {
             for (int y = bLo.Y; y <= bHi.Y; y++)
             {
-                foreach (var ford in gen.Hydrology.GetOrBuildBasin(new Vector2I(x, y)).FordCenters)
+                var basin = gen.Hydrology.GetOrBuildBasin(new Vector2I(x, y));
+                foreach (var ford in basin.FordCenters)
                 {
                     if (area.HasPoint(ford))
                     {
@@ -255,6 +283,11 @@ public sealed partial class RoadNetwork
                         if (s.FordT > 0.65f && s.WaterDepth < 1.0f)
                             nodes[ford] = ford;
                     }
+                }
+                foreach (var br in basin.Bridges)
+                {
+                    if (area.HasPoint(br.Center))
+                        nodes[br.Center] = br.Center;
                 }
             }
         }
@@ -304,6 +337,124 @@ public sealed partial class RoadNetwork
         _regions[key] = routes;
         _regionOrder.Enqueue(key);
         return routes;
+    }
+
+    /// <summary>
+    /// Scans all generated road polylines touching this chunk and produces a bridge wherever
+    /// a road crosses a river so every river-meeting road has a seamless passable bridge.
+    /// </summary>
+    public List<TerrainField.BridgeDef> RoadBridgesForChunk(MacroWorldPlanner planner, Rect2 rect)
+    {
+        var result = new List<TerrainField.BridgeDef>();
+        var gen = planner?.WorldGen;
+        if (gen == null) return result;
+        var routes = RoadsForChunk(planner, rect);
+        if (routes == null || routes.Count == 0) return result;
+
+        var scanArea = rect.Grow(20.0f);
+        foreach (var line in routes)
+        {
+            if (line == null || line.Length < 2) continue;
+            bool inWater = false;
+            var enterPos = Vector2.Zero;
+            var exitPos = Vector2.Zero;
+            var centerSum = Vector2.Zero;
+            var flowSum = Vector2.Zero;
+            int wetCount = 0;
+            float maxHw = 0.0f;
+            float maxSurf = 0.0f;
+
+            void FlushCrossing()
+            {
+                if (!inWater || wetCount == 0) return;
+                var mid = centerSum / wetCount;
+                inWater = false;
+                wetCount = 0;
+                if (!scanArea.HasPoint(mid)) return;
+
+                // Dedup against bridges already emitted for this chunk
+                for (int k = 0; k < result.Count; k++)
+                    if (result[k].Center.DistanceSquaredTo(mid) < 42.0f * 42.0f) return;
+
+                var roadSpan = exitPos - enterPos;
+                float crossSpan = roadSpan.Length();
+                var roadDir = crossSpan > 0.5f ? (roadSpan / crossSpan) : Vector2.Right;
+
+                Vector2 axis;
+                if (flowSum.LengthSquared() > 0.01f)
+                {
+                    var riverTan = flowSum.Normalized();
+                    var perp = new Vector2(-riverTan.Y, riverTan.X);
+                    if (perp.Dot(roadDir) < 0.0f) perp = -perp;
+                    // Blend perpendicular-to-river with road direction so bridge aligns cleanly to both road & banks!
+                    axis = (perp * 0.72f + roadDir * 0.28f).Normalized();
+                }
+                else
+                {
+                    axis = roadDir;
+                }
+                var normal = new Vector2(-axis.Y, axis.X);
+                bool isStone = maxHw >= 3.2f;
+                result.Add(new TerrainField.BridgeDef
+                {
+                    Center = mid,
+                    HalfLength = Math.Clamp(MathF.Max(maxHw + 6.0f, crossSpan * 0.5f + 4.8f), 7.5f, 22.0f),
+                    HalfWidth = isStone ? 5.0f : 4.2f,
+                    Axis = axis,
+                    Normal = normal,
+                    DeckHeight = maxSurf + 0.58f,
+                    IsStone = isStone,
+                    IsRoadBridge = true,
+                });
+            }
+
+            for (int i = 1; i < line.Length; i++)
+            {
+                var a = line[i - 1];
+                var b = line[i];
+                var segBox = new Rect2(a, Vector2.Zero).Expand(b);
+                if (!scanArea.Grow(28.0f).Intersects(segBox))
+                {
+                    FlushCrossing();
+                    continue;
+                }
+                float segLen = a.DistanceTo(b);
+                int steps = Math.Max(1, (int)MathF.Ceiling(segLen / 2.0f));
+                for (int s = 0; s <= steps; s++)
+                {
+                    if (i > 1 && s == 0) continue;
+                    var p = a.Lerp(b, (float)s / steps);
+                    var raw = gen.EvalRaw(p);
+                    bool wet = raw.WaterDepth > 0.05f || (raw.RiverDist - raw.RiverHw) <= 0.25f;
+                    if (wet)
+                    {
+                        if (!inWater)
+                        {
+                            inWater = true;
+                            enterPos = p;
+                            exitPos = p;
+                            centerSum = Vector2.Zero;
+                            flowSum = Vector2.Zero;
+                            wetCount = 0;
+                            maxHw = 0.0f;
+                            maxSurf = 0.0f;
+                        }
+                        exitPos = p;
+                        centerSum += p;
+                        flowSum += raw.WaterFlow;
+                        wetCount++;
+                        if (raw.RiverHw > maxHw) maxHw = raw.RiverHw;
+                        if (raw.WaterSurfaceH > maxSurf) maxSurf = raw.WaterSurfaceH;
+                    }
+                    else if (inWater)
+                    {
+                        FlushCrossing();
+                    }
+                }
+            }
+            FlushCrossing();
+        }
+        return result;
     }
 
     public List<Settlement> SettlementsForChunk(MacroWorldPlanner planner, Rect2 rect)

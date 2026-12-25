@@ -12,14 +12,14 @@ namespace Conquerer.Sim;
 /// </summary>
 public sealed class RoadStream : IDisposable
 {
-    public readonly record struct TileData(Image Mask, List<RoadNetwork.Settlement> Settlements);
+    public readonly record struct TileData(Image Mask, List<RoadNetwork.Settlement> Settlements, List<TerrainField.BridgeDef> RoadBridges);
 
     private sealed class Survey
     {
         public readonly TerrainField Field = new();
         public readonly List<Vector2I> Keys = new();
         public Dictionary<Vector2I, TerrainField.TerrainChunk> GroundResult = new();
-        public readonly Dictionary<Vector2I, (byte[] Pixels, List<RoadNetwork.Settlement> Stops)> TileResult = new();
+        public readonly Dictionary<Vector2I, (byte[] Pixels, List<RoadNetwork.Settlement> Stops, List<TerrainField.BridgeDef> RoadBridges)> TileResult = new();
 
         public Survey(TerrainField source)
         {
@@ -42,7 +42,10 @@ public sealed class RoadStream : IDisposable
                 var stops = Field.MacroPlanner == null
                     ? new List<RoadNetwork.Settlement>()
                     : Field.MacroPlanner.Roads.SettlementsForChunk(Field.MacroPlanner, rect);
-                TileResult[key] = (mask, stops);
+                var bridges = Field.MacroPlanner == null
+                    ? new List<TerrainField.BridgeDef>()
+                    : Field.MacroPlanner.Roads.RoadBridgesForChunk(Field.MacroPlanner, rect);
+                TileResult[key] = (mask, stops, bridges);
             }
         }
     }
@@ -75,7 +78,11 @@ public sealed class RoadStream : IDisposable
             if (field == _source)
             {
                 foreach (var (k, v) in _worker.TileResult)
-                    Tiles[k] = new TileData(RoadMask.Upload(v.Pixels), v.Stops);
+                {
+                    Tiles[k] = new TileData(RoadMask.Upload(v.Pixels), v.Stops, v.RoadBridges);
+                    if (v.RoadBridges != null && v.RoadBridges.Count > 0)
+                        field.ApplyRoadBridges(v.RoadBridges);
+                }
             }
             _worker.TileResult.Clear();
             _worker.Keys.Clear();

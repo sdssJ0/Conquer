@@ -244,7 +244,8 @@ public partial class MacroHydrology : RefCounted
                 float tribCut3 = (1.0f - Mathf.SmoothStep(0.0f, 3.0f, dTrib3)) * Mathf.SmoothStep(0.5f, 3.0f, -(across - trunkCurve)) * 5.2f;
 
                 float noiseVal = _macroNoise.GetNoise2D(wp.X, wp.Y) * 5.5f + _detailNoise.GetNoise2D(wp.X, wp.Y) * 2.2f;
-                float h = 12.0f + downhill + trunkV - MathF.Max(MathF.Max(tribCut1, tribCut2), tribCut3) + noiseVal;
+                float mtnBias = _drainageSampler != null ? MathF.Max(0.0f, _drainageSampler(wp) - 4.0f) * 0.48f : 0.0f;
+                float h = 12.0f + downhill + trunkV - MathF.Max(MathF.Max(tribCut1, tribCut2), tribCut3) + noiseVal + mtnBias;
 
                 int edgeDist = Math.Min(Math.Min(gx, n - 1 - gx), Math.Min(gy, n - 1 - gy));
                 float distToOutlet = new Vector2(gx - oxI, gy - oyI).Length();
@@ -394,15 +395,21 @@ public partial class MacroHydrology : RefCounted
                 int rx = r % n, ry = r / n;
                 float stepM = new Vector2((ux - rx) * CoarseCellM, (uy - ry) * CoarseCellM).Length();
                 float accNorm = Math.Clamp((accum[u] - TributaryAccumThreshold) / 90.0f, 0.0f, 1.0f);
-                float slopePerM = Mathf.Lerp(0.0022f, 0.0012f, accNorm);
-                surfH[u] = surfH[r] + stepM * slopePerM;
-                if (_drainageSampler != null && accum[u] < TrunkAccumThreshold)
+                float minRise = stepM * Mathf.Lerp(0.0045f, 0.0020f, accNorm);
+                float nextH = surfH[r] + minRise;
+                if (_drainageSampler != null)
                 {
-                    float influence = 1.0f - Mathf.SmoothStep(TributaryAccumThreshold, TrunkAccumThreshold, accum[u]);
-                    float targetSurface = _drainageSampler(jitterPos[u]) - 1.8f;
-                    float rise = Math.Clamp(targetSurface - surfH[u], 0.0f, stepM * 0.10f);
-                    surfH[u] += influence * rise;
+                    // Follow true mountain elevation so highland streams originate in mountains (12..28m)
+                    // and carve a natural valley channel downhill into plains — NEVER bulldozing mountains to 0m!
+                    float localUpland = _drainageSampler(jitterPos[u]);
+                    float cutDepth = Mathf.Lerp(2.1f, 3.6f, accNorm);
+                    float targetSurface = MathF.Max(OutletBaseH, localUpland - cutDepth);
+                    // Cap gradient (~6.5 deg on mountain creeks, ~3.8 deg on wide rivers) for smooth downhill water
+                    float maxRise = stepM * Mathf.Lerp(0.115f, 0.068f, accNorm);
+                    float rise = Math.Clamp(targetSurface - surfH[r], minRise, maxRise);
+                    nextH = surfH[r] + rise;
                 }
+                surfH[u] = nextH;
             }
         }
 
@@ -447,6 +454,15 @@ public partial class MacroHydrology : RefCounted
             SmoothAndMeanderChain(ref pts, ref hws, ref surfs, ref accs);
             int m = pts.Count;
             if (m < 2) continue;
+
+            // Enforce strict downhill monotonicity along every smoothed chain (water NEVER flows uphill!)
+            for (int i = m - 2; i >= 0; i--)
+            {
+                float segDist = pts[i].DistanceTo(pts[i + 1]);
+                float minDrop = MathF.Max(0.015f, segDist * 0.0018f);
+                if (surfs[i] < surfs[i + 1] + minDrop)
+                    surfs[i] = surfs[i + 1] + minDrop;
+            }
 
             var arcLen = new float[m];
             arcLen[0] = 0.0f;
@@ -516,11 +532,11 @@ public partial class MacroHydrology : RefCounted
                     hws[i] *= 1.0f + FordWidenRatio * ft;
             }
 
-            // Place Stone/Timber Bridges midway between sparse fords (every ~120-140m) so NO long river stretch
-            // is ever uncrossable! Keeps tactical chokepoints while letting armies maneuver smoothly.
-            const float bridgeSpacing = 128.0f;
-            const float bridgeMinFromFord = 44.0f;
-            const float bridgeMinFromBridge = 92.0f;
+            // Sparse wilderness fallback bridges (every ~190m); road crossings create dedicated road bridges
+            // and automatically prune any nearby non-road bridges within 110m!
+            const float bridgeSpacing = 190.0f;
+            const float bridgeMinFromFord = 56.0f;
+            const float bridgeMinFromBridge = 132.0f;
             if (totalLen >= 105.0f)
             {
                 float bCursor = 56.0f + ((uint)GD.Hash(new Vector2I(coord.X * 19 + (int)totalLen, coord.Y * 31 + SeedValue)) % 36u);
@@ -544,6 +560,9 @@ public partial class MacroHydrology : RefCounted
                     float st = Math.Clamp((ba - arcLen[segI]) / segSpan, 0.0f, 1.0f);
                     float hw = Mathf.Lerp(hws[segI], hws[segI + 1], st);
                     if (hw < 2.6f) continue;
+                    // Skip steep mountain cascades for wilderness bridges; bridges sit on level/gentle reaches
+                    float reachSlope = MathF.Abs(surfs[segI] - surfs[segI + 1]) / segSpan;
+                    if (reachSlope > 0.075f) continue;
                     float surf = Mathf.Lerp(surfs[segI], surfs[segI + 1], st);
                     var tan = (pts[segI + 1] - pts[segI]);
                     tan = tan.LengthSquared() > 0.0001f ? tan.Normalized() : Vector2.Down;

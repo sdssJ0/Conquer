@@ -132,27 +132,95 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 248:
                     SaveFrame("b25d_mountain_dusk");
-                    // Scan a 1200m x 1200m macro region to verify plains + towering continuous mountain range provinces
-                    float minH = float.PositiveInfinity, maxH = float.NegativeInfinity;
-                    var bestPeak = new Vector2(360.0f, -240.0f);
-                    for (float y = -600.0f; y <= 600.0f; y += 32.0f)
+                    // Audit strategic landforms & downhill mountain rivers across a 1600m x 1600m macro region:
+                    //   1) ZERO legacy switchback hills (KindIndex == 2)
+                    //   2) Every gorge (KindIndex == 0) is genuinely embedded in deep mountains
+                    //   3) Rivers originate at high mountain elevations (> 8m) and flow downhill without flattening peaks to 0m!
+                    var wg = _game.World.Terrain.WorldGen;
+                    int lfTotal = 0, lfSwitchback = 0, lfGorges = 0, lfPlainsGorges = 0;
+                    for (int cy = -2; cy <= 2; cy++)
                     {
-                        for (float x = -600.0f; x <= 600.0f; x += 32.0f)
+                        for (int cx = -2; cx <= 2; cx++)
                         {
-                            float hh = _game.World.Terrain.GetHeight(new Vector2(x, y));
-                            if (hh < minH) minH = hh;
-                            if (hh > maxH) { maxH = hh; bestPeak = new Vector2(x, y); }
+                            var site = wg.Landforms.GetSite(wg.SeedValue, wg.Hydrology, wg.SampleDrainageHeight, new Vector2I(cx, cy));
+                            if (site == null) continue;
+                            lfTotal++;
+                            if (site.KindIndex == 2) lfSwitchback++;
+                            if (site.KindIndex == 0)
+                            {
+                                lfGorges++;
+                                float sup = wg.SampleDrainageHeight(site.Center);
+                                if (sup < 10.0f) lfPlainsGorges++;
+                            }
                         }
                     }
-                    GD.Print($"MACRO_TERRAIN_SCAN 1200m: minH={minH:F1}m maxH={maxH:F1}m peakPos=({bestPeak.X:F0},{bestPeak.Y:F0})");
-                    _game.Camera3D.FocusOnMeters(bestPeak);
-                    _game.Camera3D.SetDistanceImmediate(225.0f);
-                    _game.Camera3D.SetYawImmediate(-0.48f);
+                    float minH = float.PositiveInfinity, maxH = float.NegativeInfinity;
+                    float maxRiverSurfH = 0.0f;
+                    var bestPeak = new Vector2(360.0f, -240.0f);
+                    var bestHighRiver = Vector2.Zero;
+                    for (float y = -600.0f; y <= 600.0f; y += 24.0f)
+                    {
+                        for (float x = -600.0f; x <= 600.0f; x += 24.0f)
+                        {
+                            var p = new Vector2(x, y);
+                            var raw = wg.EvalRaw(p);
+                            if (raw.Height < minH) minH = raw.Height;
+                            if (raw.Height > maxH) { maxH = raw.Height; bestPeak = p; }
+                            if (raw.WaterDepth > 0.12f && raw.WaterSurfaceH > maxRiverSurfH)
+                            {
+                                maxRiverSurfH = raw.WaterSurfaceH;
+                                bestHighRiver = p;
+                            }
+                        }
+                    }
+                    GD.Print($"MACRO_TERRAIN_SCAN 1200m: minH={minH:F1}m maxH={maxH:F1}m maxRiverSurf={maxRiverSurfH:F1}m peakPos=({bestPeak.X:F0},{bestPeak.Y:F0}) highRiver=({bestHighRiver.X:F0},{bestHighRiver.Y:F0}) | landforms={lfTotal} switchback={lfSwitchback} gorges={lfGorges} plainsGorges={lfPlainsGorges}");
+                    if (lfSwitchback > 0) throw new InvalidOperationException($"Legacy switchback hill still spawned: {lfSwitchback}");
+                    if (lfPlainsGorges > 0) throw new InvalidOperationException($"Plains gorge leaked outside mountains: {lfPlainsGorges}");
+                    if (maxRiverSurfH < 7.0f) throw new InvalidOperationException($"Mountain rivers still flattened to lowlands: maxRiverSurfH={maxRiverSurfH:F1}m");
+
+                    // Focus on the highest downhill mountain river valley to verify mountain river & canyon walls visually!
+                    _game.Camera3D.FocusOnMeters(bestHighRiver);
+                    _game.Camera3D.SetDistanceImmediate(155.0f);
+                    _game.Camera3D.SetYawImmediate(-0.42f);
                     _game.World.EnvClock.SetTimeOfDay(0.42f);
                     _game.World.SyncEnvConditions();
                     break;
                 case 285:
-                    SaveFrame("b25d_range_panorama");
+                    SaveFrame("b25d_mountain_river_canyon");
+                    // Also check road bridges & deduplication near origin basin!
+                    var bridges = _game.World.Terrain.Bridges;
+                    int roadBr = 0, wildBr = 0;
+                    TerrainField.BridgeDef sampleRoadBr = null;
+                    for (int i = 0; i < bridges.Count; i++)
+                    {
+                        if (bridges[i].IsRoadBridge)
+                        {
+                            roadBr++;
+                            sampleRoadBr ??= bridges[i];
+                            for (int j = 0; j < bridges.Count; j++)
+                            {
+                                if (!bridges[j].IsRoadBridge && bridges[i].Center.DistanceTo(bridges[j].Center) < 70.0f)
+                                    throw new InvalidOperationException($"Unpruned non-road bridge within 70m of road bridge! dist={bridges[i].Center.DistanceTo(bridges[j].Center):F1}m");
+                            }
+                        }
+                        else wildBr++;
+                    }
+                    GD.Print($"BRIDGE_SYNC_AUDIT total={bridges.Count} roadBridges={roadBr} wildBridges={wildBr}");
+                    if (sampleRoadBr != null)
+                    {
+                        _game.Camera3D.FocusOnMeters(sampleRoadBr.Center);
+                        _game.Camera3D.SetDistanceImmediate(98.0f);
+                        _game.Camera3D.SetYawImmediate(-0.28f);
+                    }
+                    else
+                    {
+                        _game.Camera3D.FocusOnMeters(new Vector2(-472.0f, -440.0f));
+                        _game.Camera3D.SetDistanceImmediate(225.0f);
+                        _game.Camera3D.SetYawImmediate(-0.48f);
+                    }
+                    break;
+                case 320:
+                    SaveFrame("b25d_road_bridge_or_range");
                     _game.CurrentMapMode = (int)Main.MapMode.MountainPass;
                     _game.Call("OnResetBattle");
                     _game.TimeScale = 0.0f;
@@ -197,7 +265,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetDistanceImmediate(185.0f);
                     _game.Camera3D.SetYawImmediate(-0.22f);
                     break;
-                case 308:
+                case 345:
                     SaveFrame("b25d_mountain_pass");
                     // Live melee + cavalry charge clash closeup to verify blood splatters, hoofprints, slash arcs & knockback!
                     var clashOrigin = new Vector2(-28.0f, 2.0f);
@@ -212,7 +280,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetYawImmediate(-0.18f);
                     _game.TimeScale = 1.5f;
                     break;
-                case 495:
+                case 530:
                     // Capture while live melee is raging (freeze only AFTER capture so slashes/sparks are mid-swing!)
                     SaveFrame("b25d_combat_blood_vfx");
                     _game.TimeScale = 0.0f;
