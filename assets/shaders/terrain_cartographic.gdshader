@@ -1106,14 +1106,16 @@ void fragment() {
 			meadow_col = mix(meadow_col, vec3(0.46, 0.49, 0.25), forest_bed * 0.24);
 
 			// 2. Clean warm cream-sandstone outcrop albedo + earthy dusty talus foot
-			//    Aligned to tightened cliff rockMask: villages, farmlands & gentle hills stay calm olive meadow!
+			//    (Sculpted 3D jittered-hex rock facets on LayerTerrain drive all crisp ridges, terraces & shadows!)
 			vec2 wp_exact = chunk_origin_m + local_m;
-			float edge_warp = sin(wp_exact.x * 0.075 + wp_exact.y * 0.045) * 0.04 + cos(wp_exact.x * 0.042 - wp_exact.y * 0.088) * 0.035;
-			float rock_raw = exposed * smoothstep(0.36, 0.66, slope + edge_warp) * smoothstep(6.0, 11.0, h);
-			float rock_mask = smoothstep(0.12, 0.52, rock_raw + (n_med - 0.5) * 0.12);
-			// Warm earthy talus collar where cliff rock transitions gently into olive meadow
-			float talus_ring = smoothstep(0.03, 0.24, rock_raw) * (1.0 - rock_mask);
-			meadow_col = mix(meadow_col, vec3(0.55, 0.49, 0.33), talus_ring * 0.58);
+			float edge_warp = sin(wp_exact.x * 0.075 + wp_exact.y * 0.045) * 0.06 + cos(wp_exact.x * 0.042 - wp_exact.y * 0.088) * 0.05;
+			float slope_rock = smoothstep(0.17, 0.40, slope + edge_warp) * smoothstep(4.2, 8.2, h);
+			float peak_rock = smoothstep(12.0, 17.5, h + edge_warp * 14.0) * 0.92;
+			float rock_raw = exposed * max(slope_rock, peak_rock);
+			float rock_mask = smoothstep(0.14, 0.46, rock_raw + (n_med - 0.5) * 0.14);
+			// Warm earthy talus collar where sculpted sandstone rock emerges from olive meadow
+			float talus_ring = smoothstep(0.04, 0.22, rock_raw) * (1.0 - rock_mask);
+			meadow_col = mix(meadow_col, vec3(0.55, 0.49, 0.33), talus_ring * 0.62);
 
 			// Clean warm sandstone stone base (no smooth concentric ribbon stripes fighting 3D rock facets!)
 			vec3 rock_cream = vec3(0.91, 0.82, 0.66);

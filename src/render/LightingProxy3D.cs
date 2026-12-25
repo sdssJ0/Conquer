@@ -66,6 +66,9 @@ public partial class LightingProxy3D : Node2D
     private MeshInstance3D _terrainMesh;
     private ArrayMesh _terrainArrayMesh;
     private ShaderMaterial _terrainMat;
+    private MeshInstance3D _rockOutcropMesh;
+    private ArrayMesh _rockOutcropArrayMesh;
+    private ShaderMaterial _rockOutcropMat;
 
     private Node3D _fortressRoot;
     private Node3D _villageRoot;
@@ -128,24 +131,30 @@ public partial class LightingProxy3D : Node2D
     private float _terrainMaxY = 24.0f;
     private bool _paused;
 
-    // Zero-GC reusable terrain mesh buffers & smoothed macro normal map (window_normal_tex, RGB8)
+    // Zero-GC reusable terrain mesh buffers & single-channel RF heightmap texture for C² B-Spline shader sampling
     private int _bufGridN;
     private Vector3[] _verts = Array.Empty<Vector3>();
     private Vector3[] _norms = Array.Empty<Vector3>();
     private float[] _heights = Array.Empty<float>();
-    private float[] _gradX = Array.Empty<float>();
-    private float[] _gradZ = Array.Empty<float>();
-    private float[] _tmpGradX = Array.Empty<float>();
-    private float[] _tmpGradZ = Array.Empty<float>();
-    private byte[] _windowNormalBytes = Array.Empty<byte>();
-    private Image _windowNormalImg;
-    private ImageTexture _windowNormalTex;
-    private ImageTexture _flatNormalTex;
+    private byte[] _heightBytes = Array.Empty<byte>();
+    private Image _heightImg;
+    private ImageTexture _heightTex;
     private float[] _rockMasks = Array.Empty<float>();
     private Color[] _colors = Array.Empty<Color>();
     private int[] _indices = Array.Empty<int>();
     private readonly List<Rect2> _fortFlatBounds = new(16);
     private readonly List<Vector2> _villageCenters = new(16);
+
+    // Zero-GC reusable jittered-hex sculpted rock outcrop buffers
+    private int _hexBufCols, _hexBufRows;
+    private Vector3[] _hexVerts = Array.Empty<Vector3>();
+    private float[] _hexRawH = Array.Empty<float>();
+    private float[] _hexRock = Array.Empty<float>();
+    private float[] _hexCurv = Array.Empty<float>();
+    private float[] _hexAo = Array.Empty<float>();
+    private readonly List<Vector3> _rockTriVerts = new(12288);
+    private readonly List<Vector3> _rockTriNorms = new(12288);
+    private readonly List<Color> _rockTriCols = new(12288);
 
     private readonly List<Vector4> _treeScratch = new(1024);
     private readonly List<(Vector3 Pos, Color Col, float Energy, float Range, float Priority)> _fireScratch = new(32);
@@ -200,9 +209,12 @@ public partial class LightingProxy3D : Node2D
         {
             Shader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_terrain_diorama.gdshader"),
         };
-        var flatImg = Image.CreateFromData(1, 1, false, Image.Format.Rgb8, new byte[] { 128, 255, 128 });
-        _flatNormalTex = ImageTexture.CreateFromImage(flatImg);
-        _terrainMat.SetShaderParameter("window_normal_tex", _flatNormalTex);
+        _terrainMat.SetShaderParameter("use_rock_outcrop_mesh", true);
+
+        _rockOutcropMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_rock_outcrop_diorama.gdshader"),
+        };
 
         _canopyMat = new ShaderMaterial { Shader = canopyShader };
         _canopyMat.SetShaderParameter("facet_strength", 0.76f);
@@ -288,12 +300,12 @@ public partial class LightingProxy3D : Node2D
             TonemapMode = Godot.Environment.ToneMapper.Agx,
             TonemapExposure = 1.0f,
             SsaoEnabled = true,
-            SsaoRadius = 1.15f,
-            SsaoIntensity = 1.05f,
-            SsaoPower = 1.60f,
-            SsaoDetail = 0.65f,
-            SsaoHorizon = 0.08f,
-            SsaoSharpness = 0.85f,
+            SsaoRadius = 1.35f,
+            SsaoIntensity = 1.75f,
+            SsaoPower = 1.85f,
+            SsaoDetail = 0.72f,
+            SsaoHorizon = 0.06f,
+            SsaoSharpness = 0.88f,
         };
         _worldEnv = new WorldEnvironment { Name = "ProxyEnv", Environment = _envResource };
         _terrainViewport.AddChild(_worldEnv);
@@ -364,6 +376,19 @@ public partial class LightingProxy3D : Node2D
             CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
         };
         _terrainViewport.AddChild(_terrainMesh);
+
+        // True 3D sculpted low-poly faceted rock outcrops (world-locked jittered hex triangulation on LayerTerrain)
+        _rockOutcropArrayMesh = new ArrayMesh();
+        _rockOutcropMesh = new MeshInstance3D
+        {
+            Name = "RockOutcropReliefProxy",
+            Mesh = _rockOutcropArrayMesh,
+            MaterialOverride = _rockOutcropMat,
+            Layers = LayerTerrain,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+            Visible = false,
+        };
+        _terrainViewport.AddChild(_rockOutcropMesh);
 
         _fortressRoot = new Node3D { Name = "FortressProxies" };
         _terrainViewport.AddChild(_fortressRoot);
@@ -855,9 +880,9 @@ public partial class LightingProxy3D : Node2D
             cam.Far = camFar;
         }
 
-        // Converged tight SSAO radius to keep wall roots & rock ledges crisp without muddy dark corners
+        // Zoom-adaptive tight SSAO radius so wall roots, rock ledges & tree crevices stay crisp at every zoom level
         if (_envResource != null)
-            _envResource.SsaoRadius = Math.Clamp(visHeightM * 0.013f, 0.85f, 1.55f);
+            _envResource.SsaoRadius = Math.Clamp(visHeightM * 0.017f, 0.95f, 2.25f);
 
         // Quantize DirectionalShadowMaxDistance into 3 hysteresis tiers so zooming never shimmers shadow texels!
         if (_sunLight != null)
@@ -909,13 +934,9 @@ public partial class LightingProxy3D : Node2D
         _verts = new Vector3[vCount];
         _norms = new Vector3[vCount];
         _heights = new float[vCount];
-        _gradX = new float[vCount];
-        _gradZ = new float[vCount];
-        _tmpGradX = new float[vCount];
-        _tmpGradZ = new float[vCount];
-        _windowNormalBytes = new byte[vCount * 3];
-        _windowNormalImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rgb8);
-        _windowNormalTex = ImageTexture.CreateFromImage(_windowNormalImg);
+        _heightBytes = new byte[vCount * sizeof(float)];
+        _heightImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rf);
+        _heightTex = ImageTexture.CreateFromImage(_heightImg);
         _rockMasks = new float[vCount];
         _colors = new Color[vCount];
         _indices = new int[qCount * 6];
@@ -947,9 +968,8 @@ public partial class LightingProxy3D : Node2D
             var plane = new PlaneMesh { Size = new Vector2(s, s), SubdivideWidth = 1, SubdivideDepth = 1 };
             _terrainMesh.Mesh = plane;
             _terrainMesh.Position = new Vector3(centerM.X, 0.0f, centerM.Y);
-            _terrainMat?.SetShaderParameter("window_normal_tex", _flatNormalTex);
-            _terrainMat?.SetShaderParameter("window_origin_xz", centerM - Vector2.One * (s * 0.5f));
-            _terrainMat?.SetShaderParameter("window_size_xz", Vector2.One * s);
+            _terrainMat?.SetShaderParameter("use_bspline_height", false);
+            if (_rockOutcropMesh != null) _rockOutcropMesh.Visible = false;
             _boulderBatch.Multimesh.VisibleInstanceCount = 0;
             _shrubBatch.Multimesh.VisibleInstanceCount = 0;
             ActiveBoulderProxies = 0;
@@ -997,8 +1017,11 @@ public partial class LightingProxy3D : Node2D
                 var g = terrain.GetGradient(p);
                 float slope = g.Length();
 
-                // Strict cliff & ridge rockMask: villages, farmlands & gentle slopes (<0.36) stay calm & smooth!
-                float rockMask = SmoothStep(0.36f, 0.66f, slope) * SmoothStep(6.0f, 11.0f, h);
+                // Crisp organic rock outcrop mask matching terrain_cartographic.gdshader
+                float edgeWarp = MathF.Sin(wx * 0.075f + wz * 0.045f) * 0.06f + MathF.Cos(wx * 0.042f - wz * 0.088f) * 0.05f;
+                float slopeRock = SmoothStep(0.17f, 0.40f, slope + edgeWarp) * SmoothStep(4.2f, 8.2f, h);
+                float peakRock = SmoothStep(12.0f, 17.5f, h + edgeWarp * 14.0f) * 0.92f;
+                float rockMask = MathF.Max(slopeRock, peakRock);
                 if (rockMask > 0.001f)
                 {
                     if (terrain.GetWaterDepth(p) > 0.01f) rockMask = 0.0f;
@@ -1022,8 +1045,6 @@ public partial class LightingProxy3D : Node2D
 
                 if (h > maxY) maxY = h;
                 _heights[vi] = h;
-                _gradX[vi] = g.X;
-                _gradZ[vi] = g.Y;
                 _rockMasks[vi] = rockMask;
                 _verts[vi] = new Vector3(wx, h, wz);
                 _norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
@@ -1033,51 +1054,17 @@ public partial class LightingProxy3D : Node2D
         }
         _terrainMaxY = maxY;
 
-        // Separable radius-2 (5x5 ~8-10m) box filter on terrain gradients -> stable macro normal map (zero GC!)
-        for (int rz = 0; rz < rows; rz++)
-        {
-            int rowBase = rz * cols;
-            for (int cx = 0; cx < cols; cx++)
-            {
-                float sx = 0.0f, sz = 0.0f;
-                for (int k = -2; k <= 2; k++)
-                {
-                    int ix = Math.Clamp(cx + k, 0, cols - 1);
-                    sx += _gradX[rowBase + ix];
-                    sz += _gradZ[rowBase + ix];
-                }
-                _tmpGradX[rowBase + cx] = sx * 0.2f;
-                _tmpGradZ[rowBase + cx] = sz * 0.2f;
-            }
-        }
-        int bOff = 0;
-        for (int rz = 0; rz < rows; rz++)
-        {
-            for (int cx = 0; cx < cols; cx++)
-            {
-                float sx = 0.0f, sz = 0.0f;
-                for (int k = -2; k <= 2; k++)
-                {
-                    int iz = Math.Clamp(rz + k, 0, rows - 1);
-                    int idx = iz * cols + cx;
-                    sx += _tmpGradX[idx];
-                    sz += _tmpGradZ[idx];
-                }
-                float mgx = sx * 0.2f;
-                float mgz = sz * 0.2f;
-                var nMacro = new Vector3(-mgx, 1.0f, -mgz).Normalized();
-                _windowNormalBytes[bOff++] = (byte)Math.Clamp((int)MathF.Round((nMacro.X * 0.5f + 0.5f) * 255.0f), 0, 255);
-                _windowNormalBytes[bOff++] = (byte)Math.Clamp((int)MathF.Round((nMacro.Y * 0.5f + 0.5f) * 255.0f), 0, 255);
-                _windowNormalBytes[bOff++] = (byte)Math.Clamp((int)MathF.Round((nMacro.Z * 0.5f + 0.5f) * 255.0f), 0, 255);
-            }
-        }
-        _windowNormalImg.SetData(cols, rows, false, Image.Format.Rgb8, _windowNormalBytes);
-        _windowNormalTex.Update(_windowNormalImg);
+        // Upload zero-GC RF heightmap texture to proxy_terrain_diorama.gdshader for C² Cubic B-Spline contours!
+        Buffer.BlockCopy(_heights, 0, _heightBytes, 0, _heightBytes.Length);
+        _heightImg.SetData(cols, rows, false, Image.Format.Rf, _heightBytes);
+        _heightTex.Update(_heightImg);
         if (_terrainMat != null)
         {
-            _terrainMat.SetShaderParameter("window_normal_tex", _windowNormalTex);
-            _terrainMat.SetShaderParameter("window_origin_xz", new Vector2(baseGx * step, baseGz * step));
-            _terrainMat.SetShaderParameter("window_size_xz", new Vector2((cols - 1) * step, (rows - 1) * step));
+            _terrainMat.SetShaderParameter("use_bspline_height", true);
+            _terrainMat.SetShaderParameter("height_tex", _heightTex);
+            _terrainMat.SetShaderParameter("height_origin", new Vector2(baseGx * step, baseGz * step));
+            _terrainMat.SetShaderParameter("height_step", step);
+            _terrainMat.SetShaderParameter("height_grid_size", new Vector2(cols, rows));
         }
 
         // Pass 2: Pack geometric diorama features into vertex COLOR (R=rockMask, G=curvature, B=cavityAO, A=strataPhase)
@@ -1154,8 +1141,224 @@ public partial class LightingProxy3D : Node2D
         _terrainMesh.Mesh = _terrainArrayMesh;
         _terrainMesh.Position = Vector3.Zero;
 
+        // Build world-locked jittered-hex true 3D sculpted faceted rock outcrops emerging cleanly from smooth grass!
+        SyncRockOutcropMesh(terrain, terrainLayer, centerM, neededHalf);
+
         // Detail 1: Scatter deterministic cliff-foot sandstone boulders & meadow shrubs in the same window!
         SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 155.0f));
+    }
+
+    private float EvalRockMaskAt(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float h, float slope)
+    {
+        float edgeWarp = MathF.Sin(p.X * 0.075f + p.Y * 0.045f) * 0.06f + MathF.Cos(p.X * 0.042f - p.Y * 0.088f) * 0.05f;
+        float slopeRock = SmoothStep(0.17f, 0.40f, slope + edgeWarp) * SmoothStep(4.2f, 8.2f, h);
+        float peakRock = SmoothStep(12.0f, 17.5f, h + edgeWarp * 14.0f) * 0.92f;
+        float rockMask = MathF.Max(slopeRock, peakRock);
+        if (rockMask <= 0.001f) return 0.0f;
+        if (terrain.GetWaterDepth(p) > 0.01f || terrain.GetRiverGeometry(p).X < 2.2f) return 0.0f;
+        if (terrainLayer != null && terrainLayer.IsOnLoadedRoad(p, 2.2f)) return 0.0f;
+
+        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+        {
+            var b = _fortFlatBounds[fi];
+            float dx = MathF.Max(MathF.Max(b.Position.X - p.X, 0.0f), p.X - b.End.X);
+            float dy = MathF.Max(MathF.Max(b.Position.Y - p.Y, 0.0f), p.Y - b.End.Y);
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            if (d < 10.0f) rockMask *= SmoothStep(1.8f, 10.0f, d);
+        }
+        for (int vi2 = 0; vi2 < _villageCenters.Count; vi2++)
+        {
+            float d = p.DistanceTo(_villageCenters[vi2]);
+            if (d < 24.0f) rockMask *= SmoothStep(12.0f, 24.0f, d);
+        }
+        return rockMask;
+    }
+
+    private void SyncRockOutcropMesh(TerrainField terrain, TerrainLayer terrainLayer, Vector2 centerM, float neededHalf)
+    {
+        if (_rockOutcropMesh == null) return;
+
+        // World-locked equilateral hexagonal lattice (~5.2m bold rock slabs -> zero 0°/90° square grid sawteeth!)
+        const float stepX = 5.2f;
+        const float stepZ = 5.2f * 0.8660254f; // ~4.503m
+        int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / stepX) - 1;
+        int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / stepZ) - 1;
+        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / stepX) + 3, 6, 78);
+        int rows = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / stepZ) + 3, 6, 88);
+        int total = cols * rows;
+
+        if (_hexBufCols != cols || _hexBufRows != rows)
+        {
+            _hexBufCols = cols;
+            _hexBufRows = rows;
+            _hexVerts = new Vector3[total];
+            _hexRawH = new float[total];
+            _hexRock = new float[total];
+            _hexCurv = new float[total];
+            _hexAo = new float[total];
+        }
+
+        // Pass 1: Sample world-locked jittered hex vertices & sculpted terraced cliff heights
+        bool anyRock = false;
+        int idx = 0;
+        for (int rz = 0; rz < rows; rz++)
+        {
+            int gz = baseGz + rz;
+            float rowShift = (gz & 1) != 0 ? 0.5f * stepX : 0.0f;
+            float baseZ = gz * stepZ;
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int gx = baseGx + cx;
+                float jx = (Hash2D(gx, gz, 211) - 0.5f) * (stepX * 0.62f);
+                float jz = (Hash2D(gx, gz, 223) - 0.5f) * (stepZ * 0.62f);
+                float wx = gx * stepX + rowShift + jx;
+                float wz = baseZ + jz;
+
+                var p = new Vector2(wx, wz);
+                float h = terrain.GetHeight(p);
+                var g = terrain.GetGradient(p);
+                float slope = g.Length();
+                float rm = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
+                if (rm > 0.14f) anyRock = true;
+
+                // Stepped geological strata with bold coherent polygonal benches & chiseled cliff risers!
+                float visualY;
+                if (rm > 0.06f)
+                {
+                    float warp = MathF.Sin(wx * 0.042f + wz * 0.026f) * 1.05f + MathF.Cos(wx * 0.022f - wz * 0.052f) * 0.78f;
+                    float tilt = wx * 0.032f - wz * 0.018f;
+                    const float strataStep = 3.10f;
+                    float phase = (h + tilt + warp) / strataStep;
+                    float floorP = MathF.Floor(phase);
+                    float fracP = phase - floorP;
+                    // Sharp geological bench + steep chiseled riser (coherent stepped ledges like concept art!)
+                    float stair = SmoothStep(0.32f, 0.74f, fracP);
+                    stair = stair * stair * (3.0f - 2.0f * stair);
+                    float hTerraced = (floorP + stair) * strataStep - tilt - warp;
+
+                    float cliffness = SmoothStep(0.16f, 0.42f, slope);
+                    float maxDelta = Mathf.Lerp(0.55f, 1.48f, cliffness);
+                    float terraceDelta = Math.Clamp(hTerraced - h, -maxDelta, maxDelta);
+                    // Restrained crystalline facet shift so benches read as broad rock slabs, not spiky crumpled paper
+                    float crystalJitter = (Hash2D(gx, gz, 239) - 0.50f) * Mathf.Lerp(0.14f, 0.34f, cliffness);
+                    float proudLift = Mathf.Lerp(0.24f, 0.56f, cliffness);
+
+                    float emerge = SmoothStep(0.12f, 0.34f, rm);
+                    visualY = Mathf.Lerp(h - 1.65f, h + proudLift + terraceDelta + crystalJitter, emerge);
+                    if (visualY > _terrainMaxY) _terrainMaxY = visualY;
+                }
+                else
+                {
+                    visualY = h - 1.65f;
+                }
+
+                _hexVerts[idx] = new Vector3(wx, visualY, wz);
+                _hexRawH[idx] = h;
+                _hexRock[idx] = rm;
+                idx++;
+            }
+        }
+
+        if (!anyRock)
+        {
+            _rockOutcropMesh.Visible = false;
+            return;
+        }
+
+        // Pass 2: Compute discrete hex-neighborhood ridge curvature & cavity AO
+        for (int rz = 0; rz < rows; rz++)
+        {
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int i = rz * cols + cx;
+                float hc = _hexVerts[i].Y;
+                float hL = _hexVerts[rz * cols + Math.Max(0, cx - 1)].Y;
+                float hR = _hexVerts[rz * cols + Math.Min(cols - 1, cx + 1)].Y;
+                float hU = _hexVerts[Math.Max(0, rz - 1) * cols + cx].Y;
+                float hD = _hexVerts[Math.Min(rows - 1, rz + 1) * cols + cx].Y;
+                float lap = hc - 0.25f * (hL + hR + hU + hD);
+                _hexCurv[i] = Math.Clamp(0.5f + lap * 0.24f, 0.0f, 1.0f);
+                _hexAo[i] = Math.Clamp(0.96f + lap * 0.14f, 0.72f, 1.06f);
+            }
+        }
+
+        // Pass 3: Emit flat-shaded irregular equilateral triangles ONLY where rocky outcrop exists
+        _rockTriVerts.Clear();
+        _rockTriNorms.Clear();
+        _rockTriCols.Clear();
+
+        void EmitFacet(int i0, int i1, int i2, int gx, int gz, int subTri)
+        {
+            float r0 = _hexRock[i0], r1 = _hexRock[i1], r2 = _hexRock[i2];
+            if (r0 <= 0.14f && r1 <= 0.14f && r2 <= 0.14f) return;
+
+            var a = _hexVerts[i0];
+            var b = _hexVerts[i1];
+            var c = _hexVerts[i2];
+            // Godot front-face CW normal
+            var n = (c - a).Cross(b - a);
+            if (n.LengthSquared() < 1e-8f) return;
+            if (n.Y < 0.0f)
+            {
+                (b, c) = (c, b);
+                (i1, i2) = (i2, i1);
+                n = -n;
+            }
+            n = n.Normalized();
+
+            float fVar = Hash2D(gx * 2 + subTri, gz, 257);
+            var col0 = new Color(fVar, _hexCurv[i0], _hexAo[i0], 1.0f);
+            var col1 = new Color(fVar, _hexCurv[i1], _hexAo[i1], 1.0f);
+            var col2 = new Color(fVar, _hexCurv[i2], _hexAo[i2], 1.0f);
+
+            _rockTriVerts.Add(a); _rockTriVerts.Add(b); _rockTriVerts.Add(c);
+            _rockTriNorms.Add(n); _rockTriNorms.Add(n); _rockTriNorms.Add(n);
+            _rockTriCols.Add(col0); _rockTriCols.Add(col1); _rockTriCols.Add(col2);
+        }
+
+        for (int rz = 0; rz < rows - 1; rz++)
+        {
+            int gz = baseGz + rz;
+            bool odd = (gz & 1) != 0;
+            int row0 = rz * cols;
+            int row1 = (rz + 1) * cols;
+            for (int cx = 0; cx < cols - 1; cx++)
+            {
+                int gx = baseGx + cx;
+                int i00 = row0 + cx;
+                int i10 = i00 + 1;
+                int i01 = row1 + cx;
+                int i11 = i01 + 1;
+
+                if (!odd)
+                {
+                    EmitFacet(i00, i10, i01, gx, gz, 0);
+                    EmitFacet(i10, i11, i01, gx, gz, 1);
+                }
+                else
+                {
+                    EmitFacet(i00, i11, i01, gx, gz, 0);
+                    EmitFacet(i00, i10, i11, gx, gz, 1);
+                }
+            }
+        }
+
+        if (_rockTriVerts.Count == 0)
+        {
+            _rockOutcropMesh.Visible = false;
+            return;
+        }
+
+        var rArrays = new Godot.Collections.Array();
+        rArrays.Resize((int)Mesh.ArrayType.Max);
+        rArrays[(int)Mesh.ArrayType.Vertex] = _rockTriVerts.ToArray();
+        rArrays[(int)Mesh.ArrayType.Normal] = _rockTriNorms.ToArray();
+        rArrays[(int)Mesh.ArrayType.Color] = _rockTriCols.ToArray();
+
+        _rockOutcropArrayMesh.ClearSurfaces();
+        _rockOutcropArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, rArrays);
+        _rockOutcropMesh.Mesh = _rockOutcropArrayMesh;
+        _rockOutcropMesh.Visible = true;
     }
 
     private bool IsBlockedForMicroProp(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float roadClearance)
