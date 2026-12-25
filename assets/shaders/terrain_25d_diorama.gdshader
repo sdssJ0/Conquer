@@ -1,12 +1,21 @@
 shader_type spatial;
 render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 
-// Unified Single-Truth True-2.5D Miniature Diorama Terrain Shader:
-// Renders olive meadows, world-locked blended dirt roads, fortress courtyards, deeply carved PBR pebble riverbeds,
-// AND monumental world-space 3D Voronoi sculpted sandstone/alpine rock slabs directly on the EXACT simulation
-// heightfield Y = terrain.GetHeight(p) — eliminating 100% of floating-rock-shell soldier/tree/building clipping!
+// True 1:1 Single-Source-of-Truth Chiseled Mountain & Diorama Terrain Shader:
+// - WorldGenCs builds REAL 7.8m jittered-hex piecewise-planar chiseled rock mountains directly in HeightGrid!
+// - Instead of 2m square-grid dFdx/dFdy (which creates tiny 2m zig-zag sawtooth edges along diagonal rock creases),
+//   this shader evaluates the EXACT SAME deterministic 7.8m jittered-hex triangle (A, B, C) as WorldGenCs and
+//   computes its exact 3D plane normal from window_height_tex (the real HeightGrid)!
+// - Result: Razor-sharp monumental polygonal chiseled rock planes, ZERO 2m sawtooth, ZERO grass-border seam,
+//   and 100% 1:1 geometric parity with NavGrid cliff collision & soldier footing!
 
 uniform sampler2D surface_mask_tex : filter_linear, repeat_disable; // R=rockMask, G=roadMask(legacy), B=waterDepthNorm, A=court/ford
+uniform sampler2D window_height_tex : filter_linear, repeat_disable; // Exact RF HeightGrid of current window
+uniform bool has_height_tex = false;
+uniform vec2 window_grid_dims = vec2(128.0);
+uniform float window_step = 2.0;
+uniform int facet_seed = 303;
+
 uniform sampler2D road_mask_tex    : filter_linear, repeat_disable; // World-locked 0.75m/px smooth road field
 uniform vec2 road_origin_xz = vec2(0.0);
 uniform vec2 road_size_xz   = vec2(384.0);
@@ -28,6 +37,10 @@ uniform vec3 water_season_tint = vec3(1.0, 1.0, 1.0);
 uniform float season_snow : hint_range(0.0, 1.0) = 0.0;
 uniform float water_time = 0.0;
 
+const float FACET_STEP_X = 7.8;
+const float FACET_STEP_Z = 7.8 * 0.8660254037844386;
+const float FACET_JITTER = 0.21;
+
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
 varying float v_curv;
@@ -37,12 +50,6 @@ float _hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
 	p += dot(p, p + 45.32);
 	return fract(p.x * p.y);
-}
-
-vec3 _hash33(vec3 p3) {
-	p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
-	p3 += dot(p3, p3.yxz + 33.33);
-	return fract((p3.xxy + p3.yxx) * p3.zyx);
 }
 
 float _noise2(vec2 p) {
@@ -56,44 +63,102 @@ float _noise2(vec2 p) {
 	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// World-space 3D Voronoi for calm ~8.8m architectural rock slabs directly on the exact terrain mesh
-void _voronoi3(vec3 p, out vec3 out_id, out float out_edge) {
-	vec3 n = floor(p);
-	vec3 f = fract(p);
-	float d1 = 1e9;
-	float d2 = 1e9;
-	vec3 r1 = vec3(0.0);
-	vec3 r2 = vec3(0.0);
-	vec3 best_id = n;
+// Bit-exact match with WorldGenCs.FacetHash01
+float _facet_hash01(int ix, int iz, int salt) {
+	uint h = (uint(ix) * 374761393u) ^ (uint(iz) * 668265263u) ^ (uint(salt) * 1442695041u);
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	h ^= h >> 16u;
+	return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
 
-	for (int k = -1; k <= 1; k++) {
-		for (int j = -1; j <= 1; j++) {
-			for (int i = -1; i <= 1; i++) {
-				vec3 g = vec3(float(i), float(j), float(k));
-				vec3 cid = n + g;
-				vec3 o = vec3(0.18) + _hash33(cid) * 0.64;
-				vec3 r = g + o - f;
-				float d = dot(r, r);
-				if (d < d1) {
-					d2 = d1; r2 = r1;
-					d1 = d; r1 = r;
-					best_id = cid;
-				} else if (d < d2) {
-					d2 = d; r2 = r;
+// Bit-exact match with WorldGenCs.FacetLatticePos
+vec2 _facet_lattice_pos(int ix, int iz) {
+	float row_shift = ((iz & 1) != 0) ? (FACET_STEP_X * 0.5) : 0.0;
+	float jx = (_facet_hash01(ix, iz, facet_seed ^ 101) - 0.5) * (2.0 * FACET_JITTER * FACET_STEP_X);
+	float jz = (_facet_hash01(ix, iz, facet_seed ^ 211) - 0.5) * (2.0 * FACET_JITTER * FACET_STEP_Z);
+	return vec2(float(ix) * FACET_STEP_X + row_shift + jx, float(iz) * FACET_STEP_Z + jz);
+}
+
+bool _try_bary(vec2 p, vec2 a, vec2 b, vec2 c, out vec3 uvw) {
+	vec2 v0 = b - a;
+	vec2 v1 = c - a;
+	vec2 v2 = p - a;
+	float denom = v0.x * v1.y - v1.x * v0.y;
+	if (abs(denom) < 1e-6) {
+		uvw = vec3(0.0);
+		return false;
+	}
+	float inv = 1.0 / denom;
+	float v = (v2.x * v1.y - v1.x * v2.y) * inv;
+	float w = (v0.x * v2.y - v2.x * v0.y) * inv;
+	float u = 1.0 - v - w;
+	uvw = vec3(u, v, w);
+	return (u >= -1e-4 && v >= -1e-4 && w >= -1e-4);
+}
+
+float _sample_window_h(vec2 wxz) {
+	vec2 grid_p = (wxz - window_origin_xz) / max(window_step, 0.25);
+	vec2 inv_dims = 1.0 / max(window_grid_dims, vec2(2.0));
+	vec2 huv = clamp((grid_p + vec2(0.5)) * inv_dims, inv_dims * 0.5, vec2(1.0) - inv_dims * 0.5);
+	return texture(window_height_tex, huv).r;
+}
+
+// Finds the exact WorldGenCs 7.8m rock triangle containing wxz and computes its exact 3D plane normal
+bool _eval_true_rock_facet(vec2 wxz, out vec3 out_normal, out float out_min_bary, out float out_tone_rand) {
+	int iz0 = int(floor(wxz.y / FACET_STEP_Z));
+	int ix0 = int(floor(wxz.x / FACET_STEP_X));
+
+	for (int dz = -1; dz <= 1; dz++) {
+		int r0 = iz0 + dz;
+		int r1 = r0 + 1;
+		bool odd = (r0 & 1) != 0;
+		for (int dx = -1; dx <= 1; dx++) {
+			int c0 = ix0 + dx;
+			int c1 = c0 + 1;
+
+			vec2 a = _facet_lattice_pos(c0, r0);
+			vec2 b = _facet_lattice_pos(c1, r0);
+			vec2 c = _facet_lattice_pos(c0, r1);
+			vec2 e = _facet_lattice_pos(c1, r1);
+
+			vec3 uvw;
+			vec2 tA, tB, tC;
+			int tri_salt = 0;
+			bool hit = false;
+
+			if (!odd) {
+				if (_try_bary(wxz, a, b, c, uvw)) {
+					tA = a; tB = b; tC = c; tri_salt = 17; hit = true;
+				} else if (_try_bary(wxz, b, e, c, uvw)) {
+					tA = b; tB = e; tC = c; tri_salt = 31; hit = true;
 				}
+			} else {
+				if (_try_bary(wxz, a, b, e, uvw)) {
+					tA = a; tB = b; tC = e; tri_salt = 47; hit = true;
+				} else if (_try_bary(wxz, a, e, c, uvw)) {
+					tA = a; tB = e; tC = c; tri_salt = 61; hit = true;
+				}
+			}
+
+			if (hit) {
+				vec3 pA = vec3(tA.x, _sample_window_h(tA), tA.y);
+				vec3 pB = vec3(tB.x, _sample_window_h(tB), tB.y);
+				vec3 pC = vec3(tC.x, _sample_window_h(tC), tC.y);
+				vec3 n = cross(pC - pA, pB - pA);
+				float nlen = length(n);
+				out_normal = (nlen > 1e-5) ? (n / nlen) : vec3(0.0, 1.0, 0.0);
+				if (out_normal.y < 0.0) out_normal = -out_normal;
+				out_min_bary = min(uvw.x, min(uvw.y, uvw.z));
+				out_tone_rand = _facet_hash01(c0 * 3 + tri_salt, r0 * 5 - tri_salt, facet_seed ^ 419);
+				return true;
 			}
 		}
 	}
-	out_id = best_id;
-	vec3 diff = r2 - r1;
-	float dl = max(length(diff), 1e-4);
-	out_edge = dot(0.5 * (r1 + r2), diff / dl);
-}
 
-vec3 _tangent_tilt(vec3 base_n, vec3 rand_v) {
-	vec3 t = rand_v - base_n * dot(rand_v, base_n);
-	float l = length(t);
-	return (l > 1e-4) ? (t / l) : vec3(0.0);
+	out_normal = vec3(0.0, 1.0, 0.0);
+	out_min_bary = 1.0;
+	out_tone_rand = 0.5;
+	return false;
 }
 
 void vertex() {
@@ -118,7 +183,8 @@ void fragment() {
 	float n_fine  = _noise2(wxz * 0.62);
 	float n_micro = _noise2(wxz * 2.10);
 
-	vec3 wn = normalize(v_world_normal);
+	vec3 wn_smooth = normalize(v_world_normal);
+	vec3 wn = wn_smooth;
 	float roughness = 0.94;
 	float specular = 0.08;
 
@@ -129,62 +195,62 @@ void fragment() {
 	meadow *= 0.94 + 0.12 * (n_fine * 0.55 + n_micro * 0.45);
 	vec3 col = meadow;
 
-	// 2. Unified Exact-Height Sculpted Sandstone & Alpine Mountain Rock Slabs (ZERO floating mesh clipping!)
+	// 2. TRUE 1:1 Analytical Chiseled Sandstone & Alpine Rock (Exact 7.8m WorldGenCs planes — ZERO 2m sawtooth!)
 	if (rock_mask > 0.01) {
-		float talus_collar = smoothstep(0.03, 0.30, rock_mask + (n_med - 0.5) * 0.12);
-		vec3 talus_col = vec3(0.55, 0.47, 0.33) * (0.93 + 0.14 * n_fine);
+		float talus_collar = smoothstep(0.03, 0.30, rock_mask + (n_med - 0.5) * 0.10);
+		vec3 talus_col = vec3(0.50, 0.42, 0.29) * (0.93 + 0.14 * n_fine);
 		col = mix(col, talus_col, talus_collar * 0.80);
 
-		float slab_blend = smoothstep(0.16, 0.52, rock_mask + (n_med - 0.5) * 0.10);
+		float slab_blend = smoothstep(0.18, 0.52, rock_mask + (n_med - 0.5) * 0.08);
 		if (slab_blend > 0.005) {
-			// Domain-warped anisotropic geological strata slabs (elongated horizontal sandstone ledges, zero honeycomb look!)
-			float w_x = (_noise2(wxz * 0.055 + vec2(3.1, 7.4)) - 0.5) * 5.2;
-			float w_z = (_noise2(wxz * 0.055 + vec2(-8.2, 4.9)) - 0.5) * 5.2;
-			float tilt_y = wxz.x * 0.055 - wxz.y * 0.035 + (_noise2(wxz * 0.04) - 0.5) * 2.2;
-			vec3 p_slab = vec3((v_world_pos.x + w_x) * 0.62, (v_world_pos.y + tilt_y) * 1.85, (v_world_pos.z + w_z) * 0.62) / 8.2;
-			vec3 id_slab;
-			float edge_slab;
-			_voronoi3(p_slab, id_slab, edge_slab);
+			vec3 n_geom_w = wn_smooth;
+			float min_bary = 1.0;
+			float facet_rand = 0.5;
+			if (has_height_tex) {
+				_eval_true_rock_facet(wxz, n_geom_w, min_bary, facet_rand);
+			}
 
-			vec3 h_rand = _hash33(id_slab + vec3(5.3, 11.7, 17.1)) * 2.0 - 1.0;
-			// Chiseled slab normal anchored strictly to real mountain slope normal (bold light/shadow planes!)
-			vec3 n_slab = normalize(wn + _tangent_tilt(wn, h_rand) * 0.24);
-			// Crisp sedimentary strata shelf normal modulation
-			float strata_wave = sin((h + tilt_y) * 1.35 + n_macro * 2.6);
-			n_slab = normalize(n_slab + vec3(0.0, strata_wave * 0.14, 0.0));
-			float bevel_t = 1.0 - smoothstep(0.0, 0.055, edge_slab);
-			n_slab = normalize(mix(n_slab, wn, bevel_t * 0.65));
-			wn = normalize(mix(wn, n_slab, slab_blend));
+			// Crisp sculpted bevel right along the 7.8m facet crease (anti-aliased carved stone edge!)
+			float crease_bevel = 1.0 - smoothstep(0.0, 0.034, min_bary);
+			vec3 n_carved_w = normalize(mix(n_geom_w, wn_smooth, crease_bevel * 0.32));
+			wn = normalize(mix(wn_smooth, n_carved_w, slab_blend * 0.96));
 
-			// Architectural sandstone palette: warm cream shelf tops vs darker chiseled cliff walls + alpine peaks (>28m)
-			float wall_t = smoothstep(0.14, 0.56, 1.0 - max(n_slab.y, 0.0));
-			vec3 rock_top  = vec3(0.83, 0.72, 0.53);
-			vec3 rock_wall = vec3(0.56, 0.45, 0.31);
-			vec3 rock_col  = mix(rock_top, rock_wall, wall_t);
+			// Rich sculpted sandstone & limestone palette driven by TRUE 7.8m geometric cliff steepness:
+			//   Gentle walkable benches -> warm golden-tan sandstone
+			//   Steep chiseled walls -> ochre-umber limestone
+			//   Sheer impassable cliffs (>48°, wn.y < 0.67) -> dramatic deep slate-umber cliff face
+			float steepness = 1.0 - max(n_geom_w.y, 0.0);
+			float wall_t = smoothstep(0.08, 0.34, steepness);
+			float sheer_t = smoothstep(0.28, 0.48, steepness);
+			vec3 rock_top   = vec3(0.76, 0.64, 0.47);
+			vec3 rock_wall  = vec3(0.54, 0.43, 0.30);
+			vec3 rock_sheer = vec3(0.36, 0.29, 0.22);
+			vec3 rock_col = mix(rock_top, rock_wall, wall_t);
+			rock_col = mix(rock_col, rock_sheer, sheer_t * 0.72);
 
-			float h_norm = clamp((h - 4.0) / 38.0, 0.0, 1.0);
-			rock_col = mix(vec3(0.50, 0.42, 0.30), rock_col, smoothstep(0.0, 0.24, h_norm));
-			float alpine_t = smoothstep(0.56, 0.94, h_norm);
-			vec3 alpine_col = mix(vec3(0.85, 0.82, 0.75), vec3(0.52, 0.49, 0.44), wall_t);
-			rock_col = mix(rock_col, alpine_col, alpine_t * 0.56);
+			// Subtle per-facet natural mineral tone variation so adjacent planes separate cleanly
+			rock_col *= 0.965 + 0.070 * facet_rand;
 
-			// Subtle mineral block variation, strata banding, convex ridge drybrush & crevice shade
-			float strata = strata_wave * 0.5 + 0.5;
-			float ridge = smoothstep(0.54, 0.84, v_curv);
-			float gully = 1.0 - smoothstep(0.16, 0.46, v_curv);
-			rock_col *= 1.0 + h_rand.x * 0.055;
-			rock_col *= 0.93 + 0.12 * (n_fine * 0.65 + n_micro * 0.35);
-			rock_col *= 0.94 + 0.10 * strata;
-			rock_col += vec3(0.10, 0.08, 0.05) * (ridge * 0.16 + bevel_t * 0.06);
-			rock_col *= 1.0 - gully * 0.16;
+			float h_norm = clamp((h - 4.0) / 42.0, 0.0, 1.0);
+			rock_col = mix(vec3(0.46, 0.39, 0.28), rock_col, smoothstep(0.0, 0.18, h_norm));
+			float alpine_t = smoothstep(0.62, 0.96, h_norm);
+			vec3 alpine_col = mix(vec3(0.80, 0.76, 0.69), vec3(0.45, 0.42, 0.38), wall_t);
+			rock_col = mix(rock_col, alpine_col, alpine_t * 0.48);
 
-			// High-altitude frost dusting on towering peaks (>36m)
-			float high_frost = smoothstep(0.76, 1.0, h_norm) * smoothstep(0.70, 0.90, n_slab.y) * 0.44;
-			rock_col = mix(rock_col, vec3(0.90, 0.93, 0.96), high_frost);
+			// Crisp mineral grain + sunlit convex ridge drybrush along 7.8m facet creases + crevice shade
+			float ridge = smoothstep(0.53, 0.80, v_curv);
+			float gully = 1.0 - smoothstep(0.18, 0.47, v_curv);
+			rock_col *= 0.94 + 0.11 * (n_fine * 0.65 + n_micro * 0.35);
+			rock_col += vec3(0.12, 0.10, 0.07) * (ridge * 0.20 + crease_bevel * ridge * 0.24);
+			rock_col *= 1.0 - gully * 0.18 - crease_bevel * gully * 0.10;
+
+			// High-altitude frost dusting only on towering horizontal shelves (>40m)
+			float high_frost = smoothstep(0.82, 1.0, h_norm) * smoothstep(0.78, 0.95, n_geom_w.y) * 0.40;
+			rock_col = mix(rock_col, vec3(0.88, 0.91, 0.94), high_frost);
 
 			col = mix(col, rock_col, slab_blend);
-			roughness = mix(roughness, 0.96, slab_blend);
-			specular = mix(specular, 0.02, slab_blend);
+			roughness = mix(roughness, 0.95, slab_blend);
+			specular = mix(specular, 0.03, slab_blend);
 		}
 	}
 

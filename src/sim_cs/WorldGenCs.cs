@@ -36,6 +36,13 @@ public partial class WorldGenCs : RefCounted
     public const double LandformMinOrigin = 220.0;
     public const double HighlandTopM = 21.0;
 
+    // World-locked chiseled rock facet lattice (true underlying geometry for mountains -> collision == visual)
+    private const double FacetStepX = 7.8;
+    private const double FacetStepZ = 7.8 * 0.8660254037844386;
+    private const double FacetJitterFrac = 0.21;
+    private const int FacetCacheSize = 256;
+    private int _facetEpoch = 1;
+
     private int _seed = 303;
     private double _ridgeCellSizeM = 148.0;
     private double _subRidgeCellSizeM = 64.0;
@@ -92,6 +99,13 @@ public partial class WorldGenCs : RefCounted
         public double RenderMountainX, RenderMountainY;
         public double RenderCrossX, RenderCrossY;
         public double CourtyardDist = 32.0;
+
+        // Per-thread chiseled rock facet vertex cache (zero per-call allocation)
+        public int FacetCacheStamp;
+        public readonly int[] FacetStamp = new int[FacetCacheSize];
+        public readonly int[] FacetKeyX = new int[FacetCacheSize];
+        public readonly int[] FacetKeyZ = new int[FacetCacheSize];
+        public readonly double[] FacetValH = new double[FacetCacheSize];
 
         public void EnsureCandCap(int need)
         {
@@ -611,6 +625,164 @@ public partial class WorldGenCs : RefCounted
         outEdge = edge;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double FacetHash01(int ix, int iz, int salt)
+    {
+        uint h = (uint)(ix * 374761393) ^ (uint)(iz * 668265263) ^ (uint)(salt * 1442695041);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= h >> 16;
+        return (h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void FacetLatticePos(int ix, int iz, out double wx, out double wz)
+    {
+        double rowShift = (iz & 1) != 0 ? (FacetStepX * 0.5) : 0.0;
+        double jx = (FacetHash01(ix, iz, _seed ^ 101) - 0.5) * (2.0 * FacetJitterFrac * FacetStepX);
+        double jz = (FacetHash01(ix, iz, _seed ^ 211) - 0.5) * (2.0 * FacetJitterFrac * FacetStepZ);
+        wx = ix * FacetStepX + rowShift + jx;
+        wz = iz * FacetStepZ + jz;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryBarycentric(
+        double px, double pz,
+        double ax, double az,
+        double bx, double bz,
+        double cx, double cz,
+        out double u, out double v, out double w)
+    {
+        double v0x = bx - ax, v0z = bz - az;
+        double v1x = cx - ax, v1z = cz - az;
+        double v2x = px - ax, v2z = pz - az;
+        double denom = v0x * v1z - v1x * v0z;
+        if (Math.Abs(denom) < 1e-9)
+        {
+            u = v = w = 0.0;
+            return false;
+        }
+        double inv = 1.0 / denom;
+        v = (v2x * v1z - v1x * v2z) * inv;
+        w = (v0x * v2z - v2x * v0z) * inv;
+        u = 1.0 - v - w;
+        return u >= -1e-4 && v >= -1e-4 && w >= -1e-4;
+    }
+
+    private double EvalChiselVertexHeight(WorkerState st, int ix, int iz, double vx, double vz, LandformSiteData[] sites)
+    {
+        int slot = ((ix * 73856093) ^ (iz * 19349663)) & (FacetCacheSize - 1);
+        int stamp = st.FacetCacheStamp;
+        if (stamp != 0 && st.FacetStamp[slot] == stamp && st.FacetKeyX[slot] == ix && st.FacetKeyZ[slot] == iz)
+            return st.FacetValH[slot];
+
+        double rawH = SampleUpland(st, vx, vz, sites);
+        double outH = rawH;
+        if (rawH > 6.0)
+        {
+            double rockW = Smoothstep(6.0, 11.2, rawH);
+            // Tilted warped geological rock ledges + crisp crag planes (replaces concentric contour rings)
+            double warp = Math.Sin(vx * 0.038 + vz * 0.025) * 1.35 + Math.Cos(vx * 0.022 - vz * 0.044) * 0.95;
+            double tilt = vx * 0.034 - vz * 0.022;
+            const double strataStep = 4.6;
+            double phase = (rawH + tilt + warp) / strataStep;
+            double floorP = Math.Floor(phase);
+            double fracP = phase - floorP;
+            double bench = Smoothstep(0.16, 0.84, fracP);
+            bench = bench * bench * (0.35 + 0.65 * bench);
+            double tieredH = (floorP + bench) * strataStep - tilt - warp;
+            double cragOffset = (FacetHash01(ix, iz, _seed ^ 307) - 0.5) * 0.85;
+            double delta = Math.Clamp((tieredH - rawH) + cragOffset, -0.95, 1.05);
+            outH = rawH + delta * rockW;
+        }
+
+        if (stamp != 0)
+        {
+            st.FacetStamp[slot] = stamp;
+            st.FacetKeyX[slot] = ix;
+            st.FacetKeyZ[slot] = iz;
+            st.FacetValH[slot] = outH;
+        }
+        return outH;
+    }
+
+    private double SampleChiseledUpland(WorkerState st, double wx, double wz, LandformSiteData[] sites)
+    {
+        double savedPX = st.ProfileX, savedPY = st.ProfileY, savedPZ = st.ProfileZ;
+        int iz0 = (int)Math.Floor(wz / FacetStepZ);
+        int ix0 = (int)Math.Floor(wx / FacetStepX);
+
+        double bestErr = double.PositiveInfinity;
+        double bestH = 0.0;
+
+        for (int dz = -1; dz <= 1; dz++)
+        {
+            int r0 = iz0 + dz;
+            int r1 = r0 + 1;
+            bool odd = (r0 & 1) != 0;
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int c0 = ix0 + dx;
+                int c1 = c0 + 1;
+
+                FacetLatticePos(c0, r0, out double ax, out double az);
+                FacetLatticePos(c1, r0, out double bx, out double bz);
+                FacetLatticePos(c0, r1, out double cx, out double cz);
+                FacetLatticePos(c1, r1, out double ex, out double ez);
+
+                // Consistent hex triangulation diagonal based on row parity
+                if (!odd)
+                {
+                    if (TryBarycentric(wx, wz, ax, az, bx, bz, cx, cz, out double u, out double v, out double w))
+                    {
+                        double hA = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
+                        double hB = EvalChiselVertexHeight(st, c1, r0, bx, bz, sites);
+                        double hC = EvalChiselVertexHeight(st, c0, r1, cx, cz, sites);
+                        st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
+                        return u * hA + v * hB + w * hC;
+                    }
+                    if (TryBarycentric(wx, wz, bx, bz, ex, ez, cx, cz, out u, out v, out w))
+                    {
+                        double hB = EvalChiselVertexHeight(st, c1, r0, bx, bz, sites);
+                        double hE = EvalChiselVertexHeight(st, c1, r1, ex, ez, sites);
+                        double hC = EvalChiselVertexHeight(st, c0, r1, cx, cz, sites);
+                        st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
+                        return u * hB + v * hE + w * hC;
+                    }
+                }
+                else
+                {
+                    if (TryBarycentric(wx, wz, ax, az, bx, bz, ex, ez, out double u, out double v, out double w))
+                    {
+                        double hA = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
+                        double hB = EvalChiselVertexHeight(st, c1, r0, bx, bz, sites);
+                        double hE = EvalChiselVertexHeight(st, c1, r1, ex, ez, sites);
+                        st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
+                        return u * hA + v * hB + w * hE;
+                    }
+                    if (TryBarycentric(wx, wz, ax, az, ex, ez, cx, cz, out u, out v, out w))
+                    {
+                        double hA = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
+                        double hE = EvalChiselVertexHeight(st, c1, r1, ex, ez, sites);
+                        double hC = EvalChiselVertexHeight(st, c0, r1, cx, cz, sites);
+                        st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
+                        return u * hA + v * hE + w * hC;
+                    }
+                }
+
+                // Fallback nearest vertex in case of extreme numerical boundary
+                double dA = (wx - ax) * (wx - ax) + (wz - az) * (wz - az);
+                if (dA < bestErr)
+                {
+                    bestErr = dA;
+                    bestH = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
+                }
+            }
+        }
+
+        st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
+        return bestH;
+    }
+
     private double SampleUpland(WorkerState st, double wx, double wy, LandformSiteData[] sites)
     {
         int siteIdx = FindLandformSite(sites, wx, wy);
@@ -810,7 +982,33 @@ public partial class WorldGenCs : RefCounted
         double valleyOuter = valleyHw + Math.Clamp(valleyHw * 9.5, 32.0, 82.0);
         double basinMask = Smoothstep(valleyInner, valleyOuter, smoothValleyD);
 
-        double uplandH = SampleUpland(st, wx, wy, sites);
+        double smoothUplandH = SampleUpland(st, wx, wy, sites);
+        double uplandH = smoothUplandH;
+        if (smoothUplandH > 6.0 && basinMask > 0.001)
+        {
+            double chiselW = Smoothstep(6.2, 11.4, smoothUplandH) * basinMask;
+            if (chiselW > 0.001)
+            {
+                // Preserve smooth walkable passes/switchbacks along handcrafted landform routes
+                int routeSiteIdx = FindLandformSite(sites, wx, wy);
+                if (routeSiteIdx >= 0 && sites[routeSiteIdx].HasRoute)
+                {
+                    ref readonly var rsite = ref sites[routeSiteIdx];
+                    SiteLocal(in rsite, wx, wy, out double rlx, out double rly);
+                    if (Math.Abs(rly) <= 102.0 && Math.Abs(rlx) <= 50.0)
+                    {
+                        double rd = SiteRouteDistance(in rsite, rlx, rly);
+                        double passKeep = Lerp(Smoothstep(4.5, 11.5, rd), 1.0, Smoothstep(92.0, 102.0, Math.Abs(rly)));
+                        chiselW *= passKeep;
+                    }
+                }
+                if (chiselW > 0.001)
+                {
+                    double chiseledH = SampleChiseledUpland(st, wx, wy, sites);
+                    uplandH = Lerp(smoothUplandH, chiseledH, chiselW);
+                }
+            }
+        }
         double surfCap = Math.Max(OutletBaseH, uplandH - RiverBankFreeboard);
         double surfH = Math.Min(Lerp(valleySurface, OutletBaseH, basinMask), surfCap);
         double spawnDistSq = wx * wx + wy * wy;
@@ -1264,9 +1462,12 @@ public partial class WorldGenCs : RefCounted
         var extHBuf = new float[extN * extN];
 
         // Parallelize across rows of the 39x39 grid using thread-local FastNoiseLite & scratch buffers!
+        int facetEpoch = Interlocked.Increment(ref _facetEpoch);
+        if (facetEpoch == 0) facetEpoch = Interlocked.Increment(ref _facetEpoch);
         Parallel.For(0, extN, ey =>
         {
             var st = _workerState.Value;
+            st.FacetCacheStamp = facetEpoch;
             int sy = ey - innerStart;
             double wy = oy + sy * cs;
             int ownerY = sy < 0 ? -1 : (sy >= stride ? 1 : 0);
@@ -1392,9 +1593,12 @@ public partial class WorldGenCs : RefCounted
         var sites = UnpackLandforms(landformSites);
         double ox = origin.X, oy = origin.Y, cs = cellSize;
 
+        int facetEpoch = Interlocked.Increment(ref _facetEpoch);
+        if (facetEpoch == 0) facetEpoch = Interlocked.Increment(ref _facetEpoch);
         Parallel.For(0, side, y =>
         {
             var st = _workerState.Value;
+            st.FacetCacheStamp = facetEpoch;
             int quadRow = y > (side >> 1) ? 2 : 0;
             double wy = oy + y * cs;
             int row = y * side;
@@ -1413,8 +1617,14 @@ public partial class WorldGenCs : RefCounted
     internal float SampleUplandInternal(Vector2 pos, LandformSiteData[] sites) =>
         (float)SampleUpland(_workerState.Value, pos.X, pos.Y, sites);
 
-    internal void EvalNaturalPointInternal(double wx, double wy, float[] flatSegs, LandformSiteData[] sites, double[] outBuf) =>
-        EvalNaturalInto(_workerState.Value, wx, wy, flatSegs, sites, false, outBuf);
+    internal void EvalNaturalPointInternal(double wx, double wy, float[] flatSegs, LandformSiteData[] sites, double[] outBuf)
+    {
+        var st = _workerState.Value;
+        int facetEpoch = Interlocked.Increment(ref _facetEpoch);
+        if (facetEpoch == 0) facetEpoch = Interlocked.Increment(ref _facetEpoch);
+        st.FacetCacheStamp = facetEpoch;
+        EvalNaturalInto(st, wx, wy, flatSegs, sites, false, outBuf);
+    }
 
     internal float[] SampleReliefHeightTileInternal(
         Vector2 origin,
@@ -1426,9 +1636,12 @@ public partial class WorldGenCs : RefCounted
     {
         var heights = new float[side * side];
         double ox = origin.X, oy = origin.Y, cs = cellSize;
+        int facetEpoch = Interlocked.Increment(ref _facetEpoch);
+        if (facetEpoch == 0) facetEpoch = Interlocked.Increment(ref _facetEpoch);
         Parallel.For(0, side, y =>
         {
             var st = _workerState.Value;
+            st.FacetCacheStamp = facetEpoch;
             int quadRow = y > (side >> 1) ? 2 : 0;
             double wy = oy + y * cs;
             int row = y * side;
@@ -1514,9 +1727,12 @@ public partial class WorldGenCs : RefCounted
         var courtyardHaloLocal = courtyardHalo;
         var mountainHaloLocal = mountainHalo;
 
+        int facetEpoch = Interlocked.Increment(ref _facetEpoch);
+        if (facetEpoch == 0) facetEpoch = Interlocked.Increment(ref _facetEpoch);
         Parallel.For(0, extN, ey =>
         {
             var st = _workerState.Value;
+            st.FacetCacheStamp = facetEpoch;
             int sy = ey - innerStart;
             double wy = oy + sy * cs;
             int ownerY = sy < 0 ? -1 : (sy >= stride ? 1 : 0);

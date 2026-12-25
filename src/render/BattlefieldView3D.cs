@@ -122,6 +122,9 @@ public partial class BattlefieldView3D : Node3D
     private Image _maskImg;
     private ImageTexture _maskTex;
     private ImageTexture _flatMaskTex;
+    private byte[] _heightBytes = Array.Empty<byte>();
+    private Image _heightImg;
+    private ImageTexture _heightTex;
 
     // Dedicated world-locked constant-resolution (0.75m/px, 384m span) smooth road field texture -> ZERO zoom deformation!
     private const int RoadTexRes = 512;
@@ -722,6 +725,9 @@ public partial class BattlefieldView3D : Node3D
         _maskBytes = new byte[vCount * 4];
         _maskImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rgba8);
         _maskTex = ImageTexture.CreateFromImage(_maskImg);
+        _heightBytes = new byte[vCount * sizeof(float)];
+        _heightImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rf);
+        _heightTex = ImageTexture.CreateFromImage(_heightImg);
         _waterSurfY = new float[vCount];
         _waterDepthArr = new float[vCount];
         _waterFlowArr = new Vector2[vCount];
@@ -897,9 +903,17 @@ public partial class BattlefieldView3D : Node3D
 
         _maskImg.SetData(cols, rows, false, Image.Format.Rgba8, _maskBytes);
         _maskTex.Update(_maskImg);
+        Buffer.BlockCopy(_heights, 0, _heightBytes, 0, cols * rows * sizeof(float));
+        _heightImg.SetData(cols, rows, false, Image.Format.Rf, _heightBytes);
+        _heightTex.Update(_heightImg);
         _terrainMat.SetShaderParameter("surface_mask_tex", _maskTex);
+        _terrainMat.SetShaderParameter("window_height_tex", _heightTex);
+        _terrainMat.SetShaderParameter("has_height_tex", true);
         _terrainMat.SetShaderParameter("window_origin_xz", new Vector2(baseGx * step, baseGz * step));
         _terrainMat.SetShaderParameter("window_size_xz", new Vector2((cols - 1) * step, (rows - 1) * step));
+        _terrainMat.SetShaderParameter("window_grid_dims", new Vector2(cols, rows));
+        _terrainMat.SetShaderParameter("window_step", step);
+        _terrainMat.SetShaderParameter("facet_seed", terrain.WorldGen?.SeedValue ?? 303);
 
         // Cavity AO + convex ridge curvature pass (packed into Color.G = curvature, Color.B = cavity AO)
         for (int rz = 0; rz < rows; rz++)

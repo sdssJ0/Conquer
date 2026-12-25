@@ -98,6 +98,11 @@ public partial class TerrainField : RefCounted
             var grad = HaloGradient(grid);
             float slopeSq = grad.LengthSquared();
             if (slopeSq <= CliffGradient * CliffGradient) return;
+            if (slopeSq >= 1.10f * 1.10f)
+            {
+                cliff = true;
+                return;
+            }
             float slope = MathF.Sqrt(slopeSq);
             var uphill = grad / slope;
             var offset = uphill * (CliffLineReach / ChunkCellSize);
@@ -589,6 +594,8 @@ public partial class TerrainField : RefCounted
         var grad = GetGradient(pos);
         float slopeSq = grad.LengthSquared();
         if (slopeSq <= CliffGradient * CliffGradient) return false;
+        // True sheer chiseled cliff walls (> ~48°, slope > 1.10) are solid impassable collision volumes even when planar!
+        if (slopeSq >= 1.10f * 1.10f) return true;
         float slope = MathF.Sqrt(slopeSq);
         var uphill = grad / slope;
         float above = GetGradient(pos + uphill * CliffLineReach).Dot(uphill);

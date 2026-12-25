@@ -374,6 +374,12 @@ public sealed class TerrainFieldCs
         float invSlope = 1.0f / slope;
         ux = gx * invSlope;
         uy = gy * invSlope;
+        // True sheer planar chiseled cliff walls (> ~48°, slope >= 1.10) are solid impassable rock collision faces!
+        if (slopeSq >= 1.10f * 1.10f)
+        {
+            across = 0.0f;
+            return true;
+        }
         GetGradient(x + ux * CliffLineReach, y + uy * CliffLineReach, out float gax, out float gay);
         GetGradient(x - ux * CliffLineReach, y - uy * CliffLineReach, out float gbx, out float gby);
         float above = gax * ux + gay * uy;
