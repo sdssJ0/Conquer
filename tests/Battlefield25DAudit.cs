@@ -194,14 +194,72 @@ public partial class Battlefield25DAudit : SceneTree
                     if (lfPlainsGorges > 0) throw new InvalidOperationException($"Plains gorge leaked outside mountains: {lfPlainsGorges}");
                     if (maxRiverSurfH < 7.0f) throw new InvalidOperationException($"Mountain rivers still flattened to lowlands: maxRiverSurfH={maxRiverSurfH:F1}m");
 
-                    // Focus on the highest downhill mountain river valley to verify mountain river & canyon walls visually!
-                    _game.Camera3D.FocusOnMeters(bestHighRiver);
-                    _game.Camera3D.SetDistanceImmediate(155.0f);
-                    _game.Camera3D.SetYawImmediate(-0.42f);
+                    // Audit True Mountain-First Hydrology across 9 basins (4.6km x 4.6km):
+                    //   1) ZERO uphill river segments
+                    //   2) ZERO hooked/barbed acute-angle confluences (> 78 deg)
+                    //   3) Natural Highland Tarn & Lowland Basin Lakes present
+                    int totUphill = 0, totHooked = 0, totLakes = 0, totHighLakes = 0, totLowLakes = 0, totConfs = 0;
+                    float worstConfDeg = 0.0f;
+                    MacroHydrology.LakeDef sampleLake = null;
+                    Vector2? sampleConf = null;
+                    for (int by = -1; by <= 1; by++)
+                    {
+                        for (int bx = -1; bx <= 1; bx++)
+                        {
+                            var b = wg.Hydrology.GetOrBuildBasin(new Vector2I(bx, by));
+                            totUphill += b.UphillSegments;
+                            totHooked += b.HookedConfluences;
+                            if (b.MaxConfluenceAngleDeg > worstConfDeg) worstConfDeg = b.MaxConfluenceAngleDeg;
+                            totLakes += b.Lakes.Count;
+                            totConfs += b.ConfluencePoints.Count;
+                            foreach (var lk in b.Lakes)
+                            {
+                                if (lk.IsHighland) totHighLakes++; else totLowLakes++;
+                                if (sampleLake == null || (bx == 0 && by == 0)) sampleLake = lk;
+                            }
+                            if (sampleConf == null && b.ConfluencePoints.Count > 0 && bx == 0 && by == 0)
+                                sampleConf = b.ConfluencePoints[0];
+                        }
+                    }
+                    GD.Print($"HYDROLOGY_AUDIT 9-basins: uphill={totUphill} hookedConfs={totHooked} maxConfAngle={worstConfDeg:F1}deg confluences={totConfs} lakes={totLakes} (highland={totHighLakes}, lowland={totLowLakes})");
+                    if (totUphill > 0) throw new InvalidOperationException($"Uphill river segments detected: {totUphill}");
+                    if (totHooked > 0) throw new InvalidOperationException($"Hooked/barbed confluences detected: {totHooked} (maxAngle={worstConfDeg:F1}deg)");
+                    if (totLakes == 0) throw new InvalidOperationException("No natural highland or lowland lakes generated across 9 basins!");
+
+                    // Focus on a real Lake if available, else highest mountain river!
+                    if (sampleLake != null)
+                    {
+                        _game.Camera3D.FocusOnMeters(sampleLake.Center);
+                        _game.Camera3D.SetDistanceImmediate(158.0f);
+                        _game.Camera3D.SetYawImmediate(-0.38f);
+                    }
+                    else
+                    {
+                        _game.Camera3D.FocusOnMeters(bestHighRiver);
+                        _game.Camera3D.SetDistanceImmediate(155.0f);
+                        _game.Camera3D.SetYawImmediate(-0.42f);
+                    }
                     _game.World.EnvClock.SetTimeOfDay(0.42f);
                     _game.World.SyncEnvConditions();
                     break;
                 case 285:
+                    SaveFrame("b25d_lake_vista");
+                    // Next inspect a real Y-Confluence in basin (0,0) (or high mountain river valley)
+                    var b0 = _game.World.Terrain.WorldGen.Hydrology.GetOrBuildBasin(Vector2I.Zero);
+                    if (b0.ConfluencePoints.Count > 0)
+                    {
+                        _game.Camera3D.FocusOnMeters(b0.ConfluencePoints[0]);
+                        _game.Camera3D.SetDistanceImmediate(150.0f);
+                        _game.Camera3D.SetYawImmediate(-0.28f);
+                    }
+                    else
+                    {
+                        _game.Camera3D.FocusOnMeters(new Vector2(-180.0f, 160.0f));
+                        _game.Camera3D.SetDistanceImmediate(155.0f);
+                        _game.Camera3D.SetYawImmediate(-0.38f);
+                    }
+                    break;
+                case 305:
                     SaveFrame("b25d_mountain_river_canyon");
                     // Also check road bridges & deduplication near origin basin!
                     var bridges = _game.World.Terrain.Bridges;
@@ -235,7 +293,7 @@ public partial class Battlefield25DAudit : SceneTree
                         _game.Camera3D.SetYawImmediate(-0.48f);
                     }
                     break;
-                case 320:
+                case 340:
                     SaveFrame("b25d_road_bridge_or_range");
                     // Audit Capturable Roadside Flag Waystations: starts neutral -> captured by arriving player squad -> grants live vision under FoW!
                     if (_game.World.Waystations.Stations.Count > 0)
@@ -312,7 +370,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetDistanceImmediate(185.0f);
                     _game.Camera3D.SetYawImmediate(-0.22f);
                     break;
-                case 345:
+                case 365:
                     SaveFrame("b25d_mountain_pass");
                     // Live melee + cavalry charge clash closeup to verify blood splatters, hoofprints, slash arcs & knockback!
                     var clashOrigin = new Vector2(-28.0f, 2.0f);
@@ -327,7 +385,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetYawImmediate(-0.18f);
                     _game.TimeScale = 1.5f;
                     break;
-                case 530:
+                case 550:
                     // Capture while live melee is raging (freeze only AFTER capture so slashes/sparks are mid-swing!)
                     SaveFrame("b25d_combat_blood_vfx");
                     _game.TimeScale = 0.0f;

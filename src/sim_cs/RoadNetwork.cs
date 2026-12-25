@@ -378,6 +378,8 @@ public sealed partial class RoadNetwork
 
                 var roadSpan = exitPos - enterPos;
                 float crossSpan = roadSpan.Length();
+                // Never build a bridge across wide highland/lowland lakes!
+                if (maxHw > 13.5f || crossSpan > 36.0f) return;
                 var roadDir = crossSpan > 0.5f ? (roadSpan / crossSpan) : Vector2.Right;
 
                 Vector2 axis;

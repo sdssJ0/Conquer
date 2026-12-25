@@ -243,7 +243,10 @@ public partial class WorldGenCs : RefCounted
     private static double EvalUProfileDepth(double riverSdf, double riverHw, double channelDepth)
     {
         if (riverSdf >= 0.0) return 0.0;
-        double u = Math.Clamp(-riverSdf / Math.Max(riverHw, 1.2), 0.0, 1.0);
+        // Cap shoreline shelf width at 14m so wide lakes (hw 22..44m) have a crisp translucent beach shelf
+        // dropping cleanly into a deep azure impassable lake basin!
+        double shelfScale = Math.Clamp(riverHw, 1.2, 14.0);
+        double u = Math.Clamp(-riverSdf / shelfScale, 0.0, 1.0);
         return channelDepth * Smoothstep(0.0, 0.38, u);
     }
 
@@ -923,7 +926,7 @@ public partial class WorldGenCs : RefCounted
         if (flen > 0)
         {
             int candCnt = 0;
-            double margin = 112.0;
+            double margin = 132.0;
             for (int i = 0; i < flen; i += SegStride)
             {
                 if (wx < flatSegs[i + 13] - margin || wx > flatSegs[i + 14] + margin ||
@@ -956,13 +959,14 @@ public partial class WorldGenCs : RefCounted
                         riverDist = d;
                         bestQx = qx;
                         bestQy = qy;
-                        margin = Math.Min(Math.Max(minSdf + 28.0, 96.0), 112.0);
+                        margin = Math.Min(Math.Max(minSdf + hw + 28.0, 96.0), 132.0);
                     }
-                    if (d < 96.0)
+                    if (edgeD < 82.0)
                     {
-                        double vw = (1.0 - Smoothstep(68.0, 96.0, d)) * Math.Exp(-d * (1.0 / 18.0));
+                        double effD = Math.Max(0.0, edgeD + Math.Min(hw, 12.0));
+                        double vw = (1.0 - Smoothstep(68.0, 96.0, effD)) * Math.Exp(-effD * (1.0 / 18.0));
                         vExpSum += vw;
-                        valleyWidthSum += hw * vw;
+                        valleyWidthSum += Math.Min(hw, 14.0) * vw;
                         valleySurfaceSum += sh * vw;
                     }
                     if (edgeD < 38.0)
@@ -996,7 +1000,9 @@ public partial class WorldGenCs : RefCounted
                     double sSdf = st.CSdf[k];
                     double delta = Math.Max(0.0, sSdf - minSdf);
                     if (delta > 36.0) continue;
-                    if (delta < 2.2)
+                    // Wide smooth-min (10m) for multi-lobe organic lakes & lake-inflow mouths; crisp 2.2m for river bends
+                    double sminK = st.CHw[k] > 14.0 ? 10.0 : 2.2;
+                    if (delta < sminK)
                     {
                         double qdx = st.CQx[k] - bestQx;
                         double qdy = st.CQy[k] - bestQy;
@@ -1004,7 +1010,7 @@ public partial class WorldGenCs : RefCounted
                         if (qSepSq > 0.36)
                         {
                             double sepT = Smoothstep(0.6, 2.5, Math.Sqrt(qSepSq));
-                            mergedSdf = SMin(mergedSdf, sSdf, 2.2 * sepT);
+                            mergedSdf = SMin(mergedSdf, sSdf, sminK * sepT);
                         }
                     }
                     double w = Math.Exp(-delta * invBlendTemp);

@@ -1116,6 +1116,7 @@ public partial class BattlefieldView3D : Node3D
     {
         var terrain = world.Terrain;
         if (terrain == null) return false;
+        terrain.PumpAsyncPrewarm();
 
         float neededHalf = MathF.Min(235.0f, MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM);
         bool firstInit = terrain != _lastTerrainRef || float.IsNaN(_lastTerrainCenter.X);
@@ -1166,10 +1167,8 @@ public partial class BattlefieldView3D : Node3D
         int rows = cols;
         EnsureTerrainBuffers(cols);
 
-        // Ensure EVERY chunk overlapping the 3D mesh window is resident BEFORE vertex sampling:
-        // - During normal panning, TerrainLayer background workers already preloaded them (missing == 0 -> 0ms!).
-        // - On first load, fast camera drag, or minimap teleport, generate missing chunks in parallel across CPU cores
-        //   so mountains & minimap NEVER show vertical rectangular 3.2m trenches or grey unloaded holes!
+        // Keep initial load crisp synchronously, and during live camera panning stream any missing outer chunks
+        // asynchronously in the background (1-2 frame continuous macro-mountain fallback -> zero green trenches AND zero pan stutter!).
         if (terrain.FieldMode == TerrainField.Mode.InfiniteStream)
         {
             var loC = TerrainField.WorldToChunkCoord(new Vector2(baseGx * step, baseGz * step));
@@ -1183,8 +1182,15 @@ public partial class BattlefieldView3D : Node3D
                 }
             if (_missingTerrainChunks.Count > 0)
             {
-                terrain.PrewarmChunksParallel(_missingTerrainChunks);
-                _lastTerrainChunkVer = terrain.ChunkVersion;
+                if (firstInit)
+                {
+                    terrain.PrewarmChunksParallel(_missingTerrainChunks);
+                    _lastTerrainChunkVer = terrain.ChunkVersion;
+                }
+                else
+                {
+                    terrain.RequestAsyncPrewarm(_missingTerrainChunks);
+                }
             }
         }
 
