@@ -89,7 +89,7 @@ public partial class LightingProxy3D : Node2D
     private ShaderMaterial _boulderMat;
     private ShaderMaterial _shrubMat;
 
-    private MultiMeshInstance3D _soldierBatch;
+    private readonly MultiMeshInstance3D[] _soldierBatches = new MultiMeshInstance3D[4]; // 0=Infantry, 1=Archer, 2=Cavalry/Gen, 3=Spearman
     private readonly OmniLight3D[] _fireLights = new OmniLight3D[FireLightPoolSize];
 
     // Procedural architectural materials (Detail 2: masonry stone, terracotta tiles, timber, rubble)
@@ -408,30 +408,37 @@ public partial class LightingProxy3D : Node2D
             shrubMesh, MaxShrubProxies, useColors: true,
             visualLayers: LayerStructures, shadowLayers: LayerTerrain);
 
-        // Compact tabletop-proportioned soldier & cavalry ShadowsOnly capsules (tight by day, stretched at dusk!)
-        var soldierCapsule = new CapsuleMesh
+        // Shape-matched ShadowsOnly unit proxies (1:1 silhouette & world scale with 2D unit counters!):
+        //   0 = Infantry (0.86m circle cylinder), 1 = Archer (sharp forward triangle prism),
+        //   2 = Cavalry/General (1.45x0.69m stadium lozenge), 3 = Spearman (0.74m square box).
+        Mesh[] unitMeshes =
         {
-            Radius = 0.30f,
-            Height = 1.08f,
-            RadialSegments = 6,
-            Rings = 2,
-            Material = _matteWhiteMat,
+            new CylinderMesh { TopRadius = 0.43f, BottomRadius = 0.43f, Height = 0.78f, RadialSegments = 10, Material = _matteWhiteMat },
+            BuildArcherShadowMesh(_matteWhiteMat, 0.78f),
+            BuildCavalryShadowMesh(_matteWhiteMat, 1.06f),
+            new BoxMesh { Size = new Vector3(0.74f, 0.78f, 0.74f), Material = _matteWhiteMat },
         };
-        var soldierMm = new MultiMesh
+        int[] unitCaps = { MaxSoldierProxies, MaxSoldierProxies, MaxSoldierProxies / 2, MaxSoldierProxies };
+        string[] unitNames = { "SoldierShadow_Infantry", "SoldierShadow_Archer", "SoldierShadow_Cavalry", "SoldierShadow_Spearman" };
+        for (int u = 0; u < 4; u++)
         {
-            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            Mesh = soldierCapsule,
-            InstanceCount = MaxSoldierProxies,
-            VisibleInstanceCount = 0,
-        };
-        _soldierBatch = new MultiMeshInstance3D
-        {
-            Name = "SoldierProxies",
-            Multimesh = soldierMm,
-            Layers = LayerTerrain | LayerStructures,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
-        };
-        _terrainViewport.AddChild(_soldierBatch);
+            var mm = new MultiMesh
+            {
+                TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+                Mesh = unitMeshes[u],
+                InstanceCount = unitCaps[u],
+                VisibleInstanceCount = 0,
+            };
+            var batch = new MultiMeshInstance3D
+            {
+                Name = unitNames[u],
+                Multimesh = mm,
+                Layers = LayerTerrain | LayerStructures,
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
+            };
+            _terrainViewport.AddChild(batch);
+            _soldierBatches[u] = batch;
+        }
 
         for (int i = 0; i < FireLightPoolSize; i++)
         {
@@ -1523,43 +1530,52 @@ public partial class LightingProxy3D : Node2D
         bool fogOn = world.FogOfWarEnabled;
 
         var cull = new Rect2(cameraCenterM - viewHalfSizeM, viewHalfSizeM * 2.0f).Grow(18.0f);
-        var mm = _soldierBatch.Multimesh;
-        int count = 0;
+        Span<int> counts = stackalloc int[4];
         int slots = k.SoldierSlots;
 
-        for (int sid = 0; sid < slots && count < MaxSoldierProxies; sid++)
+        for (int sid = 0; sid < slots; sid++)
         {
             if (k.AliveArr[sid] == 0) continue;
-            if (fogOn && k.FactionArr[sid] != 0 && !k.VisualAt(sid).Clear) continue;
+            ref readonly var visual = ref k.VisualAt(sid);
+            if (fogOn && k.FactionArr[sid] != 0 && !visual.Clear) continue;
 
             float sx = k.PosXArr[sid];
             float sy = k.PosYArr[sid];
             if (sx < cull.Position.X || sx > cull.End.X || sy < cull.Position.Y || sy > cull.End.Y) continue;
 
+            int family = visual.IsGeneral ? 2 : k.SpriteFamily(k.UnitTypeIdArr[sid]);
+            if ((uint)family >= 4u) family = 0;
+            var mm = _soldierBatches[family].Multimesh;
+            int idx = counts[family];
+            if (idx >= mm.InstanceCount) continue;
+
             float baseY = terrain != null ? terrain.GetHeight(new Vector2(sx, sy)) : 0.0f;
             if (hasForts)
                 baseY = forts.SampleEffectiveHeightAndFlags(new Vector2(sx, sy), baseY, k.FactionArr[sid]);
 
-            bool mounted = k.IsUnitMounted(k.UnitTypeIdArr[sid]) || k.VisualAt(sid).IsGeneral;
+            byte rank = (uint)sid < (uint)k.RankArr.Length ? k.RankArr[sid] : (byte)0;
+            float rankScale = rank >= 2 ? 1.12f : (rank == 1 ? 1.06f : 1.0f);
+            float scale = visual.IsGeneral ? 1.28f : rankScale;
             float facing = k.FacingArr[sid];
-            Basis basis;
-            float lift;
-            if (mounted)
-            {
-                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(1.30f, 1.18f, 0.92f));
-                lift = 0.68f;
-            }
-            else
-            {
-                basis = Basis.FromScale(new Vector3(0.90f, 0.90f, 0.90f));
-                lift = 0.48f;
-            }
-            mm.SetInstanceTransform(count, new Transform3D(basis, new Vector3(sx, baseY + lift, sy)));
-            count++;
+
+            // Infantry (0) & Spearman (3) use centered Cylinder/Box (lift = halfH * scale);
+            // Archer (1) & Cavalry (2) extruded prisms sit with bottom at y=0 (lift = 0).
+            Basis basis = family == 0
+                ? Basis.FromScale(new Vector3(scale, scale, scale))
+                : new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(scale, scale, scale));
+            float lift = (family == 0 || family == 3) ? 0.39f * scale : 0.0f;
+
+            mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(sx, baseY + lift, sy)));
+            counts[family] = idx + 1;
         }
 
-        mm.VisibleInstanceCount = count;
-        ActiveSoldierProxies = count;
+        int total = 0;
+        for (int f = 0; f < 4; f++)
+        {
+            _soldierBatches[f].Multimesh.VisibleInstanceCount = counts[f];
+            total += counts[f];
+        }
+        ActiveSoldierProxies = total;
     }
 
     private void SyncFireLights(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM, float clockSec)
@@ -1724,16 +1740,92 @@ public partial class LightingProxy3D : Node2D
         }
     }
 
-    /// <summary>Organic 4-lobe miniature broadleaf crown (single draw call via MultiMesh).</summary>
+    /// <summary>Extruded 2D convex polygon prism (bottom y=0, top y=height) for exact 1:1 unit shadows.</summary>
+    private static ArrayMesh BuildExtrudedPolygonShadowMesh(Material mat, Vector2[] pts, float height)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(mat);
+
+        int n = pts.Length;
+        Vector2 centroid2 = Vector2.Zero;
+        for (int i = 0; i < n; i++) centroid2 += pts[i];
+        centroid2 /= n;
+        var centerRef = new Vector3(centroid2.X, height * 0.5f, centroid2.Y);
+        var topC = new Vector3(centroid2.X, height, centroid2.Y);
+        var botC = new Vector3(centroid2.X, 0.0f, centroid2.Y);
+
+        for (int i = 0; i < n; i++)
+        {
+            var p0 = pts[i];
+            var p1 = pts[(i + 1) % n];
+            var b0 = new Vector3(p0.X, 0.0f, p0.Y);
+            var b1 = new Vector3(p1.X, 0.0f, p1.Y);
+            var t0 = new Vector3(p0.X, height, p0.Y);
+            var t1 = new Vector3(p1.X, height, p1.Y);
+            AddOutwardTri(st, topC, t0, t1, centerRef, flatNormal: true);
+            AddOutwardTri(st, botC, b1, b0, centerRef, flatNormal: true);
+            AddOutwardTri(st, b0, b1, t1, centerRef, flatNormal: true);
+            AddOutwardTri(st, b0, t1, t0, centerRef, flatNormal: true);
+        }
+        return st.Commit();
+    }
+
+    /// <summary>Exact forward-pointing triangular prism matching SpriteRegistry.Archer (22px quad).</summary>
+    private static ArrayMesh BuildArcherShadowMesh(Material mat, float height)
+    {
+        Vector2[] tri =
+        {
+            new(0.60f, 0.0f),
+            new(-0.49f, -0.48f),
+            new(-0.49f, 0.48f),
+        };
+        return BuildExtrudedPolygonShadowMesh(mat, tri, height);
+    }
+
+    /// <summary>Exact elongated stadium/lozenge prism matching SpriteRegistry.Cavalry (27.6px quad).</summary>
+    private static ArrayMesh BuildCavalryShadowMesh(Material mat, float height)
+    {
+        const float halfSeg = 0.378f;
+        const float rad = 0.345f;
+        const int arcPts = 6;
+        var pts = new Vector2[arcPts * 2];
+        for (int i = 0; i < arcPts; i++)
+        {
+            float a = -MathF.PI * 0.5f + MathF.PI * i / (arcPts - 1);
+            pts[i] = new Vector2(halfSeg + MathF.Cos(a) * rad, MathF.Sin(a) * rad);
+        }
+        for (int i = 0; i < arcPts; i++)
+        {
+            float a = MathF.PI * 0.5f + MathF.PI * i / (arcPts - 1);
+            pts[arcPts + i] = new Vector2(-halfSeg + MathF.Cos(a) * rad, MathF.Sin(a) * rad);
+        }
+        return BuildExtrudedPolygonShadowMesh(mat, pts, height);
+    }
+
+    /// <summary>
+    /// Predominantly circular sculpted broadleaf canopy with 5 evenly distributed subtle foliage puffs
+    /// around 360° (organic miniature variety without elongated croissant/peanut distortion).
+    /// </summary>
     private static ArrayMesh BuildBroadleafCrownMesh(Material mat)
     {
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles);
         st.SetMaterial(mat);
-        AppendUVSphereLobe(st, new Vector3(0.0f, 0.15f, 0.0f), new Vector3(0.76f, 0.74f, 0.76f), 7, 4, 0.06f, 1);
-        AppendUVSphereLobe(st, new Vector3(0.45f, -0.06f, 0.28f), new Vector3(0.58f, 0.54f, 0.58f), 6, 4, 0.07f, 2);
-        AppendUVSphereLobe(st, new Vector3(-0.44f, 0.02f, -0.26f), new Vector3(0.55f, 0.52f, 0.55f), 6, 4, 0.07f, 3);
-        AppendUVSphereLobe(st, new Vector3(-0.10f, 0.48f, 0.22f), new Vector3(0.46f, 0.44f, 0.46f), 6, 3, 0.05f, 4);
+        // Round faceted main dome
+        AppendUVSphereLobe(st, new Vector3(0.0f, 0.14f, 0.0f), new Vector3(0.86f, 0.78f, 0.86f), 9, 5, 0.05f, 1);
+        // 5 compact foliage puffs evenly spaced around 360° -> keeps silhouette ~95% round with natural organic scallops
+        for (int i = 0; i < 5; i++)
+        {
+            float ang = i * (MathF.Tau / 5.0f) + 0.22f;
+            float rOff = 0.24f + (i % 2) * 0.04f;
+            float lobeR = 0.50f + (i % 3) * 0.03f;
+            float yOff = -0.04f + (i % 3) * 0.08f;
+            var c = new Vector3(MathF.Cos(ang) * rOff, yOff, MathF.Sin(ang) * rOff);
+            AppendUVSphereLobe(st, c, new Vector3(lobeR, lobeR * 0.90f, lobeR), 6, 4, 0.05f, 2 + i);
+        }
+        // Subtle rounded top accent puff
+        AppendUVSphereLobe(st, new Vector3(0.03f, 0.42f, -0.03f), new Vector3(0.48f, 0.36f, 0.48f), 7, 3, 0.04f, 9);
         return st.Commit();
     }
 
