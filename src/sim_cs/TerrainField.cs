@@ -171,6 +171,7 @@ public partial class TerrainField : RefCounted
     public int Width { get; set; } = DefaultWidth;
     public int Height { get; set; } = DefaultHeight;
     public bool IsFlat { get; set; } = true;
+    public bool RiverFrozen { get; set; }
 
     public float[] HeightGrid;
     public float[] WaterDepthGrid;
@@ -611,18 +612,25 @@ public partial class TerrainField : RefCounted
         return MathF.Abs(across) <= CliffLineHalfWidth;
     }
 
-    public bool IsDeepWater(Vector2 pos) => !IsFlat && GetWaterDepth(pos) > DeepWaterDepth;
+    public bool IsDeepWater(Vector2 pos) => !IsFlat && !RiverFrozen && GetWaterDepth(pos) > DeepWaterDepth;
     public bool IsShallowWater(Vector2 pos)
     {
         if (IsFlat) return false;
         float d = GetWaterDepth(pos);
-        return d > ShallowWaterMin && d <= DeepWaterDepth;
+        return d > ShallowWaterMin && (RiverFrozen || d <= DeepWaterDepth);
     }
-    public bool IsPassable(Vector2 pos) => IsFlat || !IsCliff(pos);
+    public bool IsPassable(Vector2 pos) => IsFlat || (!IsDeepWater(pos) && !IsCliff(pos));
 
     public Vector2 GetImpassableNormal(Vector2 pos)
     {
         if (IsFlat) return Vector2.Zero;
+        if (IsDeepWater(pos))
+        {
+            float dx = GetWaterDepth(pos + new Vector2(1.5f, 0.0f)) - GetWaterDepth(pos - new Vector2(1.5f, 0.0f));
+            float dy = GetWaterDepth(pos + new Vector2(0.0f, 1.5f)) - GetWaterDepth(pos - new Vector2(0.0f, 1.5f));
+            var outBank = new Vector2(-dx, -dy);
+            if (outBank.LengthSquared() > 0.0001f) return outBank.Normalized();
+        }
         var hGrad = GetGradient(pos);
         float gSq = hGrad.LengthSquared();
         if (gSq > 0.0001f)

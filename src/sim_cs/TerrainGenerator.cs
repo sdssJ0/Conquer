@@ -496,6 +496,219 @@ public static class TerrainGenerator
         return terrain;
     }
 
+    /// <summary>
+    /// Fixed Tactical Showcase Scenario: Mountain Pass Battle (群山关隘会战).
+    /// Towering 34-44m adaptive chiseled sandstone mountain walls on north &amp; south flanks,
+    /// a deep impassable alpine river with 2 strategic shallow fords, walkable archery overlook ridges,
+    /// and a stone valley fortress guarding the eastern pass.
+    /// </summary>
+    public static TerrainField GenerateMountainPassMap(int seedValue = 606)
+    {
+        var terrain = new TerrainField(new Vector2(-110.0f, -80.0f), 2.0f, 111, 81)
+        {
+            IsFlat = false,
+            HasFixedForest = true,
+        };
+
+        // Deep alpine stream winding N-S across the central valley throat
+        var centerline = new List<Vector2>();
+        var halfWidths = new List<float>();
+        for (float sy = -82.0f; sy <= 82.1f; sy += 2.0f)
+        {
+            float rx = -14.0f + MathF.Sin(sy * 0.045f + 0.4f) * 6.5f + MathF.Cos(sy * 0.022f) * 3.0f;
+            float hw = 5.4f + MathF.Sin(sy * 0.07f) * 0.55f;
+            centerline.Add(new Vector2(rx, sy));
+            halfWidths.Add(hw);
+        }
+        terrain.RiverCenterline = centerline.ToArray();
+        terrain.RiverHalfWidths = halfWidths.ToArray();
+
+        // Two tactical shallow fords (central highway ford + northern flanking ford)
+        foreach (float fy in new[] { -24.0f, 4.0f })
+        {
+            var info = SampleRiverAtY(terrain.RiverCenterline, terrain.RiverHalfWidths, fy);
+            terrain.Fords.Add(new TerrainField.FordDef
+            {
+                Center = info.Point,
+                HalfLength = 9.0f,
+                HalfWidth = info.HalfWidth,
+                Tangent = info.Tangent,
+                Normal = new Vector2(-info.Tangent.Y, info.Tangent.X),
+            });
+        }
+
+        // Underlying smooth mountain massif function (then passed through the EXACT adaptive 20.4m/10.2m chiseled lattice!)
+        static float RawPassHeight(Vector2 p)
+        {
+            // North & south monumental alpine mountain chains framing the central gorge
+            float valleyHalfW = 24.0f + 5.0f * MathF.Sin(p.X * 0.032f);
+            float absY = MathF.Abs(p.Y - 4.0f * MathF.Sin(p.X * 0.028f));
+            float flankRise = Mathf.SmoothStep(valleyHalfW, valleyHalfW + 46.0f, absY);
+            float massif = flankRise * (32.0f + 10.5f * MathF.Sin(p.X * 0.042f + (p.Y > 0 ? 1.1f : -0.7f)) * MathF.Cos(p.Y * 0.035f));
+
+            // Dramatic north & south flanking overlook spurs (16-24m) right beside the eastern pass fortress
+            float northSpur = 18.5f * MathF.Exp(-0.5f * MathF.Pow((p.X - 20.0f) / 22.0f, 2.0f) - 0.5f * MathF.Pow((p.Y + 40.0f) / 15.0f, 2.0f));
+            float southSpur = 19.5f * MathF.Exp(-0.5f * MathF.Pow((p.X - 24.0f) / 24.0f, 2.0f) - 0.5f * MathF.Pow((p.Y - 42.0f) / 15.0f, 2.0f));
+            // Western staging ridge behind player camp
+            float westShoulder = 14.0f * MathF.Exp(-0.5f * MathF.Pow((p.X + 74.0f) / 20.0f, 2.0f) - 0.5f * MathF.Pow((p.Y - 38.0f) / 16.0f, 2.0f));
+
+            float h = 2.6f + MathF.Max(massif, MathF.Max(northSpur, MathF.Max(southSpur, westShoulder)));
+
+            // Carve gentle walkable flanking ridge ramps so armies can climb onto the ~16m archery shelves
+            float nTrailD = MathF.Abs(p.Y + 30.0f + 6.0f * MathF.Sin((p.X + 20.0f) * 0.045f));
+            float nTrailMask = (1.0f - Mathf.SmoothStep(5.5f, 13.5f, nTrailD)) * Mathf.SmoothStep(-52.0f, -24.0f, p.X) * (1.0f - Mathf.SmoothStep(24.0f, 48.0f, p.X));
+            h = Mathf.Lerp(h, MathF.Min(h, 14.5f), nTrailMask * 0.72f);
+
+            float sTrailD = MathF.Abs(p.Y - 32.0f - 5.0f * MathF.Cos((p.X + 10.0f) * 0.045f));
+            float sTrailMask = (1.0f - Mathf.SmoothStep(5.5f, 13.5f, sTrailD)) * Mathf.SmoothStep(-48.0f, -18.0f, p.X) * (1.0f - Mathf.SmoothStep(28.0f, 52.0f, p.X));
+            h = Mathf.Lerp(h, MathF.Min(h, 15.5f), sTrailMask * 0.72f);
+
+            return h;
+        }
+
+        // Exact same 20.4m/10.2m adaptive chiseled facet lattice as WorldGenCs (seed = 303 matches shader default!)
+        const float stepX = 20.4f;
+        const float stepZ = 20.4f * 0.8660254037844386f;
+        const float jitter = 0.21f;
+        const int fSeed = 303;
+        static float FHash(int ix, int iz, int salt)
+        {
+            uint h = (uint)(ix * 374761393) ^ (uint)(iz * 668265263) ^ (uint)(salt * 1442695041);
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= h >> 16;
+            return (h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+        }
+        static Vector2 FLattice(int ix, int iz)
+        {
+            float shift = (iz & 1) != 0 ? (stepX * 0.5f) : 0.0f;
+            float jx = (FHash(ix, iz, fSeed ^ 101) - 0.5f) * (2.0f * jitter * stepX);
+            float jz = (FHash(ix, iz, fSeed ^ 211) - 0.5f) * (2.0f * jitter * stepZ);
+            return new Vector2(ix * stepX + shift + jx, iz * stepZ + jz);
+        }
+        static bool TryBary2(Vector2 p, Vector2 a, Vector2 b, Vector2 c, out float u, out float v, out float w)
+        {
+            Vector2 v0 = b - a, v1 = c - a, v2 = p - a;
+            float den = v0.X * v1.Y - v1.X * v0.Y;
+            if (MathF.Abs(den) < 1e-6f) { u = v = w = 0; return false; }
+            float inv = 1.0f / den;
+            v = (v2.X * v1.Y - v1.X * v2.Y) * inv;
+            w = (v0.X * v2.Y - v2.X * v0.Y) * inv;
+            u = 1.0f - v - w;
+            return u >= -1e-4f && v >= -1e-4f && w >= -1e-4f;
+        }
+        static float EvalAdaptiveFaceH(Vector2 p)
+        {
+            float smoothH = RawPassHeight(p);
+            if (smoothH <= 6.0f) return smoothH;
+            float chiselW = Mathf.SmoothStep(6.2f, 11.4f, smoothH);
+            int iz0 = (int)MathF.Floor(p.Y / stepZ);
+            int ix0 = (int)MathF.Floor(p.X / stepX);
+            for (int dz = -1; dz <= 1; dz++)
+            {
+                int r0 = iz0 + dz, r1 = r0 + 1;
+                bool odd = (r0 & 1) != 0;
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int c0 = ix0 + dx, c1 = c0 + 1;
+                    var a = FLattice(c0, r0); var b = FLattice(c1, r0);
+                    var c = FLattice(c0, r1); var e = FLattice(c1, r1);
+                    Vector2 tA = a, tB = b, tC = c;
+                    float u = 0, v = 0, w = 0;
+                    bool hit = false;
+                    if (!odd)
+                    {
+                        if (TryBary2(p, a, b, c, out u, out v, out w)) { tA = a; tB = b; tC = c; hit = true; }
+                        else if (TryBary2(p, b, e, c, out u, out v, out w)) { tA = b; tB = e; tC = c; hit = true; }
+                    }
+                    else
+                    {
+                        if (TryBary2(p, a, b, e, out u, out v, out w)) { tA = a; tB = b; tC = e; hit = true; }
+                        else if (TryBary2(p, a, e, c, out u, out v, out w)) { tA = a; tB = e; tC = c; hit = true; }
+                    }
+                    if (!hit) continue;
+                    float hA = RawPassHeight(tA), hB = RawPassHeight(tB), hC = RawPassHeight(tC);
+                    static float MidH(Vector2 p1, float hp1, Vector2 p2, float hp2)
+                    {
+                        float hLin = 0.5f * (hp1 + hp2);
+                        float hDet = RawPassHeight(0.5f * (p1 + p2));
+                        float dev = MathF.Abs(hDet - hLin);
+                        return dev <= 0.95f ? hLin : Mathf.Lerp(hLin, hDet, Mathf.SmoothStep(0.95f, 2.55f, dev));
+                    }
+                    float hMab = MidH(tA, hA, tB, hB);
+                    float hMbc = MidH(tB, hB, tC, hC);
+                    float hMca = MidH(tC, hC, tA, hA);
+                    float chH;
+                    if (u >= 0.5f) chH = (2 * u - 1) * hA + (2 * v) * hMab + (2 * w) * hMca;
+                    else if (v >= 0.5f) chH = (2 * u) * hMab + (2 * v - 1) * hB + (2 * w) * hMbc;
+                    else if (w >= 0.5f) chH = (2 * u) * hMca + (2 * v) * hMbc + (2 * w - 1) * hC;
+                    else chH = (1 - 2 * w) * hMab + (1 - 2 * u) * hMbc + (1 - 2 * v) * hMca;
+                    return Mathf.Lerp(smoothH, chH, chiselW);
+                }
+            }
+            return smoothH;
+        }
+
+        var fortCenter = new Vector2(56.0f, 0.0f);
+        var fortHalf = new Vector2(22.0f, 18.0f);
+        int gw = terrain.Width, gh = terrain.Height;
+        for (int gy = 0; gy < gh; gy++)
+        {
+            for (int gx = 0; gx < gw; gx++)
+            {
+                var p = terrain.GridToWorld(gx, gy);
+                int idx = gy * gw + gx;
+                var rSample = ClosestOnPolyline(terrain.RiverCenterline, terrain.RiverHalfWidths, p);
+
+                float elev = EvalAdaptiveFaceH(p);
+                // Smooth river valley cut
+                float riverClear = Mathf.SmoothStep(rSample.HalfWidth * 1.15f, rSample.HalfWidth * 3.8f, rSample.Dist);
+                elev = Mathf.Lerp(2.2f, elev, riverClear);
+
+                // Eastern stone pass fortress plateau (elevation 4.2m)
+                float fDist = SignedBoxDist(p, fortCenter, fortHalf);
+                float fBlend = 1.0f - Mathf.SmoothStep(0.0f, 12.0f, fDist);
+                elev = Mathf.Lerp(elev, 4.2f, fBlend);
+
+                terrain.HeightGrid[idx] = elev;
+
+                // Deep impassable river channel with 2 shallow tactical fords (<= 0.55m)
+                float bankOuter = rSample.HalfWidth * 1.20f;
+                if (rSample.Dist < bankOuter)
+                {
+                    float u = Math.Clamp(rSample.Dist / bankOuter, 0.0f, 1.0f);
+                    float baseDepth = 1.75f * MathF.Pow(1.0f - u * u, 1.30f);
+                    float fordBlend = 0.0f;
+                    foreach (var fd in terrain.Fords)
+                    {
+                        float along = MathF.Abs((p - fd.Center).Dot(fd.Tangent));
+                        if (along < fd.HalfLength + 4.0f)
+                            fordBlend = MathF.Max(fordBlend, 1.0f - Mathf.SmoothStep(fd.HalfLength - 2.0f, fd.HalfLength + 3.5f, along));
+                    }
+                    float fordDepth = 0.54f * MathF.Pow(1.0f - u * u, 0.85f);
+                    float finalDepth = Mathf.Lerp(baseDepth, MathF.Min(baseDepth, fordDepth), fordBlend);
+                    if (finalDepth < 0.01f) finalDepth = 0.0f;
+                    terrain.WaterDepthGrid[idx] = finalDepth;
+                    terrain.WaterFlowGrid[idx] = finalDepth > TerrainField.ShallowWaterMin
+                        ? rSample.Tangent * (0.75f * Math.Clamp(finalDepth / 0.55f, 0.35f, 1.15f))
+                        : Vector2.Zero;
+                }
+                else
+                {
+                    terrain.WaterDepthGrid[idx] = 0.0f;
+                    terrain.WaterFlowGrid[idx] = Vector2.Zero;
+                }
+
+                // Pine & ambush woods along the valley shoulders
+                float fN = 1.0f - Mathf.SmoothStep(7.0f, 16.0f, p.DistanceTo(new Vector2(-42.0f, -26.0f)));
+                float fS = 1.0f - Mathf.SmoothStep(7.0f, 16.0f, p.DistanceTo(new Vector2(6.0f, 25.0f)));
+                float fE = 1.0f - Mathf.SmoothStep(6.0f, 14.0f, p.DistanceTo(new Vector2(22.0f, -28.0f)));
+                float treeClear = rSample.Dist > rSample.HalfWidth + 3.5f && fDist > 8.0f ? 1.0f : 0.0f;
+                terrain.ForestGrid[idx] = Math.Clamp(MathF.Max(fN, MathF.Max(fS, fE)) * 0.92f * treeClear, 0.0f, 0.92f);
+            }
+        }
+        return terrain;
+    }
+
     private static (Vector2 Point, float HalfWidth, Vector2 Tangent) SampleRiverAtY(Vector2[] centerline, float[] halfWidths, float targetY)
     {
         int bestIdx = 0;

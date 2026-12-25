@@ -410,7 +410,8 @@ public sealed class TerrainFieldCs
     public bool IsPassable(float x, float y)
     {
         if (IsFlat) return true;
-        // Rivers are fordable everywhere; only the thin steepest-slope cliff line blocks passage.
+        // Deep rivers block passage unless frozen in winter -> armies must contest shallow fords & crossings!
+        if (!RiverFrozen && GetWaterDepth(x, y) > DeepWaterDepth) return false;
         return !IsCliffLine(x, y, CliffLineHalfWidth);
     }
 
@@ -461,6 +462,21 @@ public sealed class TerrainFieldCs
     public void GetImpassableNormal(float x, float y, out float nx, out float ny)
     {
         if (IsFlat) { nx = 0f; ny = 0f; return; }
+
+        // Push smoothly back toward shallow bank if touching an unfrozen deep river channel
+        if (!RiverFrozen && GetWaterDepth(x, y) > DeepWaterDepth)
+        {
+            float wDx = GetWaterDepth(x + 1.5f, y) - GetWaterDepth(x - 1.5f, y);
+            float wDy = GetWaterDepth(x, y + 1.5f) - GetWaterDepth(x, y - 1.5f);
+            float wSq = wDx * wDx + wDy * wDy;
+            if (wSq > 0.0001f)
+            {
+                float invW = -1.0f / MathF.Sqrt(wSq);
+                nx = wDx * invW;
+                ny = wDy * invW;
+                return;
+            }
+        }
 
         // On a thin cliff line, push strictly outward toward whichever side of the line (uphill vs downhill)
         // the point lies on (across > 0 is uphill, across <= 0 is downhill).

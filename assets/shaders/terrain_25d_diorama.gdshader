@@ -37,8 +37,8 @@ uniform vec3 water_season_tint = vec3(1.0, 1.0, 1.0);
 uniform float season_snow : hint_range(0.0, 1.0) = 0.0;
 uniform float water_time = 0.0;
 
-const float FACET_STEP_X = 7.8;
-const float FACET_STEP_Z = 7.8 * 0.8660254037844386;
+const float FACET_STEP_X = 20.4;
+const float FACET_STEP_Z = 20.4 * 0.8660254037844386;
 const float FACET_JITTER = 0.21;
 
 varying vec3 v_world_pos;
@@ -103,7 +103,17 @@ float _sample_window_h(vec2 wxz) {
 	return texture(window_height_tex, huv).r;
 }
 
-// Finds the exact WorldGenCs 7.8m rock triangle containing wxz and computes its exact 3D plane normal
+vec3 _tri_normal(vec3 p0, vec3 p1, vec3 p2) {
+	vec3 n = cross(p2 - p0, p1 - p0);
+	float nlen = length(n);
+	n = (nlen > 1e-5) ? (n / nlen) : vec3(0.0, 1.0, 0.0);
+	if (n.y < 0.0) n = -n;
+	return n;
+}
+
+// Finds the exact WorldGenCs adaptive 2-level rock facet containing wxz:
+// - Broad flanks with near-coplanar sub-facets automatically merge into giant ~20.4m monumental planes (zero faint internal seams!)
+// - Sharp ridges & cliff breaks subdivide cleanly into crisp ~10.2m sub-facets matching HeightGrid 1:1!
 bool _eval_true_rock_facet(vec2 wxz, out vec3 out_normal, out float out_min_bary, out float out_tone_rand) {
 	int iz0 = int(floor(wxz.y / FACET_STEP_Z));
 	int ix0 = int(floor(wxz.x / FACET_STEP_X));
@@ -141,15 +151,71 @@ bool _eval_true_rock_facet(vec2 wxz, out vec3 out_normal, out float out_min_bary
 			}
 
 			if (hit) {
-				vec3 pA = vec3(tA.x, _sample_window_h(tA), tA.y);
-				vec3 pB = vec3(tB.x, _sample_window_h(tB), tB.y);
-				vec3 pC = vec3(tC.x, _sample_window_h(tC), tC.y);
-				vec3 n = cross(pC - pA, pB - pA);
-				float nlen = length(n);
-				out_normal = (nlen > 1e-5) ? (n / nlen) : vec3(0.0, 1.0, 0.0);
-				if (out_normal.y < 0.0) out_normal = -out_normal;
-				out_min_bary = min(uvw.x, min(uvw.y, uvw.z));
-				out_tone_rand = _facet_hash01(c0 * 3 + tri_salt, r0 * 5 - tri_salt, facet_seed ^ 419);
+				float hA = _sample_window_h(tA);
+				float hB = _sample_window_h(tB);
+				float hC = _sample_window_h(tC);
+				vec3 pA = vec3(tA.x, hA, tA.y);
+				vec3 pB = vec3(tB.x, hB, tB.y);
+				vec3 pC = vec3(tC.x, hC, tC.y);
+				vec3 n_macro = _tri_normal(pA, pB, pC);
+
+				vec2 mAB = 0.5 * (tA + tB);
+				vec2 mBC = 0.5 * (tB + tC);
+				vec2 mCA = 0.5 * (tC + tA);
+				float hMab = _sample_window_h(mAB);
+				float hMbc = _sample_window_h(mBC);
+				float hMca = _sample_window_h(mCA);
+
+				float devAB = abs(hMab - 0.5 * (hA + hB));
+				float devBC = abs(hMbc - 0.5 * (hB + hC));
+				float devCA = abs(hMca - 0.5 * (hC + hA));
+				float max_dev = max(devAB, max(devBC, devCA));
+
+				// When midpoints stay on the macro plane (coplanar flank), keep 1 giant seamless ~20.4m rock face!
+				float sub_split = smoothstep(0.28, 0.92, max_dev);
+				float macro_min_bary = min(uvw.x, min(uvw.y, uvw.z));
+				float macro_rand = _facet_hash01(c0 * 3 + tri_salt, r0 * 5 - tri_salt, facet_seed ^ 419);
+
+				if (sub_split <= 0.01) {
+					out_normal = n_macro;
+					out_min_bary = macro_min_bary;
+					out_tone_rand = macro_rand;
+					return true;
+				}
+
+				vec3 pMab = vec3(mAB.x, hMab, mAB.y);
+				vec3 pMbc = vec3(mBC.x, hMbc, mBC.y);
+				vec3 pMca = vec3(mCA.x, hMca, mCA.y);
+
+				vec3 n_sub;
+				float sub_min_bary;
+				int sub_id;
+				if (uvw.x >= 0.5) {
+					n_sub = _tri_normal(pA, pMab, pMca);
+					sub_min_bary = min(2.0 * uvw.x - 1.0, min(2.0 * uvw.y, 2.0 * uvw.z));
+					sub_id = 1;
+				} else if (uvw.y >= 0.5) {
+					n_sub = _tri_normal(pMab, pB, pMbc);
+					sub_min_bary = min(2.0 * uvw.x, min(2.0 * uvw.y - 1.0, 2.0 * uvw.z));
+					sub_id = 2;
+				} else if (uvw.z >= 0.5) {
+					n_sub = _tri_normal(pMca, pMbc, pC);
+					sub_min_bary = min(2.0 * uvw.x, min(2.0 * uvw.y, 2.0 * uvw.z - 1.0));
+					sub_id = 3;
+				} else {
+					n_sub = _tri_normal(pMab, pMbc, pMca);
+					sub_min_bary = min(1.0 - 2.0 * uvw.z, min(1.0 - 2.0 * uvw.x, 1.0 - 2.0 * uvw.y));
+					sub_id = 4;
+				}
+
+				// Further merge individual sub-triangle back into macro plane if its normal matches macro within ~8°!
+				float ang_diff = 1.0 - dot(n_macro, n_sub);
+				float eff_split = sub_split * smoothstep(0.008, 0.030, ang_diff);
+				float sub_rand = _facet_hash01(c0 * 7 + sub_id * 13 + tri_salt, r0 * 11 - sub_id * 5, facet_seed ^ 733);
+
+				out_normal = normalize(mix(n_macro, n_sub, eff_split));
+				out_min_bary = mix(macro_min_bary, sub_min_bary, eff_split);
+				out_tone_rand = mix(macro_rand, sub_rand, eff_split);
 				return true;
 			}
 		}

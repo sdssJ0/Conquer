@@ -29,6 +29,8 @@ public partial class BattlefieldView3D : Node3D
     private const int MaxSoldierProxies = 10000;
     private const int MaxArrowProxies = 1024;
     private const int MaxMarkerProxies = 4096;
+    private const int MaxBloodDecals = 1024;
+    private const int MaxHoofDecals = 1536;
     private const int FireLightPoolSize = 12;
 
     public bool Active { get; private set; } = true;
@@ -76,6 +78,8 @@ public partial class BattlefieldView3D : Node3D
     private MultiMeshInstance3D _arrowBatch;
     private MultiMeshInstance3D _selectRingBatch;
     private MultiMeshInstance3D _previewDotBatch;
+    private MultiMeshInstance3D _bloodBatch;
+    private MultiMeshInstance3D _hoofBatch;
     private MeshInstance3D _overlayLinesMesh;
     private ImmediateMesh _overlayLinesIm;
     private StandardMaterial3D _overlayLinesMat;
@@ -167,6 +171,15 @@ public partial class BattlefieldView3D : Node3D
     private readonly List<(Vector3 Pos, Color Col, float Energy, float Range, float Priority)> _fireScratch = new(32);
     private readonly HashSet<int> _selectedSquadSet = new();
     private readonly HashSet<int> _selectedSoldierSet = new();
+
+    // Zero-GC 3D ground blood & hoofprint decal ring pools
+    private int _bloodCursor;
+    private int _bloodCount;
+    private int _hoofCursor;
+    private int _hoofCount;
+    private readonly Dictionary<int, (Vector2 LastPos, float TrailAccum, int StationaryCount)> _hoofTrackers = new();
+    private TerrainField _lastDecalTerrainRef;
+    private StandardMaterial3D _decalMat;
 
     private static readonly Color[] UnitColors = FactionDefs.BuildUnitColorPalette(
         RenderConstants.ColorMoraleShakenTint, RenderConstants.ColorMoraleRoutTint);
@@ -435,6 +448,19 @@ public partial class BattlefieldView3D : Node3D
         var dotMesh = BuildPreviewGhostMesh(_previewMat);
         _previewDotBatch = CreateBatch("PreviewDots25D", dotMesh, MaxMarkerProxies, true, castShadow: false);
 
+        _decalMat = new StandardMaterial3D
+        {
+            VertexColorUseAsAlbedo = true,
+            Roughness = 0.88f,
+            Metallic = 0.0f,
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+        };
+        var bloodDisc = new CylinderMesh { TopRadius = 0.50f, BottomRadius = 0.50f, Height = 0.02f, RadialSegments = 10, Rings = 1, Material = _decalMat };
+        _bloodBatch = CreateBatch("BloodDecals25D", bloodDisc, MaxBloodDecals, true, castShadow: false);
+        var hoofDisc = new CylinderMesh { TopRadius = 0.14f, BottomRadius = 0.14f, Height = 0.015f, RadialSegments = 6, Rings = 1, Material = _decalMat };
+        _hoofBatch = CreateBatch("HoofDecals25D", hoofDisc, MaxHoofDecals, true, castShadow: false);
+
         _overlayLinesIm = new ImmediateMesh();
         _overlayLinesMat = new StandardMaterial3D
         {
@@ -657,6 +683,7 @@ public partial class BattlefieldView3D : Node3D
         SyncRoadsides(world, terrainLayer);
         SyncTrees(world, forestCanopy);
         SyncSoldiers(world, interactionState, cameraCenterM, viewHalfSizeM);
+        SyncGroundDecals(world);
         SyncArrows(world, cameraCenterM, viewHalfSizeM, clockSec);
         SyncPreviewMarkers(world, interactionState, viewHalfSizeM);
         SyncFireLights(world, cameraCenterM, viewHalfSizeM, clockSec);
@@ -668,6 +695,143 @@ public partial class BattlefieldView3D : Node3D
     /// Maintains a world-anchored constant-resolution (0.75m/px, 384m x 384m) smooth road distance-field texture
     /// completely independent of camera zoom — eliminates road stair-stepping &amp; zoom deformation!
     /// </summary>
+    public void ClearDecals()
+    {
+        _bloodCursor = 0;
+        _bloodCount = 0;
+        _hoofCursor = 0;
+        _hoofCount = 0;
+        _hoofTrackers.Clear();
+        if (_bloodBatch?.Multimesh != null) _bloodBatch.Multimesh.VisibleInstanceCount = 0;
+        if (_hoofBatch?.Multimesh != null) _hoofBatch.Multimesh.VisibleInstanceCount = 0;
+    }
+
+    private static float DecalHash01(int a, int b, int c)
+    {
+        uint h = (uint)(a * 374761393) ^ (uint)(b * 668265263) ^ (uint)(c * 1442695041);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= h >> 16;
+        return (h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    }
+
+    public void AddBloodDecal(BattleWorld world, Vector2 posM, bool fatal)
+    {
+        if (!Active || _bloodBatch?.Multimesh == null || world?.Terrain == null) return;
+        var terrain = world.Terrain;
+        if (terrain != _lastDecalTerrainRef)
+        {
+            ClearDecals();
+            _lastDecalTerrainRef = terrain;
+        }
+        float h = terrain.GetHeight(posM);
+        if (world.Fortresses != null && !world.Fortresses.IsEmpty())
+            h = world.Fortresses.GetEffectiveHeight(posM, h);
+        float wd = terrain.GetWaterDepth(posM);
+        bool inWater = wd > TerrainField.ShallowWaterMin && !terrain.RiverFrozen;
+
+        var g = terrain.GetGradient(posM);
+        var up = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
+        float yaw = DecalHash01((int)(posM.X * 19.0f) + _bloodCursor, (int)(posM.Y * 23.0f), 911) * MathF.Tau;
+        var fwd = new Vector3(MathF.Cos(yaw), 0.0f, MathF.Sin(yaw));
+        var right = up.Cross(fwd);
+        if (right.LengthSquared() < 0.001f) right = Vector3.Right;
+        else right = right.Normalized();
+        fwd = right.Cross(up).Normalized();
+
+        float rBase = fatal
+            ? (0.78f + DecalHash01(_bloodCursor, 3, 41) * 0.56f)
+            : (0.32f + DecalHash01(_bloodCursor, 7, 41) * 0.24f);
+        if (inWater) rBase *= 1.35f;
+        float elong = 0.82f + DecalHash01(_bloodCursor, 11, 41) * 0.42f;
+        var basis = new Basis(right * (rBase * elong), up, fwd * rBase);
+        float y = inWater ? (terrain.GetWaterSurfaceHeight(posM) - 0.54f) : (h + 0.042f);
+
+        var col = inWater
+            ? new Color(0.58f, 0.12f, 0.12f, fatal ? 0.36f : 0.22f)
+            : (fatal ? new Color(0.38f, 0.05f, 0.05f, 0.78f) : new Color(0.46f, 0.08f, 0.07f, 0.56f));
+
+        int slot = _bloodCursor;
+        _bloodCursor = (_bloodCursor + 1) % MaxBloodDecals;
+        _bloodCount = Math.Min(MaxBloodDecals, _bloodCount + 1);
+        var mm = _bloodBatch.Multimesh;
+        mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(posM.X, y, posM.Y)));
+        mm.SetInstanceColor(slot, col);
+        mm.VisibleInstanceCount = _bloodCount;
+    }
+
+    private void SyncGroundDecals(BattleWorld world)
+    {
+        var terrain = world.Terrain;
+        if (terrain == null || _hoofBatch?.Multimesh == null) return;
+        if (terrain != _lastDecalTerrainRef)
+        {
+            ClearDecals();
+            _lastDecalTerrainRef = terrain;
+        }
+        var k = world.Kernel;
+        var mm = _hoofBatch.Multimesh;
+        bool hasForts = world.Fortresses != null && !world.Fortresses.IsEmpty();
+
+        foreach (var sq in world.Squads)
+        {
+            if (!sq.SimActive || sq.IdleSleep || sq.SoldierIds.Count == 0) continue;
+            bool isCav = sq.UnitType == UnitDefs.Cavalry;
+            int stride = isCav ? 2 : 6;
+            for (int si = 0; si < sq.SoldierIds.Count; si += stride)
+            {
+                int sid = sq.SoldierIds[si];
+                if (k.AliveArr[sid] == 0) continue;
+                float vx = k.VelXArr[sid], vy = k.VelYArr[sid];
+                if (vx * vx + vy * vy < 0.65f) continue;
+
+                var pos = new Vector2(k.PosXArr[sid], k.PosYArr[sid]);
+                if (terrain.GetWaterDepth(pos) > TerrainField.ShallowWaterMin && !terrain.RiverFrozen) continue;
+                if (hasForts && world.Fortresses.IsOnWallTop(pos)) continue;
+
+                float minStep = isCav ? 2.1f : 3.4f;
+                if (_hoofTrackers.TryGetValue(sid, out var tr))
+                {
+                    float moved = pos.DistanceTo(tr.LastPos);
+                    if (moved < minStep) continue;
+                    // Cap overlapping footprints when circling in place so trails stay clean without clutter!
+                    bool circling = tr.TrailAccum > 30.0f && pos.DistanceSquaredTo(sq.AnchorPos) < 16.0f;
+                    int statCount = circling ? tr.StationaryCount + 1 : 0;
+                    if (statCount > 6) continue;
+                    _hoofTrackers[sid] = (pos, MathF.Min(tr.TrailAccum + moved, 60.0f), statCount);
+                }
+                else
+                {
+                    _hoofTrackers[sid] = (pos, 0.0f, 0);
+                }
+
+                float h = terrain.GetHeight(pos);
+                var g = terrain.GetGradient(pos);
+                var up = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
+                float ang = MathF.Atan2(vy, vx);
+                var fwd = new Vector3(MathF.Cos(ang), 0.0f, MathF.Sin(ang));
+                var right = up.Cross(fwd);
+                if (right.LengthSquared() < 0.001f) right = Vector3.Right;
+                else right = right.Normalized();
+                fwd = right.Cross(up).Normalized();
+
+                // Pair of distinct hoofprints for cavalry, light single boot print for infantry
+                float sx = isCav ? 1.05f : 0.80f;
+                float sz = isCav ? 1.55f : 1.15f;
+                var basis = new Basis(right * sx, up, fwd * sz);
+                var col = _currentSeasonSnow > 0.35f
+                    ? new Color(0.54f, 0.58f, 0.64f, 0.42f)
+                    : new Color(0.24f, 0.19f, 0.12f, isCav ? 0.38f : 0.24f);
+
+                int slot = _hoofCursor;
+                _hoofCursor = (_hoofCursor + 1) % MaxHoofDecals;
+                _hoofCount = Math.Min(MaxHoofDecals, _hoofCount + 1);
+                mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(pos.X, h + 0.032f, pos.Y)));
+                mm.SetInstanceColor(slot, col);
+            }
+        }
+        mm.VisibleInstanceCount = _hoofCount;
+    }
+
     private void SyncRoadMaskTexture(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM)
     {
         var terrain = world.Terrain;
@@ -828,7 +992,7 @@ public partial class BattlefieldView3D : Node3D
                         bedCarve = 1.38f + waterDepth * 1.15f;
                     else if (riverGeo.X < 2.6f)
                         bedCarve = (1.0f - SmoothStep(0.0f, 2.6f, riverGeo.X)) * 1.32f;
-                    surfY = -1.10f;
+                    surfY = h - 1.10f;
                 }
                 else
                 {

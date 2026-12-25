@@ -21,6 +21,7 @@ public partial class MenuOverlay : CanvasLayer
     private static readonly (int Id, string Title, string Desc)[] MapOptions =
     {
         (0, "无限城池战役", "侦察敌城、夺取据点，利用营地与城池补充兵力"),
+        (8, "群山关隘会战（固定图）", "切削群山 + 深水浅滩争夺 + 高地俯射与守军夺高反击"),
         (6, "教学关卡一 · 绝谷伏击", "探村庄情报 → 分兵南北崖顶 → 诱悍勇敌将入峡谷交叉火力"),
         (7, "教学关卡二 · 调虎离山", "林中藏兵 + 轻骑城下诱敌出城 → 趁虚破门夺城"),
         (5, "无限野战演练", "无城池 · 右上角免费补兵，测试四种兵种"),

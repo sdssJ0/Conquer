@@ -36,11 +36,13 @@ public partial class WorldGenCs : RefCounted
     public const double LandformMinOrigin = 220.0;
     public const double HighlandTopM = 21.0;
 
-    // World-locked chiseled rock facet lattice (true underlying geometry for mountains -> collision == visual)
-    private const double FacetStepX = 7.8;
-    private const double FacetStepZ = 7.8 * 0.8660254037844386;
+    // World-locked 2-level adaptive chiseled rock facet lattice (true underlying geometry -> collision == visual 1:1):
+    // Broad flanks with similar slope/direction automatically merge into monumental ~20.4m rock faces;
+    // sharp ridges, cliff lips & steep bends subdivide seamlessly into crisp ~10.2m sub-facets with zero cracks!
+    private const double FacetStepX = 20.4;
+    private const double FacetStepZ = 20.4 * 0.8660254037844386;
     private const double FacetJitterFrac = 0.21;
-    private const int FacetCacheSize = 256;
+    private const int FacetCacheSize = 512;
     private int _facetEpoch = 1;
 
     private int _seed = 303;
@@ -400,8 +402,8 @@ public partial class WorldGenCs : RefCounted
     {
         double spawnDistSq = wx * wx + wy * wy;
         double spawnBasin = 1.0;
-        if (spawnDistSq < 215.0 * 215.0)
-            spawnBasin = Smoothstep(95.0, 210.0, Math.Sqrt(spawnDistSq));
+        if (spawnDistSq < 152.0 * 152.0)
+            spawnBasin = Smoothstep(72.0, 148.0, Math.Sqrt(spawnDistSq));
 
         double regN = st.RegionNoise.GetNoise2D((float)wx, (float)wy);
         double passN = st.PassNoise.GetNoise2D((float)wx, (float)wy);
@@ -668,11 +670,12 @@ public partial class WorldGenCs : RefCounted
         return u >= -1e-4 && v >= -1e-4 && w >= -1e-4;
     }
 
-    private double EvalChiselVertexHeight(WorkerState st, int ix, int iz, double vx, double vz, LandformSiteData[] sites)
+    // Keyed on doubled lattice coords: macro vertices use (2*ix, 2*iz), edge midpoints use (ixA+ixB, izA+izB)
+    private double EvalChiselVertexHeight(WorkerState st, int keyX, int keyZ, double vx, double vz, LandformSiteData[] sites)
     {
-        int slot = ((ix * 73856093) ^ (iz * 19349663)) & (FacetCacheSize - 1);
+        int slot = ((keyX * 73856093) ^ (keyZ * 19349663)) & (FacetCacheSize - 1);
         int stamp = st.FacetCacheStamp;
-        if (stamp != 0 && st.FacetStamp[slot] == stamp && st.FacetKeyX[slot] == ix && st.FacetKeyZ[slot] == iz)
+        if (stamp != 0 && st.FacetStamp[slot] == stamp && st.FacetKeyX[slot] == keyX && st.FacetKeyZ[slot] == keyZ)
             return st.FacetValH[slot];
 
         double rawH = SampleUpland(st, vx, vz, sites);
@@ -680,29 +683,88 @@ public partial class WorldGenCs : RefCounted
         if (rawH > 6.0)
         {
             double rockW = Smoothstep(6.0, 11.2, rawH);
-            // Tilted warped geological rock ledges + crisp crag planes (replaces concentric contour rings)
-            double warp = Math.Sin(vx * 0.038 + vz * 0.025) * 1.35 + Math.Cos(vx * 0.022 - vz * 0.044) * 0.95;
-            double tilt = vx * 0.034 - vz * 0.022;
-            const double strataStep = 4.6;
+            // Grand geological strata shelves + subtle crag breaks (replaces concentric contour rings)
+            double warp = Math.Sin(vx * 0.032 + vz * 0.021) * 1.65 + Math.Cos(vx * 0.019 - vz * 0.037) * 1.15;
+            double tilt = vx * 0.030 - vz * 0.020;
+            const double strataStep = 6.2;
             double phase = (rawH + tilt + warp) / strataStep;
             double floorP = Math.Floor(phase);
             double fracP = phase - floorP;
-            double bench = Smoothstep(0.16, 0.84, fracP);
+            double bench = Smoothstep(0.18, 0.82, fracP);
             bench = bench * bench * (0.35 + 0.65 * bench);
             double tieredH = (floorP + bench) * strataStep - tilt - warp;
-            double cragOffset = (FacetHash01(ix, iz, _seed ^ 307) - 0.5) * 0.85;
-            double delta = Math.Clamp((tieredH - rawH) + cragOffset, -0.95, 1.05);
+            double cragOffset = (FacetHash01(keyX, keyZ, _seed ^ 307) - 0.5) * 0.72;
+            double delta = Math.Clamp((tieredH - rawH) + cragOffset, -1.15, 1.25);
             outH = rawH + delta * rockW;
         }
 
         if (stamp != 0)
         {
             st.FacetStamp[slot] = stamp;
-            st.FacetKeyX[slot] = ix;
-            st.FacetKeyZ[slot] = iz;
+            st.FacetKeyX[slot] = keyX;
+            st.FacetKeyZ[slot] = keyZ;
             st.FacetValH[slot] = outH;
         }
         return outH;
+    }
+
+    // Shared edge midpoint height: when sub-facets have similar direction (|hDetail - hLinear| <= 0.95m),
+    // snaps cleanly onto the macro plane so all 4 sub-triangles merge into ONE giant ~20.4m rock face!
+    // Where ridges/cliffs bend sharply (deviation > 0.95m), subdivides cleanly into crisp ~10.2m sub-facets with zero cracks!
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private double EvalAdaptiveEdgeMidHeight(
+        WorkerState st,
+        int ixP, int izP, double px, double pz, double hP,
+        int ixQ, int izQ, double qx, double qz, double hQ,
+        LandformSiteData[] sites)
+    {
+        double hLinear = 0.5 * (hP + hQ);
+        double mx = 0.5 * (px + qx);
+        double mz = 0.5 * (pz + qz);
+        double hDetail = EvalChiselVertexHeight(st, ixP + ixQ, izP + izQ, mx, mz, sites);
+        double dev = Math.Abs(hDetail - hLinear);
+        if (dev <= 0.95) return hLinear;
+        double splitW = Smoothstep(0.95, 2.55, dev);
+        return Lerp(hLinear, hDetail, splitW);
+    }
+
+    private double EvalAdaptiveTriHeight(
+        WorkerState st,
+        double u, double v, double w,
+        int ixA, int izA, double ax, double az,
+        int ixB, int izB, double bx, double bz,
+        int ixC, int izC, double cx, double cz,
+        LandformSiteData[] sites)
+    {
+        double hA = EvalChiselVertexHeight(st, ixA * 2, izA * 2, ax, az, sites);
+        double hB = EvalChiselVertexHeight(st, ixB * 2, izB * 2, bx, bz, sites);
+        double hC = EvalChiselVertexHeight(st, ixC * 2, izC * 2, cx, cz, sites);
+
+        double hMab = EvalAdaptiveEdgeMidHeight(st, ixA, izA, ax, az, hA, ixB, izB, bx, bz, hB, sites);
+        double hMbc = EvalAdaptiveEdgeMidHeight(st, ixB, izB, bx, bz, hB, ixC, izC, cx, cz, hC, sites);
+        double hMca = EvalAdaptiveEdgeMidHeight(st, ixC, izC, cx, cz, hC, ixA, izA, ax, az, hA, sites);
+
+        // Exact 1-to-4 midpoint sub-triangle barycentric evaluation (zero T-junctions, 100% C0 continuous!)
+        if (u >= 0.5)
+        {
+            double su = 2.0 * u - 1.0, sv = 2.0 * v, sw = 2.0 * w;
+            return su * hA + sv * hMab + sw * hMca;
+        }
+        if (v >= 0.5)
+        {
+            double su = 2.0 * u, sv = 2.0 * v - 1.0, sw = 2.0 * w;
+            return su * hMab + sv * hB + sw * hMbc;
+        }
+        if (w >= 0.5)
+        {
+            double su = 2.0 * u, sv = 2.0 * v, sw = 2.0 * w - 1.0;
+            return su * hMca + sv * hMbc + sw * hC;
+        }
+        // Center sub-triangle (Mab, Mbc, Mca)
+        double cu = 1.0 - 2.0 * w;
+        double cv = 1.0 - 2.0 * u;
+        double cw = 1.0 - 2.0 * v;
+        return cu * hMab + cv * hMbc + cw * hMca;
     }
 
     private double SampleChiseledUpland(WorkerState st, double wx, double wz, LandformSiteData[] sites)
@@ -734,38 +796,30 @@ public partial class WorldGenCs : RefCounted
                 {
                     if (TryBarycentric(wx, wz, ax, az, bx, bz, cx, cz, out double u, out double v, out double w))
                     {
-                        double hA = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
-                        double hB = EvalChiselVertexHeight(st, c1, r0, bx, bz, sites);
-                        double hC = EvalChiselVertexHeight(st, c0, r1, cx, cz, sites);
+                        double h = EvalAdaptiveTriHeight(st, u, v, w, c0, r0, ax, az, c1, r0, bx, bz, c0, r1, cx, cz, sites);
                         st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
-                        return u * hA + v * hB + w * hC;
+                        return h;
                     }
                     if (TryBarycentric(wx, wz, bx, bz, ex, ez, cx, cz, out u, out v, out w))
                     {
-                        double hB = EvalChiselVertexHeight(st, c1, r0, bx, bz, sites);
-                        double hE = EvalChiselVertexHeight(st, c1, r1, ex, ez, sites);
-                        double hC = EvalChiselVertexHeight(st, c0, r1, cx, cz, sites);
+                        double h = EvalAdaptiveTriHeight(st, u, v, w, c1, r0, bx, bz, c1, r1, ex, ez, c0, r1, cx, cz, sites);
                         st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
-                        return u * hB + v * hE + w * hC;
+                        return h;
                     }
                 }
                 else
                 {
                     if (TryBarycentric(wx, wz, ax, az, bx, bz, ex, ez, out double u, out double v, out double w))
                     {
-                        double hA = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
-                        double hB = EvalChiselVertexHeight(st, c1, r0, bx, bz, sites);
-                        double hE = EvalChiselVertexHeight(st, c1, r1, ex, ez, sites);
+                        double h = EvalAdaptiveTriHeight(st, u, v, w, c0, r0, ax, az, c1, r0, bx, bz, c1, r1, ex, ez, sites);
                         st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
-                        return u * hA + v * hB + w * hE;
+                        return h;
                     }
                     if (TryBarycentric(wx, wz, ax, az, ex, ez, cx, cz, out u, out v, out w))
                     {
-                        double hA = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
-                        double hE = EvalChiselVertexHeight(st, c1, r1, ex, ez, sites);
-                        double hC = EvalChiselVertexHeight(st, c0, r1, cx, cz, sites);
+                        double h = EvalAdaptiveTriHeight(st, u, v, w, c0, r0, ax, az, c1, r1, ex, ez, c0, r1, cx, cz, sites);
                         st.ProfileX = savedPX; st.ProfileY = savedPY; st.ProfileZ = savedPZ;
-                        return u * hA + v * hE + w * hC;
+                        return h;
                     }
                 }
 
@@ -774,7 +828,7 @@ public partial class WorldGenCs : RefCounted
                 if (dA < bestErr)
                 {
                     bestErr = dA;
-                    bestH = EvalChiselVertexHeight(st, c0, r0, ax, az, sites);
+                    bestH = EvalChiselVertexHeight(st, c0 * 2, r0 * 2, ax, az, sites);
                 }
             }
         }

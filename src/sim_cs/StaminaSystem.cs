@@ -234,7 +234,11 @@ public static class StaminaSystem
                                 float invSpd = 1.0f / MathF.Sqrt(spdSq);
                                 float slopeDot = (vx * invSpd) * gx + (vy * invSpd) * gy;
                                 if (slopeDot > 0.14f)
-                                    delta -= MathF.Min(3.5f, (slopeDot - 0.10f) * 5.2f);
+                                {
+                                    float steepExtra = slopeDot > 0.30f ? (slopeDot - 0.30f) * (isMounted ? 8.0f : 5.2f) : 0.0f;
+                                    float climbDrain = (slopeDot - 0.10f) * (isMounted ? 8.8f : 6.2f) + steepExtra;
+                                    delta -= MathF.Min(isMounted ? 7.6f : 5.4f, climbDrain);
+                                }
                                 if (snowOffroad && (!terrain.IsInfiniteStream || terrain.RoadSpeed(px, py) <= 1.01f))
                                     delta -= SnowOffroadDrain;
                             }

@@ -43,6 +43,7 @@ public partial class Main : Node2D
         FieldPractice = 5,
         CanyonAmbush = 6,
         LureSiege = 7,
+        MountainPass = 8,
     }
 
     [Export] public bool InkWaterEnabled { get; set; } = true;
@@ -50,6 +51,7 @@ public partial class Main : Node2D
     public BattleWorld World { get; private set; }
     public BattlefieldView BattlefieldView { get; private set; }
     public BattlefieldView3D BattlefieldView3D { get; private set; }
+    public TacticalOverlay3D TacticalOverlay3D { get; private set; }
     public CameraController Camera { get; private set; }
     public CameraController3D Camera3D { get; private set; }
     public bool Is25DMode { get; private set; } = true;
@@ -105,6 +107,9 @@ public partial class Main : Node2D
         BattlefieldView3D = new BattlefieldView3D { Name = "BattlefieldView3D" };
         AddChild(BattlefieldView3D);
 
+        TacticalOverlay3D = new TacticalOverlay3D { Name = "TacticalOverlay3D" };
+        AddChild(TacticalOverlay3D);
+
         CommandController = new CommandController
         {
             Name = "CommandController",
@@ -155,6 +160,7 @@ public partial class Main : Node2D
         World.Generals.PlayerAvatarFallen += OnPlayerAvatarFallen;
         World.Generals.WarcryTriggered += pos => AudioEngine?.PlayWorld(BattleAudioEngine.SfxKind.WarcryHorn, pos, 180.0f, 0.0f, 0.03f);
         World.ImpactVfxRequested += (_, targetSid, flags) => AudioEngine?.OnCombatImpact(World, targetSid, flags);
+        World.BleedVfxRequested += (_, _, posM, fatal) => BattlefieldView3D?.AddBloodDecal(World, posM, fatal);
         World.ArrowEnvironmentEvent += (fromM, toM, _, _) => AudioEngine?.OnArrowEvent(fromM, toM);
         World.Fortresses.GateToggled += (pos, opened) => AudioEngine?.PlayGateToggle(pos, opened);
         World.Couriers.CourierAlertFired += (_, _) => AudioEngine?.PlayUi(BattleAudioEngine.SfxKind.CourierAlert, -5.0f, 0.04f);
@@ -231,6 +237,8 @@ public partial class Main : Node2D
         }
         if (BattlefieldView3D != null)
             BattlefieldView3D.SetActive(enabled);
+        if (TacticalOverlay3D != null)
+            TacticalOverlay3D.SetActive(enabled);
         if (BattlefieldView != null)
         {
             BattlefieldView.Visible = !enabled;
@@ -359,11 +367,14 @@ public partial class Main : Node2D
             case MapMode.LureSiege:
                 World.SetupLureSiegeScenario(DemoSeed);
                 break;
+            case MapMode.MountainPass:
+                World.SetupMountainPassScenario(DemoSeed);
+                break;
             default:
                 World.SetupDemoBattle(DemoSeed);
                 break;
         }
-        bool scenarioFog = CurrentMapMode is (int)MapMode.CanyonAmbush or (int)MapMode.LureSiege;
+        bool scenarioFog = CurrentMapMode is (int)MapMode.CanyonAmbush or (int)MapMode.LureSiege or (int)MapMode.MountainPass;
         World.FogOfWarEnabled = DefaultFogOfWar && !menuPreview && (World.IsInfiniteWorld || scenarioFog);
         World.RefreshVision();
         Hud?.SetTestReinforceVisible(CurrentMapMode == (int)MapMode.FieldPractice);
@@ -441,6 +452,7 @@ public partial class Main : Node2D
                 BattlefieldView3D.SyncAtmosphere(World.EnvClock.SampleVisualState(), (WorldClock.Weather)World.EnvClock.WeatherState, World.EnvClock.TimeOfDay);
             }
             BattlefieldView3D.Sync(World, BattlefieldView.TerrainLayer, BattlefieldView.ForestCanopy, BattlefieldView.FogOfWarLayer, ist, camCenterM, viewHalfM, renderSimTime);
+            TacticalOverlay3D?.Sync(World, Camera3D, ist, renderSimTime);
         }
         float rMs = BattlefieldView.LastRenderSyncMs;
         _avgRenderSyncMs = _avgRenderSyncMs <= 0.0f ? rMs : Mathf.Lerp(_avgRenderSyncMs, rMs, 0.15f);
@@ -826,6 +838,7 @@ public partial class Main : Node2D
         _peak2sMs = 0.0f;
         _frameSamples.Clear();
         LoadCurrentMap();
+        BattlefieldView3D?.ClearDecals();
         CommandController.ClearSelection();
         CommandController.Mode = CommandController.SelectionMode.Squad;
         if (CurrentMapMode == (int)MapMode.SandboxLab) CommandController.ActionSelectAllPlayerSquads();

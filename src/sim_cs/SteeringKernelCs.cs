@@ -47,6 +47,7 @@ public sealed class SteeringKernelCs
         public byte UseFlowMarch;
         public byte RallyMarch;
         public byte HasLongGoal;
+        public byte OnRoad;
         public int SiegeTargetWallId;
         public int AttackTarget; // -1 free fire, -2 no local contact, -3 hold position
         public float AnchorX, AnchorY, AnchorFacing;
@@ -359,8 +360,9 @@ public sealed class SteeringKernelCs
 
                     if (useEnv)
                     {
+                        bool bothOnWall = hasFortresses && fortresses.IsOnWallTop(origX, origY) && fortresses.IsOnWallTop(slotX, slotY);
                         bool needFortRetract = false;
-                        if (hasFortresses && (fortresses.IsNearAnyFortress(slotX, slotY) || fortresses.IsNearAnyFortress(origX, origY)))
+                        if (!bothOnWall && hasFortresses && (fortresses.IsNearAnyFortress(slotX, slotY) || fortresses.IsNearAnyFortress(origX, origY)))
                         {
                             if (hasNav && navGrid.IsPointInsideWindow(slotX, slotY, 2.0f) && navGrid.IsPointInsideWindow(origX, origY, 2.0f))
                             {
@@ -379,9 +381,10 @@ public sealed class SteeringKernelCs
                             }
                         }
 
-                        bool slotBad = (useTerrain && !terrain.IsPassable(slotX, slotY))
-                                       || (hasFortresses && !fortresses.IsOnWallTop(slotX, slotY) && fortresses.IsBlockedByClosedGate(slotX, slotY, faction[i]));
-                        if (!slotBad && useTerrain)
+                        bool slotBad = !bothOnWall && (
+                                       (useTerrain && !terrain.IsPassable(slotX, slotY))
+                                       || (hasFortresses && !fortresses.IsOnWallTop(slotX, slotY) && fortresses.IsBlockedByClosedGate(slotX, slotY, faction[i])));
+                        if (!slotBad && !bothOnWall && useTerrain)
                             slotBad = !terrain.IsGroundSegmentPassable(origX, origY, slotX, slotY, false);
                         if (!slotBad && needFortRetract)
                             slotBad = !navGrid.IsDirectLineClear(origX, origY, slotX, slotY, hasFortresses, terrain, fortresses);
@@ -464,29 +467,43 @@ public sealed class SteeringKernelCs
 
                 bool sameTierDest = !hasFortresses || (myOnWall == slotOnWall && !wantSiegeLadderClimb);
                 bool inRallyZone = false;
+                if (sDetourCd > 0.0f) sDetourCd = MathF.Max(0.0f, sDetourCd - dt);
                 if (useFlow && !usedRampFunnel && hasDetour[i] == 0 && sStuck < 0.85f)
                 {
                     float nearR = myOnWall ? 4.0f : (isRally ? MathF.Max(parkR, 8.5f) : 13.5f);
                     float dxT = sPx - sq.TargetX;
                     float dyT = sPy - sq.TargetY;
-                    bool nearDest = (dxT * dxT + dyT * dyT <= nearR * nearR) || (!isRally && !myOnWall && distToSlot <= 10.5f);
+                    float distToTargetSq = dxT * dxT + dyT * dyT;
+                    bool nearDest = (distToTargetSq <= nearR * nearR) || (!isRally && !myOnWall && distToSlot <= 10.5f);
                     // Never drop FlowField mid-river, mid-ladder, or while stuck on a corner so soldiers self-heal smoothly!
                     bool safeToDropFlow = (!myInWater && !myOnRampOrLadder && sStuck < 0.45f) || distToSlot <= 2.4f;
-                    bool readyToReform = sameTierDest && nearDest && safeToDropFlow
-                                         && navGrid.IsDirectLineClear(sPx, sPy, slotX, slotY, hasFortresses, terrain, fortresses);
+                    bool directToSlotClear = navGrid.IsDirectLineClear(sPx, sPy, slotX, slotY, hasFortresses, terrain, fortresses);
+                    bool wallCornerSlotNeedAstar = myOnWall && slotOnWall && distToSlot > 2.2f && distToTargetSq <= 36.0f && !directToSlotClear;
+                    bool wallDirectToSlot = myOnWall && slotOnWall && !isRally && safeToDropFlow && directToSlotClear;
+                    bool readyToReform = wallDirectToSlot || (sameTierDest && nearDest && safeToDropFlow && directToSlotClear);
                     if (readyToReform)
                     {
                         inRallyZone = isRally && (distToSlot <= parkR + 1.2f);
                     }
-                    else if (navGrid.SampleFlowField(sq.Id, sPx, sPy, myEffH, hasFortresses, terrain, fortresses, sFac, out float fx, out float fy, out bool ffChoke))
+                    else if (!wallCornerSlotNeedAstar && navGrid.SampleFlowField(sq.Id, sPx, sPy, myEffH, hasFortresses, terrain, fortresses, sFac, out float fx, out float fy, out bool ffChoke))
                     {
                         steerX = fx;
                         steerY = fy;
                         if (ffChoke) inChokepoint = true;
                         usingFlowNow = true;
-                        // Decay stuck timer once smoothly following FlowField away from corners.
-                        if (sVx * sVx + sVy * sVy > 0.64f)
+                        float fdx = fx - sPx;
+                        float fdy = fy - sPy;
+                        float fDist = MathF.Sqrt(fdx * fdx + fdy * fdy);
+                        float fwdFlowSpd = fDist > 0.05f ? (sVx * fdx + sVy * fdy) / fDist : 0.0f;
+                        // Decay stuck timer when moving smoothly along FlowField; accumulate if stalled by a sub-grid obstacle!
+                        if (fwdFlowSpd > 0.55f)
                             sStuck = MathF.Max(0.0f, sStuck - dt * 1.5f);
+                        else if (sState != 2 && !sParked && !myOnRampOrLadder && distToSlot > 2.2f && fDist > 0.6f && fwdFlowSpd < 0.25f)
+                        {
+                            sStuck += dt * 0.9f;
+                            if (sStuck >= 0.85f && sDetourCd <= 0.0f && hasNav)
+                                OutNeedAstar[i] = 1;
+                        }
                     }
                 }
                 else if (isRally && !usedRampFunnel && sameTierDest && !myInWater && !myOnRampOrLadder && sStuck < 0.45f && distToSlot <= parkR + 1.2f)
@@ -497,7 +514,6 @@ public sealed class SteeringKernelCs
                 // Fallback straggler obstacle routing (skipped for engaged melee fighters, parked rally units, and flow marchers)
                 if (useEnv && sState != 2 && !usedRampFunnel && !usingFlowNow && !sParked && !inRallyZone)
                 {
-                    if (sDetourCd > 0.0f) sDetourCd = MathF.Max(0.0f, sDetourCd - dt);
                     bool directBlocked = distToSlot > 2.6f && !navGrid.IsDirectLineClear(sPx, sPy, slotX, slotY, hasFortresses, terrain, fortresses);
 
                     if (hasDetour[i] != 0)
@@ -585,6 +601,8 @@ public sealed class SteeringKernelCs
                 SteerDirY[i] = marchDirY;
 
                 // Close-range mass & radius weighted soft-body separation + 2.2m brace ally check.
+                // Same-faction soldiers pass cleanly through each other while moving, reforming, or traversing
+                // stairs/walls/gates (zero jams!), and restore smooth same-tier separation once settled or engaged.
                 float queryR = MathF.Max(myRadius + maxRadius, canBrace ? 2.25f : (isMounted ? 1.85f : 1.55f));
                 int sepCount = spatialHash.QueryRadius(sPx, sPy, queryR, sepBuf, 24);
                 float sepX = 0f, sepY = 0f;
@@ -597,20 +615,24 @@ public sealed class SteeringKernelCs
                 float anchorRemSq = (sq.AnchorX - sq.TargetX) * (sq.AnchorX - sq.TargetX) + (sq.AnchorY - sq.TargetY) * (sq.AnchorY - sq.TargetY);
                 bool settlingFormation = !isRally && sq.HasLongGoal == 0 && sq.AttackTarget < 0 && sq.SiegeTargetWallId < 0
                     && !usingFlowNow && !usedRampFunnel && sq.ForceMarch == 0 && anchorRemSq <= 1.0f;
+                bool allyPassThrough = sState != 2 && !sParked && !inRallyZone
+                    && (myOnRampOrLadder || usedRampFunnel || usingFlowNow || sq.HasLongGoal != 0 || anchorRemSq > 1.0f
+                        || distToSlot > 1.15f || distToSteer > 1.15f);
                 byte previousBypassSide = allyBypassSide[i];
                 bool slowForwardProgress = sVx * marchDirX + sVy * marchDirY < maxSpeed * 0.65f;
-                bool canBypassAlly = !settlingFormation && !inNarrowCorridor && !usingFlowNow && !usedRampFunnel
+                bool canBypassAlly = !allyPassThrough && !settlingFormation && !inNarrowCorridor && !usingFlowNow && !usedRampFunnel
                     && !isRouting && !sParked && sState != 2 && distToSteer > 1.45f
                     && (previousBypassSide != 0 || slowForwardProgress);
                 byte bypassSide = 0;
                 float nearestBlocker = float.PositiveInfinity;
-                float allySepScale = myOnRampOrLadder ? 0.18f : (inNarrowCorridor ? 0.25f : (settlingFormation ? 0.42f : 1.0f));
-                float allyRelaxScale = myOnRampOrLadder ? 0.12f : (inNarrowCorridor ? 0.18f : (settlingFormation ? 0.20f : 0.36f));
+                float allySepScale = inNarrowCorridor ? 0.28f : (settlingFormation ? 0.45f : 0.72f);
+                float allyRelaxScale = inNarrowCorridor ? 0.16f : (settlingFormation ? 0.22f : 0.30f);
 
                 for (int k = 0; k < sepCount; k++)
                 {
                     int otherId = sepBuf[k];
                     if (otherId == i) continue;
+                    if (hasFortresses && MathF.Abs(myEffH - EffH[otherId]) > MeleeHeightIsolation) continue;
                     float dx = sPx - shPx[otherId];
                     float dy = sPy - shPy[otherId];
                     float distSq = dx * dx + dy * dy;
@@ -618,6 +640,10 @@ public sealed class SteeringKernelCs
 
                     if (canBrace && isAlly && distSq <= 2.2f * 2.2f)
                         hasNearbyAllyForBrace = true;
+
+                    // Skip ally-to-ally physical volume while marching / adjusting formation / climbing stairs & walls!
+                    if (isAlly && allyPassThrough)
+                        continue;
 
                     byte oUt = unitTypeId[otherId];
                     float minSep = myRadius + unitStats[oUt].Radius;
@@ -675,12 +701,9 @@ public sealed class SteeringKernelCs
                         }
                     }
 
-                    if ((inRallyZone || inChokepoint) && isAlly && distSq > 0.001f)
+                    if (inRallyZone && isAlly && distSq > 0.001f)
                     {
-                        float ovx = velX[otherId];
-                        float ovy = velY[otherId];
-                        float oSpdSq = ovx * ovx + ovy * ovy;
-                        if (inRallyZone && rallyParked[otherId] != 0 && distSq < 1.55f * 1.55f)
+                        if (rallyParked[otherId] != 0 && distSq < 1.55f * 1.55f)
                         {
                             float invDp = 1.0f / MathF.Sqrt(distSq);
                             float aheadDot = ((-dx) * invDp) * marchDirX + ((-dy) * invDp) * marchDirY;
@@ -689,17 +712,6 @@ public sealed class SteeringKernelCs
                                 hasParkedAllyAhead = true;
                                 if (distSq < 1.35f * 1.35f && aheadDot > 0.45f)
                                     blockedByParkedAlly = true;
-                            }
-                        }
-                        // Smooth single-file queueing strictly behind actively moving allies directly ahead on ladders/ramps.
-                        if (myOnRampOrLadder && oSpdSq > 0.16f && distSq < 1.18f * 1.18f)
-                        {
-                            float distF = MathF.Sqrt(distSq);
-                            float invDf = 1.0f / distF;
-                            if (((-dx) * invDf) * marchDirX + ((-dy) * invDf) * marchDirY > 0.78f)
-                            {
-                                float yf = Math.Clamp((distF - 0.65f) / 0.53f, 0.38f, 1.0f);
-                                if (yf < queueYieldMult) queueYieldMult = yf;
                             }
                         }
                     }
@@ -803,7 +815,7 @@ public sealed class SteeringKernelCs
                             desVy = seekSpd * (marchDirY * 0.35f + marchDirX * side);
                         }
                     }
-                    else if (myOnWall && !usedRampFunnel && !usingFlowNow && fortresses.GetWallMouthClearanceNudge(sPx, sPy, i, out float mnx, out float mny))
+                    else if (hasFortresses && !usedRampFunnel && !usingFlowNow && fortresses.GetWallMouthClearanceNudge(sPx, sPy, i, myOnWall, out float mnx, out float mny))
                     {
                         desVx = mnx * (maxSpeed * 0.55f);
                         desVy = mny * (maxSpeed * 0.55f);
@@ -814,7 +826,18 @@ public sealed class SteeringKernelCs
                     {
                         int chosenId = frontEnemyId != -1 ? frontEnemyId : nearestEnemyId;
                         float chosenDistSq = frontEnemyId != -1 ? frontEnemyDistSq : nearestEnemyDistSq;
-                        bool withinLeash = distToSlot <= MaxSlotLeash || chosenDistSq <= 6.25f;
+                        // Never lock onto or try to melee-chase an enemy across a solid stone fortress wall!
+                        bool blockedByWall = false;
+                        if (hasFortresses && myNearFort && !myOnWall)
+                        {
+                            float exW = shPx[chosenId];
+                            float eyW = shPy[chosenId];
+                            if (fortresses.IsOnWallTop(0.5f * (sPx + exW), 0.5f * (sPy + eyW))
+                                || fortresses.IsOnWallTop(sPx + (exW - sPx) * 0.33f, sPy + (eyW - sPy) * 0.33f)
+                                || fortresses.IsOnWallTop(sPx + (exW - sPx) * 0.67f, sPy + (eyW - sPy) * 0.67f))
+                                blockedByWall = true;
+                        }
+                        bool withinLeash = !blockedByWall && (distToSlot <= MaxSlotLeash || chosenDistSq <= 6.25f);
                         if (withinLeash)
                         {
                             newEngagedId = chosenId;
@@ -870,6 +893,7 @@ public sealed class SteeringKernelCs
                 float driftX = 0f, driftY = 0f;
                 bool inShallowWater = false;
                 float slopeDot = 0.0f;
+                float slopeSqNow = 0.0f;
                 if (useEnv)
                 {
                     if (useTerrain)
@@ -879,13 +903,21 @@ public sealed class SteeringKernelCs
                         {
                             float invDl = 1.0f / MathF.Sqrt(desLenSq);
                             terrain.GetGradient(sPx, sPy, out float gx, out float gy);
+                            slopeSqNow = gx * gx + gy * gy;
                             slopeDot = (desVx * invDl) * gx + (desVy * invDl) * gy;
+                            // Realistic alpine climb drag: steep rocky slopes heavily slow climbs, especially for mounted cavalry!
+                            float upDragK = isMounted ? (SlopeUpK * 1.42f) : (SlopeUpK * 1.18f);
+                            float steepExtra = slopeDot > 0.28f ? (slopeDot - 0.28f) * (isMounted ? 0.55f : 0.30f) : 0.0f;
+                            float minSlope = isMounted ? 0.30f : 0.40f;
                             float slopeFactor = Math.Clamp(
-                                1.0f - SlopeUpK * MathF.Max(0f, slopeDot) + SlopeDownK * MathF.Max(0f, -slopeDot),
-                                SlopeMinFactor, SlopeMaxFactor);
+                                1.0f - upDragK * MathF.Max(0f, slopeDot) - steepExtra + SlopeDownK * MathF.Max(0f, -slopeDot),
+                                minSlope, SlopeMaxFactor);
+                            // Horses cannot sprint at full gallop up steep rocky mountain slopes (> ~19°)
+                            if (isMounted && sqSprint && slopeDot > 0.34f)
+                                slopeFactor *= 0.78f;
                             if (isMounted && slopeDot < -0.04f && chargeLevel[i] >= 0.20f)
                             {
-                                float cavDownSurge = Math.Clamp(1.0f + (-slopeDot) * (0.45f + 0.35f * chargeLevel[i]), 1.0f, 1.32f);
+                                float cavDownSurge = Math.Clamp(1.0f + (-slopeDot) * (0.50f + 0.38f * chargeLevel[i]), 1.0f, 1.38f);
                                 slopeFactor *= cavDownSurge;
                             }
                             terrainMult *= slopeFactor;
@@ -896,6 +928,13 @@ public sealed class SteeringKernelCs
                             (myFlags & (FortressFieldCs.FlagOnLadder | FortressFieldCs.FlagOnRubble | FortressFieldCs.FlagOnInnerRamp)) == 0)
                         {
                             roadMult = terrain.RoadSpeed(sPx, sPy);
+                            if (roadMult <= 1.01f && sq.OnRoad != 0)
+                            {
+                                float adx = sPx - sq.AnchorX;
+                                float ady = sPy - sq.AnchorY;
+                                if (adx * adx + ady * ady <= 14.0f * 14.0f)
+                                    roadMult = 1.20f;
+                            }
                             terrainMult *= roadMult;
                         }
                         // Seasonal snow/rain drag (softer on paved roads so roads stay valuable in winter).
@@ -1035,7 +1074,8 @@ public sealed class SteeringKernelCs
                 if (isMounted && unit.ChargeBuildDist > 0.0f && !isRouting)
                 {
                     bool onRubble = myNearFort && (myFlags & FortressFieldCs.FlagOnRubble) != 0;
-                    if (inShallowWater || onRubble || slopeDot > 0.18f)
+                    // Prohibit cavalry charges uphill (> ~8°) or across steep rocky crags (> ~24°)
+                    if (inShallowWater || onRubble || slopeDot > 0.14f || slopeSqNow > 0.44f * 0.44f)
                     {
                         nextChg = 0.0f;
                         nextChgDist = 0.0f;

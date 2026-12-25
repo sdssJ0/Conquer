@@ -186,6 +186,67 @@ public partial class BattleWorld
             "【战术指引】① 将主力隐蔽于两侧树林避开敌军视野；② 派轻骑驰至西门外引出雷震开城追击；③ 林中大军趁门大开直入夺城，或拦截敌方求援骑兵！");
     }
 
+    /// <summary>
+    /// Fixed Alpine Tactical Scenario: Mountain Pass Battle (群山关隘会战).
+    /// Showcases true multi-scale chiseled mountain ridges, deep-water ford chokepoints,
+    /// steep-slope stamina/cavalry mechanics, and fortress high-ground counter-sallies.
+    /// </summary>
+    public void SetupMountainPassScenario(int battleSeed = 42)
+    {
+        Reset(battleSeed);
+        SetTerrain(TerrainGenerator.GenerateMountainPassMap(606));
+        var passLayout = FortressGenerator.BuildFixedScenarioLayout(new Vector2(56.0f, 0.0f), 40.0f, 32.0f, 4.2f, new StringName("west"), 606);
+        var passSpec = new MacroWorldPlanner.FortressSpec
+        {
+            HasFortress = true,
+            Center = new Vector2(56.0f, 0.0f),
+            Width = 40.0f,
+            Height = 32.0f,
+            BaseElevation = 4.2f,
+            GateSide = new StringName("west"),
+            GateHp = FortressSystem.DefaultHpGate,
+            Tier = 2,
+            Archetype = MacroWorldPlanner.ArchetypePlainsFortress,
+            ArchetypeCn = "铁壁关",
+            Layout = passLayout,
+        };
+        var fort = Fortresses.CreateGeneratedFortress(passSpec, FactionDefs.Imperial);
+        MarkStructureDirty();
+        EnsureNavGridReady();
+        AiEnabled = true;
+        MoraleEnabled = true;
+        ScenarioTitle = "群山关隘会战 · 铁壁关";
+        ScenarioObjective = "深水河道不可强渡！争夺两处浅滩并沿山梁小道夺取南北高地俯射铁壁关，谨防守军开城派骑兵出击夺高！";
+
+        // Player combined-arms force on the western valley bank
+        SpawnSquad(FactionDefs.Player, UnitDefs.Infantry, 36, new Vector2(-46.0f, 4.0f), 0.0f, 9, 1.5f, 1.5f);
+        SpawnSquad(FactionDefs.Player, UnitDefs.Infantry, 32, new Vector2(-48.0f, -18.0f), 0.0f, 8, 1.5f, 1.5f);
+        SpawnSquad(FactionDefs.Player, UnitDefs.Archer, 28, new Vector2(-58.0f, -8.0f), 0.0f, 8, 1.5f, 1.5f);
+        SpawnSquad(FactionDefs.Player, UnitDefs.Archer, 24, new Vector2(-58.0f, 14.0f), 0.0f, 8, 1.5f, 1.5f);
+        SpawnSquad(FactionDefs.Player, UnitDefs.Cavalry, 16, new Vector2(-62.0f, -26.0f), 0.0f, 4, 2.0f, 2.0f);
+        Generals.SpawnPlayerAvatarBodyguard(this, new Vector2(-68.0f, 2.0f), 0.0f, "主帅·镇北将军", 8);
+        GrainLogistics.SpawnPlayerBaggageTrain(this, new Vector2(-74.0f, -4.0f), 0.0f, 380.0f);
+
+        // Enemy ford vanguard holding the eastern bank of the shallow crossing
+        SpawnSquad(FactionDefs.Imperial, UnitDefs.Infantry, 34, new Vector2(8.0f, 4.0f), MathF.PI, 8, 1.5f, 1.5f);
+        SpawnSquad(FactionDefs.Imperial, UnitDefs.Archer, 22, new Vector2(16.0f, -12.0f), MathF.PI, 8, 1.5f, 1.5f);
+
+        // Enemy alpine fortress garrison (Balanced commander -> opens gate to counter high-ground archers!)
+        var gate = passLayout.Gates[0];
+        var gateEdge = passLayout.WallSegments[gate.SegmentIndex];
+        fort.GarrisonSquadIds.Add(SpawnSquad(FactionDefs.Imperial, UnitDefs.Archer, 20, gateEdge.A.Lerp(gate.Pos, 0.25f), MathF.PI, 8, 1.05f, 1.15f).Id);
+        fort.GarrisonSquadIds.Add(SpawnSquad(FactionDefs.Imperial, UnitDefs.Archer, 20, gateEdge.B.Lerp(gate.Pos, 0.25f), MathF.PI, 8, 1.05f, 1.15f).Id);
+        var eGuardInf = SpawnSquad(FactionDefs.Imperial, UnitDefs.Infantry, 36, gate.InnerPoint, MathF.PI, 8, 1.45f, 1.45f);
+        var eSallyCav = SpawnSquad(FactionDefs.Imperial, UnitDefs.Cavalry, 16, fort.KeepPos + new Vector2(4.0f, -5.0f), MathF.PI, 4, 2.0f, 2.0f);
+        fort.GarrisonSquadIds.Add(eGuardInf.Id);
+        fort.GarrisonSquadIds.Add(eSallyCav.Id);
+        Generals.AttachGeneralToSquad(this, eGuardInf, "铁关守将·严岳", GeneralSystem.GeneralTrait.Balanced,
+            "严岳善守关隘且极重制高点：若被高地弓箭压制，必遣精骑出城争夺山梁！");
+
+        Villages.SpawnScenarioVillage(this, "关西驿", new Vector2(-72.0f, 24.0f), 45.0f,
+            "【关隘军情】深水激流不可渡，唯中北两处浅滩可通；骑兵切忌逆陡坡强冲，先控南北山梁再夹击铁壁关！");
+    }
+
     public void SetupInfiniteWorldDemo(int worldSeed = 303, int battleSeed = 42, bool spawnFortresses = true, bool fieldEncounters = false)
     {
         Reset(battleSeed);

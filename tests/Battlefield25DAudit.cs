@@ -144,6 +144,19 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 278:
                     SaveFrame("b25d_range_panorama");
+                    _game.CurrentMapMode = (int)Main.MapMode.MountainPass;
+                    _game.Call("OnResetBattle");
+                    _game.TimeScale = 0.0f;
+                    _game.Set25DMode(true);
+                    _game.World.FogOfWarEnabled = false;
+                    _game.World.EnvClock.SetTimeOfDay(0.42f);
+                    _game.World.SyncEnvConditions();
+                    _game.Camera3D.FocusOnMeters(new Vector2(-4.0f, 0.0f));
+                    _game.Camera3D.SetDistanceImmediate(185.0f);
+                    _game.Camera3D.SetYawImmediate(-0.22f);
+                    break;
+                case 302:
+                    SaveFrame("b25d_mountain_pass");
                     GD.Print("BATTLEFIELD 2.5D AUDIT PASSED");
                     Quit(0);
                     return true;

@@ -348,6 +348,14 @@ public sealed partial class NavGridCs
                     continue;
                 }
 
+                // Unfrozen deep river channels are strictly impassable -> forces tactical routing through shallow fords!
+                if (!tFlat && wd > deepW && !terrain.RiverFrozen && (fFlags & FortressFieldCs.FlagNearFort) == 0)
+                {
+                    passable[idx] = 0;
+                    baseCost[idx] = float.PositiveInfinity;
+                    continue;
+                }
+
                 passable[idx] = 1;
 
                 if ((fFlags & (FortressFieldCs.FlagOnLadder | FortressFieldCs.FlagOnInnerRamp)) != 0)
@@ -779,7 +787,8 @@ public sealed partial class NavGridCs
         FortressFieldCs fortresses,
         out int nodesExpanded,
         out bool goalRedirected,
-        out bool goalClamped)
+        out bool goalClamped,
+        float extraBandCost = 0.0f)
     {
         nodesExpanded = 0;
         goalRedirected = false;
@@ -980,14 +989,14 @@ public sealed partial class NavGridCs
             }
         }
 
-        // Keep the entire A* spine. For short open-field moves flood only
-        // through the origin cost plus a formation margin. Never narrow siege
-        // approaches, redirected paths or long, clamped marches.
-        const int MaxCorridorNodes = 4096;
-        float bandCost = reached && !goalClamped && !goalRedirected && !nearFort
-            ? accumCost + 10f : float.PositiveInfinity;
+        // Keep the entire A* spine and flood wide enough to cover spread-out formations and rear stragglers.
+        // Never narrow siege approaches, redirected paths, spread-out squads, or long clamped marches.
+        int maxCorridorNodes = extraBandCost > 36.0f ? 6144 : 4096;
+        float bandMargin = MathF.Max(36.0f, extraBandCost);
+        float bandCost = reached && !goalClamped && !goalRedirected && !nearFort && extraBandCost < 1e8f
+            ? accumCost + bandMargin : float.PositiveInfinity;
         int bandExpanded = 0;
-        while (_heapSize > 0 && bandExpanded < MaxCorridorNodes)
+        while (_heapSize > 0 && bandExpanded < maxCorridorNodes)
         {
             int cur = HeapPop(out float curD);
             if (curD > distField[cur] + 0.0001f) continue;
@@ -1539,7 +1548,7 @@ public sealed partial class NavGridCs
         if (distSq <= 2.25f) return true;
 
         float dist = MathF.Sqrt(distSq);
-        int steps = Math.Clamp((int)MathF.Ceiling(dist / 3.0f), 2, 10);
+        int steps = Math.Clamp((int)MathF.Ceiling(dist / 1.5f), 2, 32);
         float invSteps = 1.0f / steps;
 
         if (!IsTrivialFlat && Width > 0 && IsPointInsideWindow(ax, ay, 1.0f) && IsPointInsideWindow(bx, by, 1.0f))
@@ -1553,10 +1562,13 @@ public sealed partial class NavGridCs
             for (int k = 1; k <= steps; k++)
             {
                 float t = k * invSteps;
-                int gx = Math.Clamp((int)MathF.Round((ax + dxAb * t - OriginX) * InvCellSize), 0, wM1);
-                int gy = Math.Clamp((int)MathF.Round((ay + dyAb * t - OriginY) * InvCellSize), 0, hM1);
+                float sx = ax + dxAb * t;
+                float sy = ay + dyAb * t;
+                int gx = Math.Clamp((int)MathF.Round((sx - OriginX) * InvCellSize), 0, wM1);
+                int gy = Math.Clamp((int)MathF.Round((sy - OriginY) * InvCellSize), 0, hM1);
                 int idx = gy * w + gx;
                 if (Passable[idx] == 0) return false;
+                if (NearObstacle[idx] != 0 && !terrain.IsFlat && !terrain.IsPassable(sx, sy)) return false;
                 if (hasFortresses && (NearFort[idx] != 0 || NearFort[prevIdx] != 0))
                 {
                     float dh = MathF.Abs(EffHeight[idx] - EffHeight[prevIdx]);

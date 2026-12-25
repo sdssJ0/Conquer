@@ -174,6 +174,9 @@ public sealed class AiTactics
     private readonly Dictionary<int, float> _baitRetreatUntil = new();
     private readonly Dictionary<int, float> _evadeCooldown = new();
     private readonly Dictionary<int, FleeCommit> _fleePlans = new();
+    private readonly Dictionary<int, Vector2> _aiLastCheckPos = new();
+    private readonly Dictionary<int, float> _aiLastProgressTime = new();
+    private readonly HashSet<int> _aiFlankFlipped = new();
     private readonly HashSet<int> _rearguardIds = new();
     private readonly HashSet<int> _hasSplitRearguard = new();
     private readonly List<ScoutAlert> _alerts = new();
@@ -209,6 +212,9 @@ public sealed class AiTactics
         _baitRetreatUntil.Clear();
         _evadeCooldown.Clear();
         _fleePlans.Clear();
+        _aiLastCheckPos.Clear();
+        _aiLastProgressTime.Clear();
+        _aiFlankFlipped.Clear();
         _rearguardIds.Clear();
         _hasSplitRearguard.Clear();
         _alerts.Clear();
@@ -221,27 +227,46 @@ public sealed class AiTactics
         _reportedSquads.Clear();
     }
 
-    public static bool FieldGoal(BattleWorld world, Vector2 p) =>
-        (!world.IsInfiniteWorld || world.NavGrid.IsPointInsideWindow(p, 5.0f)) && world.IsPointTraversable(p, 1);
+    public static bool FieldGoal(BattleWorld world, Vector2 p) => FieldGoal(world, p, null, false);
+
+    public static bool FieldGoal(BattleWorld world, Vector2 p, Vector2? fromPos, bool isMounted = false)
+    {
+        if (world == null) return false;
+        bool fromInWindow = !world.IsInfiniteWorld || !fromPos.HasValue || world.NavGrid.IsPointInsideWindow(fromPos.Value, 2.0f);
+        if (world.IsInfiniteWorld && fromInWindow && !world.NavGrid.IsPointInsideWindow(p, 5.0f))
+            return false;
+        if (!world.IsPointTraversable(p, 1))
+            return false;
+        if (isMounted && world.Fortresses != null && !world.Fortresses.IsEmpty()
+            && (world.Fortresses.IsOnWallTop(p) || world.Fortresses.IsOnRamp(p, 0.35f)))
+            return false;
+        if (fromPos.HasValue && !world.NavGrid.IsTrivialFlat && fromInWindow
+            && world.NavGrid.IsPointInsideWindow(p, 2.0f)
+            && !world.NavGrid.AreSameRegion(fromPos.Value, p, isMounted))
+            return false;
+        return true;
+    }
 
     /// <summary>
     /// Clamps a long-distance destination safely inside the current NavGrid window so fleeing/alerting
     /// squads never fail pathfinding at the window border and never bounce back toward enemies.
+    /// If the squad itself is currently outside the NavGrid window, passes through the goal so
+    /// out-of-window macro marching brings reinforcements into the active window cleanly.
     /// </summary>
-    private static Vector2 ClampInsideNav(BattleWorld world, Vector2 from, Vector2 goal)
+    private static Vector2 ClampInsideNav(BattleWorld world, Vector2 from, Vector2 goal, bool isMounted = false)
     {
-        if (!world.IsInfiniteWorld || world.NavGrid.IsPointInsideWindow(goal, 8.0f))
+        if (!world.IsInfiniteWorld || !world.NavGrid.IsPointInsideWindow(from, 4.0f) || world.NavGrid.IsPointInsideWindow(goal, 8.0f))
             return goal;
         var rect = world.NavGrid.GetWindowRect().Grow(-10.0f);
         var clamped = new Vector2(
             Math.Clamp(goal.X, rect.Position.X, rect.End.X),
             Math.Clamp(goal.Y, rect.Position.Y, rect.End.Y));
-        if (FieldGoal(world, clamped)) return clamped;
-        // Binary step back toward `from` if the edge cell is blocked
+        if (FieldGoal(world, clamped, from, isMounted)) return clamped;
+        // Binary step back toward `from` if the edge cell is blocked or disconnected
         for (int i = 1; i <= 5; i++)
         {
             var probe = clamped.Lerp(from, i * 0.16f);
-            if (FieldGoal(world, probe)) return probe;
+            if (FieldGoal(world, probe, from, isMounted)) return probe;
         }
         return Vector2.Inf;
     }
@@ -934,9 +959,14 @@ public sealed class AiTactics
         // =========================================================================
         if (fort != null)
         {
-            if (DecideFortressDefense(world, sq, fort, groupTrait, center, ranged, ref target, ref facing, issueMove))
+            if (DecideFortressDefense(world, sq, fort, group, groupTrait, center, ranged, now, ref target, ref facing, issueMove))
                 return;
         }
+
+        // Universal reachability, hostile fortress siege, and anti-stuck recovery
+        bool isMounted = sq.UnitType == UnitDefs.Cavalry;
+        if (TryRecoverStuckOrUnreachable(world, sq, group, center, ref target, ref dist, ref facing, ranged, isMounted, now, issueMove))
+            return;
 
         // Reckless relentless charge: when a Reckless general's melee/cav sees an enemy within 115m,
         // charge directly after the target (making canyon ambushes & lure-out-of-castle traps work!)
@@ -1094,11 +1124,12 @@ public sealed class AiTactics
         _fleePlans[sq.Id] = plan;
 
         // Always clamp step inside NavGrid so pathing NEVER fails at window boundary
-        var stepGoal = ClampInsideNav(world, center, plan.UltimateGoal);
+        bool isMountedFlee = sq.UnitType == UnitDefs.Cavalry;
+        var stepGoal = ClampInsideNav(world, center, plan.UltimateGoal, isMountedFlee);
         if (!stepGoal.IsFinite())
         {
             var awayDir = (center - plan.ThreatOrigin).Normalized();
-            stepGoal = FindBestTerrainPoint(world, center + awayDir * 24.0f, awayDir, 10.0f, center, preferHigh: true, preferCover: true);
+            stepGoal = FindBestTerrainPoint(world, center + awayDir * 24.0f, awayDir, 10.0f, center, preferHigh: true, preferCover: true, isMounted: isMountedFlee);
         }
         if (stepGoal.IsFinite())
         {
@@ -1245,7 +1276,7 @@ public sealed class AiTactics
             if (score < bestScore) { bestScore = score; bestEnemy = epos; }
         }
         if (!bestEnemy.IsFinite()) bestEnemy = sq.AiLastSeen;
-        if (bestEnemy.IsFinite() && FieldGoal(world, bestEnemy))
+        if (bestEnemy.IsFinite() && FieldGoal(world, bestEnemy, center, sq.UnitType == UnitDefs.Cavalry))
             issueMove(world, sq, bestEnemy, (bestEnemy - center).Angle());
     }
 
@@ -1351,6 +1382,7 @@ public sealed class AiTactics
 
         // Search 40m radius for best anti-cavalry sanctuary: Forest > High Mountain > Behind Friendly Infantry
         var awayDir = (center - cavPos).Normalized();
+        bool riverFrozen = world.EnvClock != null && world.EnvClock.IsRiverFrozen();
         Vector2 bestSpot = Vector2.Inf;
         float bestScore = float.NegativeInfinity;
 
@@ -1360,14 +1392,19 @@ public sealed class AiTactics
             for (float r = 12.0f; r <= 38.0f; r += 13.0f)
             {
                 var p = center + Vector2.FromAngle(ang) * r;
-                if (!FieldGoal(world, p)) continue;
+                if (!FieldGoal(world, p, center, isMounted: false)) continue;
                 if (p.DistanceTo(cavPos) < cavDist * 0.85f) continue; // don't run toward cavalry
 
                 float score = (p - center).Normalized().Dot(awayDir) * 2.5f - r * 0.06f;
                 if (world.Terrain.IsInForest(p)) score += 9.5f;
                 float dh = world.Terrain.GetHeight(p) - cavH;
                 if (dh >= 2.0f) score += Math.Clamp(dh * 2.4f, 0.0f, 12.0f);
-                if (world.Terrain.IsShallowWater(p)) score -= 8.0f;
+                if (!riverFrozen)
+                {
+                    float wd = world.Terrain.GetWaterDepth(p);
+                    if (wd > TerrainField.DeepWaterDepth) score -= 24.0f;
+                    else if (wd > TerrainField.ShallowWaterMin) score -= 8.0f;
+                }
 
                 if (group != null)
                 {
@@ -1488,11 +1525,12 @@ public sealed class AiTactics
             }
         }
 
+        bool isMountedOp = sq.UnitType == UnitDefs.Cavalry;
         Vector2 desired = group.OpGoal + roleOffset;
-        Vector2 stepGoal = ClampInsideNav(world, center, desired);
+        Vector2 stepGoal = ClampInsideNav(world, center, desired, isMountedOp);
         if (!stepGoal.IsFinite())
             stepGoal = FindBestTerrainPoint(world, center.MoveToward(desired, 22.0f), (desired - center).Normalized(), 8.0f, center,
-                preferHigh: sq.UnitType == UnitDefs.Archer, preferCover: group.Op == StrategicOp.RouteAmbush);
+                preferHigh: sq.UnitType == UnitDefs.Archer, preferCover: group.Op == StrategicOp.RouteAmbush, isMounted: isMountedOp);
         if (!stepGoal.IsFinite()) return;
 
         // If already in ambush position along the player's future route, wait quietly facing the approach!
@@ -1718,34 +1756,86 @@ public sealed class AiTactics
         return null;
     }
 
+    private static FortressSystem.WallSegment FindBestFortressExit(BattleWorld world, FortressSystem.Fortress fort, Vector2 fromPos)
+    {
+        if (world?.Fortresses == null || fort == null) return null;
+        FortressSystem.WallSegment bestOpen = null;
+        float bestOpenSq = float.PositiveInfinity;
+        FortressSystem.WallSegment bestGate = null;
+        float bestGateSq = float.PositiveInfinity;
+        foreach (int segId in fort.WallSegmentIds)
+        {
+            var seg = world.Fortresses.WallSegments[segId];
+            float dSq = fromPos.DistanceSquaredTo(seg.Center);
+            if (seg.IsBreached || (seg.Kind == FortressSystem.KindGate && seg.IsGateOpen))
+            {
+                if (dSq < bestOpenSq) { bestOpenSq = dSq; bestOpen = seg; }
+            }
+            else if (seg.Kind == FortressSystem.KindGate && !seg.IsBreached)
+            {
+                if (dSq < bestGateSq) { bestGateSq = dSq; bestGate = seg; }
+            }
+        }
+        return bestOpen ?? bestGate;
+    }
+
+    private static FortressSystem.Fortress FindFriendlyFortressContaining(BattleWorld world, int myFaction, Vector2 pos)
+    {
+        if (world.Fortresses == null || world.Fortresses.IsEmpty()) return null;
+        foreach (var f in world.Fortresses.Fortresses)
+        {
+            if (f.IsCamp) continue;
+            if (f.OwnerFaction != myFaction && !world.Diplomacy.IsAllied(f.OwnerFaction, myFaction)) continue;
+            if (f.ContainsInterior(pos)) return f;
+        }
+        return null;
+    }
+
     private static bool DecideFortressDefense(
-        BattleWorld world, Squad sq, FortressSystem.Fortress fort, GeneralSystem.GeneralTrait trait, Vector2 center, bool ranged,
+        BattleWorld world, Squad sq, FortressSystem.Fortress fort, TacticalGroup group,
+        GeneralSystem.GeneralTrait trait, Vector2 center, bool ranged, float now,
         ref Vector2 target, ref float facing, Action<BattleWorld, Squad, Vector2, float> issueMove)
     {
         bool sealedFort = true;
         FortressSystem.WallSegment breachedSeg = null;
-        float bestBreachDistSq = float.PositiveInfinity;
+        float bestBreachScore = float.PositiveInfinity;
         FortressSystem.WallSegment gateSeg = null;
+        float bestGateScore = float.PositiveInfinity;
         foreach (int segId in fort.WallSegmentIds)
         {
             var seg = world.Fortresses.WallSegments[segId];
-            if (seg.Kind == FortressSystem.KindGate) gateSeg = seg;
+            float pathScore = center.DistanceTo(seg.Center) + seg.Center.DistanceTo(target);
+            if (seg.Kind == FortressSystem.KindGate && !seg.IsBreached)
+            {
+                // Prefer an already-open gate, otherwise the intact gate minimizing center -> gate -> target
+                if (gateSeg == null || (seg.IsGateOpen && !gateSeg.IsGateOpen) || (seg.IsGateOpen == gateSeg.IsGateOpen && pathScore < bestGateScore))
+                { bestGateScore = pathScore; gateSeg = seg; }
+            }
             if (!seg.IsBreached) continue;
             sealedFort = false;
-            float dSq = center.DistanceSquaredTo(seg.Center);
-            if (dSq < bestBreachDistSq) { bestBreachDistSq = dSq; breachedSeg = seg; }
+            if (pathScore < bestBreachScore) { bestBreachScore = pathScore; breachedSeg = seg; }
         }
 
         bool enemyInside = false;
         Vector2 insidePos = Vector2.Inf;
         float bestInsideSq = float.PositiveInfinity;
-        foreach (var pos in sq.AiContacts.Values)
+        bool enemyAtBreachMouth = false;
+        bool defenderIsCav = sq.UnitType == UnitDefs.Cavalry;
+        var contacts = group != null ? group.SharedContacts : sq.AiContacts;
+        foreach (var pos in contacts.Values)
         {
-            if (fort.ContainsInterior(pos) || (fort.Bounds.HasPoint(pos) && world.Fortresses.IsOnWallTop(pos)))
+            bool onWall = fort.Bounds.HasPoint(pos) && world.Fortresses.IsOnWallTop(pos);
+            // Mounted defenders cannot climb stairs onto walls; only intercept enemies on the courtyard ground!
+            if (defenderIsCav && onWall) continue;
+            if (fort.ContainsInterior(pos) || onWall)
             {
                 enemyInside = true;
                 float dSq = center.DistanceSquaredTo(pos);
                 if (dSq < bestInsideSq) { bestInsideSq = dSq; insidePos = pos; }
+            }
+            else if (breachedSeg != null && pos.DistanceSquaredTo(breachedSeg.Center) <= 13.0f * 13.0f)
+            {
+                enemyAtBreachMouth = true;
             }
         }
 
@@ -1758,34 +1848,119 @@ public sealed class AiTactics
             return true;
         }
 
-        // Reckless General Castle Sally-Out ("大开城门出战"):
-        // If the commander is Reckless and a bait/enemy unit approaches within 66m of the gate,
-        // defenders physically swing the intact gate OPEN (not breached!) and sally out to chase!
-        if (sealedFort && !enemyInside && trait == GeneralSystem.GeneralTrait.Reckless && !ranged && gateSeg != null)
+        // Check whether this garrison squad is taking ranged fire over/through the wall (never sit passively and die!)
+        bool underFire = false;
+        var k = world.Kernel;
+        foreach (int sid in sq.SoldierIds)
         {
-            float distToGate = target.DistanceTo(gateSeg.Center);
-            if (distToGate <= 66.0f || !fort.ContainsInterior(center))
+            if (k.AliveArr[sid] != 0 && k.LastCombatTimeArr[sid] > 0.0f && now - k.LastCombatTimeArr[sid] < 4.5f)
+            { underFire = true; break; }
+        }
+
+        // Detect hostile archers bombarding the valley fortress from commanding high ground (>= +4.0m above base)
+        Vector2 highArcherPos = Vector2.Inf;
+        float bestHighArcherSq = 66.0f * 66.0f;
+        foreach (var (eid, epos) in contacts)
+        {
+            var esq = world.GetSquad(eid);
+            if (esq == null || !UnitDefs.GetDef(esq.UnitType).ranged) continue;
+            float dSq = fort.Center.DistanceSquaredTo(epos);
+            if (dSq > bestHighArcherSq) continue;
+            if (world.Terrain.GetHeight(epos) >= fort.BaseElevation + 4.0f)
             {
-                if (world.Fortresses.SetGateOpen(world, gateSeg, true, holdSec: 8.5f))
+                bestHighArcherSq = dSq;
+                highArcherPos = epos;
+            }
+        }
+        bool underHighGroundArchery = highArcherPos.IsFinite() && (underFire || bestHighArcherSq <= 54.0f * 54.0f);
+
+        // Choose the shortest fortress exit toward `target`: prefer an open breach over a faraway gate!
+        FortressSystem.WallSegment exitSeg = null;
+        if (breachedSeg != null && gateSeg != null)
+            exitSeg = bestBreachScore <= bestGateScore + 6.0f ? breachedSeg : gateSeg;
+        else
+            exitSeg = breachedSeg ?? gateSeg;
+
+        // Cautious garrison response to high-ground archery bombardment:
+        // Pull exposed courtyard melee units to dead-ground cover on the far side of the Keep instead of soaking arrows!
+        if (!enemyInside && !ranged && underHighGroundArchery && trait == GeneralSystem.GeneralTrait.Cautious && fort.ContainsInterior(center))
+        {
+            var awayDir = (fort.KeepPos - highArcherPos);
+            awayDir = awayDir.LengthSquared() > 0.01f ? awayDir.Normalized() : Vector2.Right;
+            var shelterPt = fort.KeepPos + awayDir * 8.5f;
+            if (!fort.ContainsInterior(shelterPt)) shelterPt = fort.KeepPos + awayDir * 4.5f;
+            if (fort.ContainsInterior(shelterPt) && center.DistanceSquaredTo(shelterPt) > 9.0f)
+            {
+                sq.AiState = StateGuard;
+                issueMove(world, sq, shelterPt, (highArcherPos - shelterPt).Angle());
+                return true;
+            }
+        }
+
+        // Castle Sally-Out & Breach Counter-Attack ("出城迎战 / 缺口反击 / 夺高破箭"):
+        // 1) Reckless commanders ALWAYS sally out when enemies approach within 66m.
+        // 2) When bombarded by archers perched on commanding mountain ridges, Balanced/Reckless commanders dispatch
+        //    cavalry (or a light infantry sally detachment) out the gate to contest & clear the high ground!
+        // 3) When a wall/gate IS breached (!sealedFort): counter-charge OUT through the breach if under ranged fire,
+        //    if enemies are standing right outside the breach mouth (<=13m), if starving, or if non-Cautious with
+        //    parity/advantage — instead of freezing forever in `plug_breach` 3.5m behind the rubble getting shot!
+        // 4) When sealed (sealedFort): non-Cautious commanders sally out through the gate when under fire, starving,
+        //    or holding force parity/advantage against enemies right outside the walls.
+        if (!enemyInside && !ranged && exitSeg != null)
+        {
+            bool insideCourtyard = fort.ContainsInterior(center);
+            float distToExit = target.DistanceTo(exitSeg.Center);
+            float distToFort = target.DistanceTo(fort.Center);
+            bool nearPerimeter = distToFort <= fort.OuterHalfSize.Length() + 38.0f;
+            bool recklessSally = trait == GeneralSystem.GeneralTrait.Reckless && (distToExit <= 66.0f || !insideCourtyard);
+            bool highGroundSally = underHighGroundArchery && trait != GeneralSystem.GeneralTrait.Cautious
+                && (defenderIsCav || group == null || group.Cavalry.Count == 0);
+            bool hasCounterStrength = group == null || group.TotalAllies >= Math.Max(14, (int)(group.TotalVisibleEnemies * 0.85f));
+            bool breachCounter = !sealedFort && (underFire || enemyAtBreachMouth || fort.StarvationSallyTriggered
+                || (trait != GeneralSystem.GeneralTrait.Cautious && nearPerimeter && hasCounterStrength) || !insideCourtyard);
+            bool sealedCounter = sealedFort && trait != GeneralSystem.GeneralTrait.Cautious
+                && (fort.StarvationSallyTriggered || underFire || highGroundSally || (nearPerimeter && hasCounterStrength) || !insideCourtyard);
+
+            if (recklessSally || highGroundSally || breachCounter || sealedCounter)
+            {
+                Vector2 sallyTarget = highGroundSally ? highArcherPos : target;
+                bool gateJustOpened = false;
+                if (exitSeg.Kind == FortressSystem.KindGate && !exitSeg.IsBreached)
                 {
-                    world.EnsureNavGridReady();
-                    if (!gateSeg.GateNoticeSent)
+                    gateJustOpened = world.Fortresses.SetGateOpen(world, exitSeg, true, holdSec: 12.0f);
+                    if (gateJustOpened)
                     {
-                        gateSeg.GateNoticeSent = true;
-                        world.PostTacticalNotice("敌军大开城门！守将率部出城迎战！（可诱敌远离或趁门开强攻夺城）");
+                        world.EnsureNavGridReady();
+                        if ((recklessSally || highGroundSally) && !exitSeg.GateNoticeSent)
+                        {
+                            exitSeg.GateNoticeSent = true;
+                            world.PostTacticalNotice(highGroundSally
+                                ? "敌城守军察觉高地箭雨压制，开城派兵出击夺高！"
+                                : "敌军大开城门！守将率部出城迎战！（可诱敌远离或趁门开强攻夺城）");
+                        }
                     }
                 }
                 sq.AiState = StateAssault;
-                // If still inside courtyard and behind the gate, route cleanly through the open gate archway!
-                if (fort.ContainsInterior(center) && (center - gateSeg.Center).Dot(gateSeg.OutwardNormal) < -1.0f)
+                // Strictly route through the open breach/gate archway UNTIL both centroid and anchor are physically outside
+                // (never shortcut straight toward an enemy across an intact wall segment!).
+                bool stillInside = insideCourtyard || fort.ContainsInterior(sq.AnchorPos);
+                if (stillInside)
                 {
-                    var exitPt = gateSeg.Center + gateSeg.OutwardNormal * (gateSeg.HalfThickness + 4.0f);
-                    var goalPt = center.DistanceSquaredTo(gateSeg.Center) > 10.0f * 10.0f ? exitPt : target;
-                    issueMove(world, sq, goalPt, (target - center).Angle());
+                    var exitPt = exitSeg.Center + exitSeg.OutwardNormal * (exitSeg.HalfThickness + 5.5f);
+                    if (!world.IsPointTraversable(exitPt, sq.Faction))
+                        exitPt = exitSeg.Center + exitSeg.OutwardNormal * (exitSeg.HalfThickness + 3.2f);
+                    bool staleFlow = sq.FlowField != null && sq.FlowField.BuiltNavStamp != world.NavGrid.RebuildStamp;
+                    if (gateJustOpened || staleFlow || fort.ContainsInterior(sq.TargetPos))
+                        world.IssueSquadMoveOrder(sq.Id, exitPt, exitSeg.OutwardNormal.Angle());
+                    else
+                        issueMove(world, sq, exitPt, exitSeg.OutwardNormal.Angle());
                 }
                 else
                 {
-                    issueMove(world, sq, target, (target - center).Angle());
+                    var attackGoal = (recklessSally || highGroundSally)
+                        ? sallyTarget
+                        : ComputeSpreadAttackPoint(world, sq, defenderIsCav ? group?.Cavalry : group?.Infantry, center, sallyTarget, defenderIsCav);
+                    issueMove(world, sq, attackGoal, (sallyTarget - center).Angle());
                 }
                 return true;
             }
@@ -1810,7 +1985,7 @@ public sealed class AiTactics
         if (!sealedFort && breachedSeg != null && fort.ContainsInterior(center) && sq.UnitType != UnitDefs.Cavalry)
         {
             var plugPos = breachedSeg.Center - breachedSeg.OutwardNormal * 3.5f;
-            if (FieldGoal(world, plugPos))
+            if (FieldGoal(world, plugPos, center, isMounted: false))
             {
                 sq.AiState = StatePlugBreach;
                 issueMove(world, sq, plugPos, breachedSeg.OutwardNormal.Angle());
@@ -1819,6 +1994,244 @@ public sealed class AiTactics
         }
 
         return false;
+    }
+
+    private static FortressSystem.Fortress FindHostileFortressContaining(BattleWorld world, int myFaction, Vector2 pos)
+    {
+        if (world.Fortresses == null || world.Fortresses.IsEmpty()) return null;
+        foreach (var f in world.Fortresses.Fortresses)
+        {
+            if (f.IsCamp || !world.Diplomacy.IsHostile(myFaction, f.OwnerFaction)) continue;
+            if (f.ContainsInterior(pos) || (f.Bounds.HasPoint(pos) && world.Fortresses.IsOnWallTop(pos)))
+                return f;
+        }
+        return null;
+    }
+
+    private bool TryRecoverStuckOrUnreachable(
+        BattleWorld world, Squad sq, TacticalGroup group, Vector2 center,
+        ref Vector2 target, ref float dist, ref float facing, bool ranged, bool isMounted, float now,
+        Action<BattleWorld, Squad, Vector2, float> issueMove)
+    {
+        // 1. Check NavGrid reachability for targets inside the active window (prevents walking endlessly into cliffs/sealed walls!)
+        bool inNav = !world.NavGrid.IsTrivialFlat && world.NavGrid.IsPointInsideWindow(center, 4.0f) && world.NavGrid.IsPointInsideWindow(target, 4.0f);
+        if (inNav && !world.NavGrid.AreSameRegion(center, target, isMounted))
+        {
+            // 1-0. Friendly squad inside a friendly fortress trying to engage an enemy outside:
+            // open the nearest friendly gate / route out through the breach instead of stalling in a wall corner!
+            var myFort = FindFriendlyFortressContaining(world, sq.Faction, center);
+            if (myFort != null && !myFort.ContainsInterior(target) && !world.Fortresses.IsOnWallTop(center))
+            {
+                var exitSeg = FindBestFortressExit(world, myFort, center);
+                if (exitSeg != null && !ranged)
+                {
+                    bool opened = false;
+                    if (exitSeg.Kind == FortressSystem.KindGate && !exitSeg.IsBreached)
+                    {
+                        opened = world.Fortresses.SetGateOpen(world, exitSeg, true, holdSec: 12.0f);
+                        if (opened) world.EnsureNavGridReady();
+                    }
+                    var exitPt = exitSeg.Center + exitSeg.OutwardNormal * (exitSeg.HalfThickness + 5.5f);
+                    sq.AiState = StateAssault;
+                    if (opened)
+                        world.IssueSquadMoveOrder(sq.Id, exitPt, exitSeg.OutwardNormal.Angle());
+                    else
+                        issueMove(world, sq, exitPt, exitSeg.OutwardNormal.Angle());
+                    return true;
+                }
+            }
+
+            // 1A. Hostile fortress siege handling (breach -> deploy ladder -> bash gate / archer overwatch!)
+            var hostileFort = FindHostileFortressContaining(world, sq.Faction, target);
+            if (hostileFort != null)
+            {
+                if (ranged)
+                {
+                    var away = (center - hostileFort.Center);
+                    var dir = away.LengthSquared() > 0.01f ? away.Normalized() : -Vector2.FromAngle(facing);
+                    float wantDist = MathF.Max(hostileFort.OuterHalfSize.Length() + 10.0f, 24.0f);
+                    var rawSpot = hostileFort.Center + dir * wantDist;
+                    var spot = FindBestTerrainPoint(world, rawSpot, -dir, 8.0f, center, preferHigh: true, preferCover: true, isMounted: false);
+                    if (spot.IsFinite() && center.DistanceSquaredTo(spot) > 16.0f)
+                    {
+                        sq.AiState = StateScreen;
+                        issueMove(world, sq, spot, (target - spot).Angle());
+                    }
+                    else
+                    {
+                        if (sq.PathIndex < sq.PathWaypoints.Length) FieldOrders.Halt(world, sq);
+                        sq.AiState = StateVolley;
+                        sq.TargetFacing = facing;
+                        sq.FinalFacing = facing;
+                    }
+                    return true;
+                }
+
+                // Prefer any existing open breach or open gate first!
+                FortressSystem.WallSegment bestEntry = null;
+                float bestEntrySq = float.PositiveInfinity;
+                FortressSystem.WallSegment bestGate = null;
+                float bestGateSq = float.PositiveInfinity;
+                FortressSystem.WallSegment bestLadderWall = null;
+                float bestLadderSq = float.PositiveInfinity;
+                foreach (int segId in hostileFort.WallSegmentIds)
+                {
+                    var seg = world.Fortresses.WallSegments[segId];
+                    float dSq = center.DistanceSquaredTo(seg.Center);
+                    if ((seg.IsBreached || (seg.Kind == FortressSystem.KindGate && seg.IsGateOpen)) && dSq < bestEntrySq)
+                    { bestEntrySq = dSq; bestEntry = seg; }
+                    else if (seg.Kind == FortressSystem.KindGate && !seg.IsBreached && dSq < bestGateSq)
+                    { bestGateSq = dSq; bestGate = seg; }
+                    else if (!isMounted && seg.Kind == FortressSystem.KindWall && !seg.IsBreached && seg.LadderViable && dSq < bestLadderSq)
+                    { bestLadderSq = dSq; bestLadderWall = seg; }
+                }
+
+                if (bestEntry != null)
+                {
+                    var entryPt = bestEntry.Center;
+                    sq.AiState = StateAssault;
+                    issueMove(world, sq, entryPt, (hostileFort.KeepPos - entryPt).Angle());
+                    return true;
+                }
+                if (!isMounted && bestLadderWall != null && !world.Fortresses.FortressHasLadder(hostileFort.Id))
+                {
+                    // Infantry deploys siege ladder if already close to wall, or marches right up to the gate/wall!
+                    if (world.DeployLadderForSquad(sq.Id) >= 0)
+                    {
+                        sq.AiState = StateAssault;
+                        issueMove(world, sq, target, facing);
+                        return true;
+                    }
+                }
+                var siegeTarget = bestGate ?? bestLadderWall;
+                if (siegeTarget != null)
+                {
+                    if (!isMounted)
+                    {
+                        // Clicking directly on the gate triggers BattleWorld's siegeWallId gate-bashing cleanly!
+                        sq.AiState = StateAssault;
+                        world.IssueSquadMoveOrder(sq.Id, siegeTarget.Center, (-siegeTarget.OutwardNormal).Angle());
+                        return true;
+                    }
+                }
+            }
+
+            // 1B. Try retargeting to the closest reachable enemy in shared contacts!
+            var contacts = group != null ? group.SharedContacts : sq.AiContacts;
+            int bestReachId = -1;
+            Vector2 bestReachPos = Vector2.Inf;
+            float bestReachSq = float.PositiveInfinity;
+            foreach (var (eid, epos) in contacts)
+            {
+                if (world.IsInfiniteWorld && !world.NavGrid.IsPointInsideWindow(epos, 4.0f)) continue;
+                if (!world.NavGrid.AreSameRegion(center, epos, isMounted)) continue;
+                float dSq = center.DistanceSquaredTo(epos);
+                if (dSq < bestReachSq) { bestReachSq = dSq; bestReachId = eid; bestReachPos = epos; }
+            }
+            if (bestReachId >= 0)
+            {
+                sq.AiTarget = bestReachId;
+                target = bestReachPos;
+                dist = MathF.Sqrt(bestReachSq);
+                facing = dist > 0.01f ? (target - center).Angle() : sq.AnchorFacing;
+            }
+            else if (ranged && dist <= 40.0f)
+            {
+                // Archers can still shoot across cliffs/walls without trying to walk through them!
+                if (sq.PathIndex < sq.PathWaypoints.Length) FieldOrders.Halt(world, sq);
+                sq.AiState = StateVolley;
+                sq.TargetFacing = facing;
+                sq.FinalFacing = facing;
+                return true;
+            }
+            else
+            {
+                // No reachable enemy in same region: hold safely instead of thrashing failed pathfinding every 0.65s
+                if (sq.RouteFailed) { FieldOrders.Halt(world, sq); sq.AiState = StateGuard; }
+                return true;
+            }
+        }
+
+        // 2. Universal progress tracker for non-engaged moving AI squads (recovers from RouteFailed or 2.4s snags!)
+        bool isMovingOrder = sq.PathIndex < sq.PathWaypoints.Length || sq.AnchorPos.DistanceSquaredTo(sq.TargetPos) > 16.0f;
+        bool anyEngaged = false;
+        var k = world.Kernel;
+        foreach (int sid in sq.SoldierIds)
+            if (k.AliveArr[sid] != 0 && k.StateArr[sid] == 2) { anyEngaged = true; break; }
+
+        if (!isMovingOrder || anyEngaged)
+        {
+            _aiLastCheckPos[sq.Id] = center;
+            _aiLastProgressTime[sq.Id] = now;
+            return false;
+        }
+
+        if (!_aiLastCheckPos.TryGetValue(sq.Id, out var prevPos) || center.DistanceSquaredTo(prevPos) > 1.44f)
+        {
+            _aiLastCheckPos[sq.Id] = center;
+            _aiLastProgressTime[sq.Id] = now;
+            return false;
+        }
+
+        if (sq.RouteFailed || now - _aiLastProgressTime.GetValueOrDefault(sq.Id, now) >= 2.4f)
+        {
+            _aiLastProgressTime[sq.Id] = now;
+            // If stuck inside a friendly fortress courtyard while targeting an outside enemy, exit cleanly through the gate!
+            var stuckFort = FindFriendlyFortressContaining(world, sq.Faction, center);
+            if (stuckFort != null && !stuckFort.ContainsInterior(target) && !world.Fortresses.IsOnWallTop(center))
+            {
+                var exitSeg = FindBestFortressExit(world, stuckFort, center);
+                if (exitSeg != null)
+                {
+                    if (exitSeg.Kind == FortressSystem.KindGate && !exitSeg.IsBreached
+                        && world.Fortresses.SetGateOpen(world, exitSeg, true, holdSec: 12.0f))
+                        world.EnsureNavGridReady();
+                    var exitPt = exitSeg.Center + exitSeg.OutwardNormal * (exitSeg.HalfThickness + 5.5f);
+                    world.IssueSquadMoveOrder(sq.Id, exitPt, exitSeg.OutwardNormal.Angle());
+                    return true;
+                }
+            }
+            if (sq.AiState == StateFlankArc)
+            {
+                if (!_aiFlankFlipped.Add(sq.Id)) _aiFlankFlipped.Remove(sq.Id);
+                _flankArcStart.Remove(sq.Id);
+                _chargeCommitUntil[sq.Id] = now + 4.0f;
+                sq.AiState = StateFlankCharge;
+                issueMove(world, sq, target, facing);
+                return true;
+            }
+            var toGoal = (target - center);
+            var dir = toGoal.LengthSquared() > 0.01f ? toGoal.Normalized() : Vector2.FromAngle(facing);
+            ReadOnlySpan<float> angles = stackalloc float[] { 0.78f, -0.78f, 1.45f, -1.45f };
+            int parity = (sq.Id + (int)now) & 1;
+            for (int ai = 0; ai < angles.Length; ai++)
+            {
+                float ang = angles[parity == 0 ? ai : (ai ^ 1)];
+                var cand = center + dir.Rotated(ang) * 16.0f;
+                if (FieldGoal(world, cand, center, isMounted))
+                {
+                    world.IssueSquadMoveOrder(sq.Id, cand, (target - cand).Angle());
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Vector2 ComputeSpreadAttackPoint(
+        BattleWorld world, Squad sq, List<Squad> armList, Vector2 center, Vector2 target, bool isMounted)
+    {
+        if (armList == null || armList.Count < 2) return target;
+        float dist = center.DistanceTo(target);
+        if (dist <= 10.5f) return target;
+        int idx = armList.IndexOf(sq);
+        if (idx < 0) return target;
+        var toTgt = (target - center) / dist;
+        var side = toTgt.Orthogonal();
+        float latOff = (idx - (armList.Count - 1) * 0.5f) * 8.5f;
+        if (MathF.Abs(latOff) < 0.5f) return target;
+        var cand = target + side * latOff;
+        return FieldGoal(world, cand, center, isMounted) ? cand : target;
     }
 
     private void DecideArcher(
@@ -1926,12 +2339,13 @@ public sealed class AiTactics
             int idx = group.Cavalry.IndexOf(sq);
             if (idx >= 0) flankSign = (idx & 1) == 0 ? group.FlankParity : -group.FlankParity;
         }
+        if (_aiFlankFlipped.Contains(sq.Id)) flankSign = -flankSign;
 
         if (group != null && group.Doctrine == Doctrine.Defensive && !group.FrontlineEngaged && !group.AssaultCommitted && dist > 22.0f && group.Infantry.Count > 0)
         {
             var enemyToGroup = (group.GroupCenter - primaryTarget).Normalized();
             var side = enemyToGroup.Orthogonal() * flankSign;
-            var holdPt = FindBestTerrainPoint(world, group.GroupCenter + side * 16.0f, side, 6.0f, center, preferHigh: true, preferCover: true);
+            var holdPt = FindBestTerrainPoint(world, group.GroupCenter + side * 16.0f, side, 6.0f, center, preferHigh: true, preferCover: true, isMounted: true);
             if (holdPt.IsFinite())
             {
                 sq.AiState = StateScreen;
@@ -1949,12 +2363,12 @@ public sealed class AiTactics
         {
             var sideAxis = enemyFwd.Orthogonal() * flankSign;
             var rawFlank = primaryTarget + sideAxis * FlankArcSideDistM - enemyFwd * FlankArcDepthM;
-            var flankPt = FindBestTerrainPoint(world, rawFlank, sideAxis, 9.0f, center, preferHigh: true, preferCover: true);
+            var flankPt = FindBestTerrainPoint(world, rawFlank, sideAxis, 9.0f, center, preferHigh: true, preferCover: true, isMounted: true);
             if (!flankPt.IsFinite())
             {
                 sideAxis = -sideAxis;
                 flankPt = FindBestTerrainPoint(world, primaryTarget + sideAxis * FlankArcSideDistM - enemyFwd * FlankArcDepthM,
-                    sideAxis, 9.0f, center, preferHigh: true, preferCover: true);
+                    sideAxis, 9.0f, center, preferHigh: true, preferCover: true, isMounted: true);
             }
             if (flankPt.IsFinite() && center.DistanceSquaredTo(flankPt) > 100.0f)
             {
@@ -1970,7 +2384,8 @@ public sealed class AiTactics
         float myH = world.Terrain.GetHeight(center);
         float tgtH = world.Terrain.GetHeight(primaryTarget);
         sq.AiState = myH > tgtH + 1.5f ? StateDownhillCharge : StateFlankCharge;
-        issueMove(world, sq, primaryTarget, facing);
+        var chargeGoal = ComputeSpreadAttackPoint(world, sq, group?.Cavalry, center, primaryTarget, isMounted: true);
+        issueMove(world, sq, chargeGoal, (primaryTarget - center).Angle());
     }
 
     private void DecideInfantry(
@@ -2043,7 +2458,8 @@ public sealed class AiTactics
         }
 
         sq.AiState = committedAssault ? StateAssault : StatePursue;
-        issueMove(world, sq, target, facing);
+        var attackGoal = ComputeSpreadAttackPoint(world, sq, group?.Infantry, center, target, isMounted: false);
+        issueMove(world, sq, attackGoal, facing);
     }
 
     private static Vector2 FindNearbyForestEdge(BattleWorld world, Vector2 center, Vector2 threatPos, float radiusM)
@@ -2059,7 +2475,7 @@ public sealed class AiTactics
             for (float r = 10.0f; r <= radiusM; r += 14.0f)
             {
                 var p = center + Vector2.FromAngle(ang) * r;
-                if (!FieldGoal(world, p) || !world.Terrain.IsInForest(p)) continue;
+                if (!FieldGoal(world, p, center, isMounted: false) || !world.Terrain.IsInForest(p)) continue;
                 float score = (p - center).Normalized().Dot(dir) * 2.0f - r * 0.05f;
                 if (score > bestScore) { bestScore = score; best = p; }
             }
@@ -2079,7 +2495,7 @@ public sealed class AiTactics
             for (float r = 12.0f; r <= radiusM; r += 14.0f)
             {
                 var p = center + Vector2.FromAngle(ang) * r;
-                if (!FieldGoal(world, p)) continue;
+                if (!FieldGoal(world, p, center, isMounted: false)) continue;
                 float h = world.Terrain.GetHeight(p);
                 if (h > bestH) { bestH = h; best = p; }
             }
@@ -2098,7 +2514,7 @@ public sealed class AiTactics
     }
 
     private static Vector2 FindBestTerrainPoint(
-        BattleWorld world, Vector2 desired, Vector2 axis, float spreadM, Vector2 refPos, bool preferHigh, bool preferCover)
+        BattleWorld world, Vector2 desired, Vector2 axis, float spreadM, Vector2 refPos, bool preferHigh, bool preferCover, bool isMounted = false)
     {
         var fwd = axis.LengthSquared() > 0.001f ? axis.Normalized() : Vector2.Right;
         var right = fwd.Orthogonal();
@@ -2119,15 +2535,21 @@ public sealed class AiTactics
         for (int i = 0; i < candidates.Length; i++)
         {
             var p = candidates[i];
-            if (!FieldGoal(world, p)) continue;
+            if (!FieldGoal(world, p, refPos, isMounted)) continue;
 
             float score = i == 0 ? 0.35f : 0.0f;
             float h = world.Terrain.GetHeight(p);
             if (preferHigh) score += Math.Clamp((h - refH) * 1.45f, -4.5f, 8.5f);
             else score += Math.Clamp((h - refH) * 0.30f, -1.5f, 2.5f);
 
-            if (!riverFrozen && world.Terrain.IsShallowWater(p))
-                score -= 18.0f;
+            if (!riverFrozen)
+            {
+                float wd = world.Terrain.GetWaterDepth(p);
+                if (wd > TerrainField.DeepWaterDepth)
+                    score -= 34.0f;
+                else if (wd > TerrainField.ShallowWaterMin)
+                    score -= 18.0f;
+            }
 
             if (preferCover && world.Terrain.IsInForest(p))
                 score += 2.2f;

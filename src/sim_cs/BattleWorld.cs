@@ -23,7 +23,7 @@ public partial class BattleWorld : RefCounted
     public const int InfiniteStreamTickInterval = 15;
     public const float EncounterCellM = 96.0f;
     public const float EncounterChance = 0.46f;
-    public const int MaxStragglerAstarsPerTick = 1;
+    public const int MaxStragglerAstarsPerTick = 6;
     public const float DetourRepathCooldownS = 1.0f;
 
     [Flags]
@@ -680,7 +680,8 @@ public partial class BattleWorld : RefCounted
     public void IssueSquadMoveOrder(int squadId, Vector2 targetPos, float targetFacing,
         bool forceMarch = false, bool append = false, bool rallyMode = false,
         bool preservePending = false, bool forceFormation = false, bool preserveStandingOrder = false,
-        bool sprint = false, bool fromDeferred = false, bool keepFormationMarch = false)
+        bool sprint = false, bool fromDeferred = false, bool keepFormationMarch = false,
+        Vector2[] customWallSlots = null)
     {
         var sq = GetSquad(squadId);
         if (sq == null) return;
@@ -731,7 +732,13 @@ public partial class BattleWorld : RefCounted
         sq.HoldPosition = false;
         if (IsInfiniteWorld && sq.Faction != 0)
         {
-            if (!NavGrid.IsPointInsideWindow(sq.AnchorPos, 2.0f)) { FieldOrders.Halt(this, sq, false); return; }
+            if (!NavGrid.IsPointInsideWindow(sq.AnchorPos, 2.0f))
+            {
+                if (TryIssueOutOfWindowAiStep(sq, targetPos, targetFacing, forceMarch, sprint, marchKind, preservePending))
+                    return;
+                FieldOrders.Halt(this, sq, false);
+                return;
+            }
             if (NavGrid.BuiltTerrainVersion != TerrainVersion || NavGrid.BuiltStructureVersion != StructureVersion) EnsureNavGridReady();
         }
         else
@@ -792,6 +799,38 @@ public partial class BattleWorld : RefCounted
         }
 
         float wrappedFacing = Mathf.Wrap(targetFacing, -MathF.PI, MathF.PI);
+        Vector2[] appliedWallSlots = null;
+        bool destOnWall = !Fortresses.IsEmpty() && !rallyMode && siegeWallId < 0 && !groundOnly && IsOnWallTop(effectiveTarget);
+        if (destOnWall)
+        {
+            if (customWallSlots != null && customWallSlots.Length > 0)
+            {
+                appliedWallSlots = customWallSlots;
+                SquadSystem.ApplyWallFormationSlots(this, sq, appliedWallSlots, effectiveTarget, wrappedFacing);
+            }
+            else
+            {
+                var wallPrev = SquadSystem.BuildWallDeployPreview(this, effectiveTarget, wrappedFacing, aliveCnt, sq.Spacing);
+                if (wallPrev.Valid && wallPrev.WorldSlots.Length > 0)
+                {
+                    effectiveTarget = wallPrev.Center;
+                    if (float.IsFinite(wallPrev.AdaptedFacing))
+                        wrappedFacing = Mathf.Wrap(wallPrev.AdaptedFacing, -MathF.PI, MathF.PI);
+                    appliedWallSlots = wallPrev.WorldSlots;
+                    SquadSystem.ApplyWallFormationSlots(this, sq, appliedWallSlots, effectiveTarget, wrappedFacing);
+                }
+            }
+            forceFormation = true;
+        }
+        else if (sq.UsingWallFormation && !append)
+        {
+            sq.UsingWallFormation = false;
+            var liveIds = new List<int>(sq.SoldierIds.Count);
+            foreach (int sidW in sq.SoldierIds)
+                if (Kernel.AliveArr[sidW] != 0) liveIds.Add(sidW);
+            if (liveIds.Count > 0)
+                SquadSystem.RebuildSquadFormation(this, sq, liveIds);
+        }
         if (append && sq.PathWaypoints.Length > sq.PathIndex)
         {
             var tailOrigin = sq.PathWaypoints[^1];
@@ -821,6 +860,39 @@ public partial class BattleWorld : RefCounted
         bool keepColumnTrail = PrepareColumnForNewOrder(sq, effectiveTarget);
         float flowDistThresh = rallyMode ? 8.0f : 14.0f;
         bool nearFortOrder = !Fortresses.IsEmpty() && (Fortresses.IsNearAnyFortress(sq.AnchorPos, 6.0f) || Fortresses.IsNearAnyFortress(effectiveTarget, 6.0f));
+        if (nearFortOrder && siegeWallId < 0 && !destOnWall && !IsOnWallTop(sq.AnchorPos) && !IsOnWallTop(effectiveTarget))
+        {
+            // Automatically open the nearest intact friendly gate whenever a friendly ground squad
+            // crosses its own fortress perimeter and the NavGrid is currently disconnected (prevents
+            // FlowField region-redirect from dumping squads into the nearest inner wall corner!).
+            foreach (var f in Fortresses.Fortresses)
+            {
+                if (f.IsCamp) continue;
+                if (f.OwnerFaction != sq.Faction && !Diplomacy.IsAllied(f.OwnerFaction, sq.Faction)) continue;
+                bool startIn = f.ContainsInterior(sq.AnchorPos);
+                bool goalIn = f.ContainsInterior(effectiveTarget);
+                if (startIn == goalIn) continue;
+                if (!NavGrid.IsTrivialFlat && NavGrid.IsPointInsideWindow(sq.AnchorPos, 4.0f) && NavGrid.IsPointInsideWindow(effectiveTarget, 4.0f)
+                    && NavGrid.AreSameRegion(sq.AnchorPos, effectiveTarget, groundOnly))
+                    break;
+                FortressSystem.WallSegment bestGate = null;
+                float bestGateSq = float.PositiveInfinity;
+                foreach (int segId in f.WallSegmentIds)
+                {
+                    var seg = Fortresses.WallSegments[segId];
+                    if (seg.Kind != FortressSystem.KindGate || seg.IsBreached) continue;
+                    if (seg.Faction != sq.Faction && !Diplomacy.IsAllied(seg.Faction, sq.Faction)) continue;
+                    float dSq = sq.AnchorPos.DistanceSquaredTo(seg.Center);
+                    if (dSq < bestGateSq) { bestGateSq = dSq; bestGate = seg; }
+                }
+                if (bestGate != null)
+                {
+                    if (Fortresses.SetGateOpen(this, bestGate, true, holdSec: 12.0f))
+                        EnsureNavGridReady();
+                }
+                break;
+            }
+        }
         bool nearObsOrder = false;
         if (keepFormationMarch) forceFormation = true;
         sq.KeepFormationMarch = keepFormationMarch;
@@ -896,7 +968,12 @@ public partial class BattleWorld : RefCounted
         sq.OrderKind = marchKind;
         sq.IdleSleep = false; sq.SettleChecks = 0;
 
-        if (sq.Faction == 0 && !rallyMode && siegeWallId == -1)
+        if (appliedWallSlots != null && appliedWallSlots.Length > 0)
+        {
+            sq.OrderPreviewValid = true;
+            sq.OrderPreviewSlots = appliedWallSlots;
+        }
+        else if (sq.Faction == 0 && !rallyMode && siegeWallId == -1)
         {
             var livingLocal = new List<Vector2>(sq.SoldierIds.Count);
             foreach (int sidP in sq.SoldierIds)
@@ -917,6 +994,60 @@ public partial class BattleWorld : RefCounted
         sq.UseFlowMarch = activeFf != null;
     }
 
+    private bool TryIssueOutOfWindowAiStep(Squad sq, Vector2 targetPos, float targetFacing,
+        bool forceMarch, bool sprint, OrderKind marchKind, bool preservePending)
+    {
+        if (sq == null || sq.AnchorPos.DistanceSquaredTo(NavGrid.WindowCenter) > SimSleepRadiusM * SimSleepRadiusM)
+            return false;
+        var toGoal = targetPos - sq.AnchorPos;
+        float dist = toGoal.Length();
+        if (dist < 1.0f) return false;
+        var baseDir = toGoal / dist;
+        float stepLen = MathF.Min(36.0f, dist);
+
+        ReadOnlySpan<float> probeAngles = stackalloc float[] { 0.0f, 0.52f, -0.52f, 1.05f, -1.05f, 1.57f, -1.57f };
+        Vector2 chosen = Vector2.Inf;
+        foreach (float ang in probeAngles)
+        {
+            var dir = baseDir.Rotated(ang);
+            var mid = sq.AnchorPos + dir * (stepLen * 0.5f);
+            var end = sq.AnchorPos + dir * stepLen;
+            if (IsPointTraversable(mid, sq.Faction) && IsPointTraversable(end, sq.Faction))
+            {
+                chosen = end;
+                break;
+            }
+        }
+        if (!chosen.IsFinite()) return false;
+
+        if (!preservePending) sq.Orders.Cancel();
+        float wf = Mathf.Wrap(targetFacing, -MathF.PI, MathF.PI);
+        sq.PathStartPos = sq.AnchorPos;
+        sq.PathWaypoints = new[] { chosen };
+        sq.PathIndex = 0;
+        sq.FinalQueuedLegIndex = -1;
+        sq.AnchorDetour = Array.Empty<Vector2>();
+        sq.AnchorDetourIndex = 0;
+        sq.AnchorBlockedTime = 0.0f;
+        sq.AnchorRepathDelay = 0.0f;
+        sq.AnchorTrail = new[] { sq.AnchorPos };
+        sq.TargetPos = chosen;
+        sq.FinalFacing = wf;
+        sq.TargetFacing = wf;
+        sq.ForceMarch = forceMarch;
+        sq.Sprint = sprint;
+        sq.OrderKind = marchKind;
+        sq.RallyMarch = false;
+        sq.HasLongGoal = false;
+        sq.UseFlowMarch = false;
+        sq.FlowField = null;
+        sq.RouteFailed = false;
+        sq.IdleSleep = false;
+        sq.SettleChecks = 0;
+        foreach (int sid in sq.SoldierIds) Kernel.BeginMarchDirect(sid, forceMarch);
+        return true;
+    }
+
     private bool DirectMarchClear(Squad sq, Vector2 target)
     {
         var start = sq.AnchorPos;
@@ -924,6 +1055,22 @@ public partial class BattleWorld : RefCounted
         if (!IsInfiniteWorld || !NavGrid.IsStreamingWindow || distance > 28f ||
             !NavGrid.IsPointInsideWindow(start, 9) || !NavGrid.IsPointInsideWindow(target, 9) ||
             !IsOpenCorridorClear(start, target, sq.Faction)) return false;
+
+        // If any living soldier is far from AnchorPos (split/straggling squad), never skip FlowField!
+        float maxSpreadSq = 0.0f;
+        var farthestPos = start;
+        var k = Kernel;
+        foreach (int sid in sq.SoldierIds)
+        {
+            if (k.AliveArr[sid] == 0) continue;
+            float dx = k.PosXArr[sid] - start.X;
+            float dy = k.PosYArr[sid] - start.Y;
+            float dSq = dx * dx + dy * dy;
+            if (dSq > maxSpreadSq) { maxSpreadSq = dSq; farthestPos = new Vector2(k.PosXArr[sid], k.PosYArr[sid]); }
+        }
+        if (maxSpreadSq > 14.0f * 14.0f) return false;
+        if (maxSpreadSq > 64.0f && !IsOpenCorridorClear(farthestPos, target, sq.Faction)) return false;
+
         int steps = Math.Max(1, (int)MathF.Ceiling(distance * 2f / NavGrid.CellSize));
         for (int i = 0; i <= steps; ++i)
         {
@@ -1000,23 +1147,27 @@ public partial class BattleWorld : RefCounted
         bool spdChanged = MathF.Abs(spd - _lastEnvSpeedMult) > 0.005f;
         if (!(frozenChanged || visChanged || spdChanged)) return;
         _lastEnvFrozen = frz; _lastEnvVisionMult = vis; _lastEnvSpeedMult = spd;
+        if (Terrain != null) Terrain.RiverFrozen = frz;
         Kernel.SetEnvironmentConditions(spd, frz, vis);
-        if (frozenChanged) TerrainVersion++;
+        if (frozenChanged) { TerrainVersion++; StructureVersion++; }
         if (visChanged && FogOfWarEnabled) RefreshVision();
     }
 
-    private NavGrid.FlowField FindReusableFlowField(Squad sq, Vector2 goalPos)
+    private NavGrid.FlowField FindReusableFlowField(Squad sq, Vector2 goalPos, Vector2 farthestSoldier, bool spreadWide)
     {
         if (NavGrid.IsTrivialFlat) return null;
         int goalSnapped = NavGrid.SnapToPassable(goalPos, NavGrid.GoalSnapMaxRing);
         int goalReg = goalSnapped != -1 ? NavGrid.RegionId[goalSnapped] : 0;
         int mySnapped = NavGrid.SnapToPassable(sq.AnchorPos, NavGrid.GoalSnapMaxRing);
         if (mySnapped == -1) return null;
+        int farSnapped = spreadWide ? NavGrid.SnapToPassable(farthestSoldier, NavGrid.GoalSnapMaxRing) : mySnapped;
         foreach (var other in Squads)
         {
             if (!other.UseFlowMarch || other.FlowField == null || other.HasLongGoal) continue;
             var off = other.FlowField;
             if (!off.IsValidFor(NavGrid) || off.GoalRegion != goalReg || !off.RawGoalWorld.IsEqualApprox(goalPos) || off.NextCell[mySnapped] == -1)
+                continue;
+            if (spreadWide && (farSnapped == -1 || off.NextCell[farSnapped] == -1))
                 continue;
             if (off.CsOwnerSquadId >= 0 && !Kernel.HasValidFlowField(off.CsOwnerSquadId, off.BuiltNavStamp, off.GoalIdx))
                 continue;
@@ -1029,12 +1180,33 @@ public partial class BattleWorld : RefCounted
 
     public NavGrid.FlowField BuildSquadFlowField(Squad sq, Vector2 goalPos)
     {
-        var reused = FindReusableFlowField(sq, goalPos);
+        // Measure spread so FlowField covers EVERY living soldier, including rear/split stragglers!
+        float maxSpreadSq = 0.0f;
+        var farthestPos = sq.AnchorPos;
+        var k = Kernel;
+        foreach (int sid in sq.SoldierIds)
+        {
+            if (k.AliveArr[sid] == 0) continue;
+            float dx = k.PosXArr[sid] - sq.AnchorPos.X;
+            float dy = k.PosYArr[sid] - sq.AnchorPos.Y;
+            float dSq = dx * dx + dy * dy;
+            if (dSq > maxSpreadSq) { maxSpreadSq = dSq; farthestPos = new Vector2(k.PosXArr[sid], k.PosYArr[sid]); }
+        }
+        float maxSpread = MathF.Sqrt(maxSpreadSq);
+        bool spreadWide = maxSpread > 12.0f;
+
+        var reused = FindReusableFlowField(sq, goalPos, farthestPos, spreadWide);
         if (reused != null) return reused;
+
+        // If AnchorPos is already near goalPos while stragglers are far away, seed the A* spine from the farthest straggler!
+        var seedStart = (spreadWide && sq.AnchorPos.DistanceSquaredTo(goalPos) < 25.0f && NavGrid.IsPointInsideWindow(farthestPos, 4.0f))
+            ? farthestPos : sq.AnchorPos;
+        float extraBandCost = spreadWide ? 1e9f : MathF.Max(36.0f, maxSpread * 2.5f);
+
         ulong t0 = Time.GetTicksUsec();
-        var data = Kernel.NavGridInternal.BuildFullRegionFlowField(sq.Id, sq.AnchorPos.X, sq.AnchorPos.Y, goalPos.X, goalPos.Y,
+        var data = Kernel.NavGridInternal.BuildFullRegionFlowField(sq.Id, seedStart.X, seedStart.Y, goalPos.X, goalPos.Y,
             !Fortresses.IsEmpty(), Kernel.TerrainFieldInternal, Kernel.FortressFieldInternal,
-            out int nodesExp, out _, out bool clamped);
+            out int nodesExp, out _, out bool clamped, extraBandCost);
         PerfStats["nav_ms"] = PerfStats.GetValueOrDefault("nav_ms") + (Time.GetTicksUsec() - t0) / 1000.0f;
         NavGrid.LastNodesExpanded = nodesExp;
         NavGrid.LastGoalClampedToWindow = clamped;
@@ -1434,7 +1606,18 @@ public partial class BattleWorld : RefCounted
         {
             _activeTerrainCenters.Clear();
             foreach (var sq in Squads)
-                if (sq.SimActive && sq.SoldierIds.Count > 0) _activeTerrainCenters.Add(TerrainField.WorldToChunkCoord(sq.AnchorPos));
+            {
+                if (!sq.SimActive || sq.SoldierIds.Count == 0) continue;
+                _activeTerrainCenters.Add(TerrainField.WorldToChunkCoord(sq.AnchorPos));
+                if (!sq.IdleSleep)
+                {
+                    foreach (int sid in sq.SoldierIds)
+                    {
+                        if (Kernel.AliveArr[sid] != 0)
+                            _activeTerrainCenters.Add(TerrainField.WorldToChunkCoord(new Vector2(Kernel.PosXArr[sid], Kernel.PosYArr[sid])));
+                    }
+                }
+            }
             SyncTerrainChunksToKernel(NavGrid.Origin, NavGrid.Width, NavGrid.Height);
         }
         else SyncFixedTerrainToKernel();
@@ -1564,9 +1747,10 @@ public partial class BattleWorld : RefCounted
             _inSqBytes[bi + 3] = (byte)(sq.Sprint ? 2 : (sq.ForceMarch ? 1 : 0));
             _inSqBytes[bi + 4] = (byte)(sq.EnemyWithinMelee ? 1 : 0);
             _inSqBytes[bi + 5] = (byte)(sq.EnemyWithinRanged ? 1 : 0);
-            _inSqBytes[bi + 6] = (byte)(sq.UseFlowMarch && sq.FlowField != null && sq.FlowField.IsValidFor(NavGrid) && sq.ColumnBlend <= 0.0f ? 1 : 0);
+            _inSqBytes[bi + 6] = (byte)(sq.UseFlowMarch && sq.FlowField != null && sq.FlowField.IsValidFor(NavGrid) ? 1 : 0);
             _inSqBytes[bi + 7] = (byte)(UsesRallySlots(sq) ? 1 : 0);
-            _inSqBytes[bi + 8] = (byte)(sq.HasLongGoal ? 1 : 0);
+            bool sqOnRoad = Terrain != null && Terrain.RoadMasks.Count > 0 && Terrain.RoadSpeed(sq.AnchorPos) > 1.01f;
+            _inSqBytes[bi + 8] = (byte)((sq.HasLongGoal ? 1 : 0) | (sqOnRoad ? 2 : 0));
         }
 
         bool captureBleeds = BleedVfxRequested != null;
@@ -1645,13 +1829,16 @@ public partial class BattleWorld : RefCounted
                 var sq = GetSquad(Kernel.WorldSquadIdArr[sid]);
                 if (sq == null) continue;
                 var sPos = new Vector2(Kernel.PosXArr[sid], Kernel.PosYArr[sid]);
-                var goalPt = IsPointTraversable(sq.TargetPos) ? sq.TargetPos : sq.AnchorPos + new Vector2(Kernel.SlotOffXArr[sid], Kernel.SlotOffYArr[sid]).Rotated(sq.AnchorFacing);
+                var ownSlot = (sq.UseFlowMarch ? sq.TargetPos : sq.AnchorPos) + new Vector2(Kernel.SlotOffXArr[sid], Kernel.SlotOffYArr[sid]).Rotated(sq.UseFlowMarch ? sq.FinalFacing : sq.AnchorFacing);
+                bool preferOwnSlot = !sq.RallyMarch && IsPointTraversable(ownSlot, sq.Faction)
+                    && (sq.UsingWallFormation || sPos.DistanceSquaredTo(sq.TargetPos) <= 144.0f);
+                var goalPt = preferOwnSlot ? ownSlot : (IsPointTraversable(sq.TargetPos, sq.Faction) ? sq.TargetPos : ownSlot);
                 bool insideNav = !NavGrid.IsStreamingWindow || (NavGrid.IsPointInsideWindow(sPos, 4.0f) && NavGrid.IsPointInsideWindow(goalPt, 4.0f));
                 Kernel.StuckTimerArr[sid] = 0.0f;
                 used++;
                 if (insideNav && !sq.UseFlowMarch && !NavGrid.IsTrivialFlat && sq.FinalQueuedLegIndex < 0)
                 {
-                    var ff = BuildSquadFlowField(sq, goalPt);
+                    var ff = BuildSquadFlowField(sq, sq.TargetPos);
                     if (ff != null && ff.GoalIdx != -1) { sq.FlowField = ff; sq.UseFlowMarch = true; }
                 }
                 var detourGoal = sq.FinalQueuedLegIndex >= 0 ? sq.AnchorPos : goalPt;
@@ -1722,7 +1909,7 @@ public partial class BattleWorld : RefCounted
             sq.IdleTime += FixedDt;
             if (!sq.IdleSleep && checkSleep)
             {
-                bool allSettled = true, hasAlive = false, hasStraggler = false;
+                bool allSettled = true, hasAlive = false, hasStraggler = false, hasFarStraggler = false;
                 int aliveCnt = 0, progressCnt = 0;
                 var sumPos = Vector2.Zero;
                 var orig = sq.TargetPos;
@@ -1748,7 +1935,7 @@ public partial class BattleWorld : RefCounted
                     if (hasForts)
                     {
                         bool sOnWall = Fortresses.IsOnWallTop(sp);
-                        if (targetOnWall != sOnWall || Fortresses.GetRampKind(sp) == 2) { allSettled = false; progressCnt++; }
+                        if (targetOnWall != sOnWall || Fortresses.GetRampKind(sp) != 0) { allSettled = false; progressCnt++; }
                         else if (targetFortId != -1 && sq.IdleTime < 18.0f)
                         {
                             var tf = Fortresses.GetFortress(targetFortId);
@@ -1757,35 +1944,52 @@ public partial class BattleWorld : RefCounted
                     }
                     if (sq.RallyMarch)
                     {
+                        float dOrigSq = sp.DistanceSquaredTo(orig);
                         if (k.RallyParkedArr[sid] == 0)
                         {
                             allSettled = false;
-                            if (sp.DistanceSquaredTo(orig) > rallySettleR * rallySettleR && IsOpenCorridorClear(sp, orig, sq.Faction))
+                            if (dOrigSq > (rallySettleR + 2.0f) * (rallySettleR + 2.0f)) hasFarStraggler = true;
+                            if (dOrigSq > rallySettleR * rallySettleR && IsOpenCorridorClear(sp, orig, sq.Faction))
                                 hasStraggler = true;
                         }
-                        if (spdSq > 0.49f && sp.DistanceSquaredTo(orig) > 12.25f) progressCnt++;
+                        if (spdSq > 0.06f && dOrigSq > 4.0f) progressCnt++;
                     }
                     else
                     {
                         var slotW = orig + new Vector2(k.SlotOffXArr[sid], k.SlotOffYArr[sid]).Rotated(sq.FinalFacing);
                         float dSlSq = (slotW - sp).LengthSquared();
-                        if (dSlSq > 0.45f * 0.45f && IsPointTraversable(slotW, sq.Faction))
+                        bool slotTrav = IsPointTraversable(slotW, sq.Faction);
+                        if (dSlSq > 0.45f * 0.45f && slotTrav)
                         {
                             allSettled = false;
+                            if (dSlSq > 16.0f) hasFarStraggler = true;
                             if (dSlSq > 1.0f && IsOpenCorridorClear(sp, slotW, sq.Faction)) hasStraggler = true;
                         }
-                        if (dSlSq > 12.25f && spdSq > 0.49f) progressCnt++;
+                        else if (!slotTrav && sp.DistanceSquaredTo(orig) > 64.0f)
+                        {
+                            allSettled = false;
+                            hasFarStraggler = true;
+                        }
+                        if (dSlSq > 4.0f && spdSq > 0.06f) progressCnt++;
                     }
+                }
+                if (hasFarStraggler && !sq.UseFlowMarch && !NavGrid.IsTrivialFlat && !sq.HasLongGoal
+                    && sq.FinalQueuedLegIndex < 0 && sq.IdleTime >= 0.8f && NavGrid.IsPointInsideWindow(orig, 4.0f))
+                {
+                    var ff = BuildSquadFlowField(sq, orig);
+                    if (ff != null && ff.GoalIdx != -1) { sq.FlowField = ff; sq.UseFlowMarch = true; }
                 }
                 var centroid = aliveCnt > 0 ? sumPos / aliveCnt : orig;
                 float driftSq = centroid.DistanceSquaredTo(sq.PrevCentroid);
                 sq.PrevCentroid = centroid;
-                bool nearTarget = centroid.DistanceSquaredTo(orig) <= 81.0f || sq.IdleTime >= 20.0f;
+                bool nearTarget = centroid.DistanceSquaredTo(orig) <= 81.0f || sq.IdleTime >= 26.0f;
+                bool allowSettleWithFar = !hasFarStraggler || (sq.IdleTime >= 26.0f && progressCnt == 0 && driftSq < 0.04f);
+                int needChecks = hasFarStraggler ? 5 : 2;
                 if (hasAlive && allSettled) { sq.IdleSleep = true; sq.UseFlowMarch = false; sq.FlowField = null; }
-                else if (hasAlive && !hasStraggler && nearTarget && sq.IdleTime >= 1.6f && progressCnt == 0 && driftSq < 0.25f)
+                else if (hasAlive && !hasStraggler && allowSettleWithFar && nearTarget && sq.IdleTime >= 1.6f && progressCnt == 0 && driftSq < 0.25f)
                 {
                     sq.SettleChecks++;
-                    if (sq.SettleChecks >= 2)
+                    if (sq.SettleChecks >= needChecks)
                     {
                         foreach (int sid in sq.SoldierIds)
                         {
