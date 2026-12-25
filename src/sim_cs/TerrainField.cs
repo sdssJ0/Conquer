@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Conquerer.Data;
 using Godot;
 
@@ -28,7 +29,7 @@ public partial class TerrainField : RefCounted
     public const int ChunkGridN = 33;
     public const int ChunkHaloPad = 2;
     public const int ChunkHaloN = ChunkGridN + 2 * ChunkHaloPad;
-    public const int MaxCachedChunks = 256;
+    public const int MaxCachedChunks = 640;
 
     public const float CliffGradient = 0.85f;
     public const float CliffLineReach = 3.6f;
@@ -283,7 +284,67 @@ public partial class TerrainField : RefCounted
         _lastCx = -999999;
         _lastCy = -999999;
         _accessClock = 0;
+        _parallelWorkers = null;
         IsFlat = false;
+    }
+
+    private sealed class ParallelGenWorker
+    {
+        public WorldGen Gen;
+        public MacroWorldPlanner Planner;
+    }
+
+    private ParallelGenWorker[] _parallelWorkers;
+
+    private void EnsureParallelWorkers()
+    {
+        if (WorldGen == null) return;
+        int n = Math.Clamp(System.Environment.ProcessorCount - 1, 2, 6);
+        if (_parallelWorkers != null && _parallelWorkers.Length == n) return;
+        _parallelWorkers = new ParallelGenWorker[n];
+        for (int i = 0; i < n; i++)
+        {
+            var g = WorldGen.CopyForWorker();
+            _parallelWorkers[i] = new ParallelGenWorker
+            {
+                Gen = g,
+                Planner = MacroPlanner != null ? new MacroWorldPlanner(g) : null,
+            };
+        }
+    }
+
+    /// <summary>
+    /// Generates a batch of missing infinite-world chunks across CPU worker threads in parallel,
+    /// then installs them on the main thread via AcceptGenerated so 3D terrain &amp; minimap NEVER
+    /// display unloaded rectangular chasms or missing grey squares even during instant camera jumps.
+    /// </summary>
+    public void PrewarmChunksParallel(IReadOnlyList<Vector2I> missingCoords)
+    {
+        if (FieldMode != Mode.InfiniteStream || WorldGen == null || missingCoords == null || missingCoords.Count == 0) return;
+        if (missingCoords.Count == 1)
+        {
+            GetOrGenerateChunk(missingCoords[0]);
+            return;
+        }
+        EnsureParallelWorkers();
+        int count = missingCoords.Count;
+        var built = new TerrainChunk[count];
+        var workers = _parallelWorkers;
+        int wCount = workers.Length;
+
+        Parallel.For(0, wCount, wi =>
+        {
+            var w = workers[wi];
+            for (int idx = wi; idx < count; idx += wCount)
+            {
+                var ch = new TerrainChunk(missingCoords[idx]);
+                w.Gen.FillChunk(ch, w.Planner);
+                built[idx] = ch;
+            }
+        });
+
+        for (int i = 0; i < count; i++)
+            if (built[i] != null) AcceptGenerated(built[i]);
     }
 
     public static Vector2I WorldToChunkCoord(Vector2 pos) => new(
@@ -300,6 +361,12 @@ public partial class TerrainField : RefCounted
         _lastCy = cy;
         _lastChunk = ch;
         return ch;
+    }
+
+    public void TouchChunk(Vector2I coord)
+    {
+        if (Chunks.TryGetValue(coord, out var ch))
+            ch.LastAccessStamp = _accessClock;
     }
 
     public TerrainChunk GetOrGenerateChunk(Vector2I coord)
@@ -641,6 +708,8 @@ public partial class TerrainField : RefCounted
                 riverSdf = 999.0f; waterSurfaceH = 2.0f; waterFlow = Vector2.Zero;
                 return false;
             }
+            // Keep visible chunks hot in LRU so EvictLruChunk() never evicts onscreen terrain!
+            chunk.LastAccessStamp = _accessClock;
             float fx = Math.Clamp((pos.X - chunk.Origin.X) * 0.5f, 0.0f, ChunkGridN - 1);
             float fy = Math.Clamp((pos.Y - chunk.Origin.Y) * 0.5f, 0.0f, ChunkGridN - 1);
             int x0 = Math.Min((int)MathF.Floor(fx), ChunkGridN - 2);

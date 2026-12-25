@@ -699,6 +699,7 @@ public partial class TerrainLayer : Node2D
             {
                 var coord = new Vector2I(cx, cy);
                 if (!ChunkNodes.ContainsKey(coord)) PendingChunks.Add(coord);
+                else terrain?.TouchChunk(coord);
             }
 
         var visibleRect = new Rect2I(visMinX, visMinY, visMaxX - visMinX + 1, visMaxY - visMinY + 1);

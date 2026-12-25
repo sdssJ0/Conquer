@@ -197,6 +197,7 @@ public partial class BattlefieldView3D : Node3D
     private int _combatVfxCursor;
     private int _combatVfxCount;
     private readonly Dictionary<int, (Vector2 LastPos, float TrailAccum, int StationaryCount, Queue<int> Slots)> _hoofTrackers = new();
+    private readonly List<Vector2I> _missingTerrainChunks = new();
     private TerrainField _lastDecalTerrainRef;
     private ShaderMaterial _bloodDecalMat;
     private ShaderMaterial _trackDecalMat;
@@ -1165,16 +1166,26 @@ public partial class BattlefieldView3D : Node3D
         int rows = cols;
         EnsureTerrainBuffers(cols);
 
-        // Pre-warm overlapping chunks ONLY on first terrain load; during live camera panning,
-        // read strictly from already-resident chunks so dragging camera NEVER stalls on cold chunk generation!
-        if (firstInit && terrain.FieldMode == TerrainField.Mode.InfiniteStream)
+        // Ensure EVERY chunk overlapping the 3D mesh window is resident BEFORE vertex sampling:
+        // - During normal panning, TerrainLayer background workers already preloaded them (missing == 0 -> 0ms!).
+        // - On first load, fast camera drag, or minimap teleport, generate missing chunks in parallel across CPU cores
+        //   so mountains & minimap NEVER show vertical rectangular 3.2m trenches or grey unloaded holes!
+        if (terrain.FieldMode == TerrainField.Mode.InfiniteStream)
         {
             var loC = TerrainField.WorldToChunkCoord(new Vector2(baseGx * step, baseGz * step));
             var hiC = TerrainField.WorldToChunkCoord(new Vector2((baseGx + cols - 1) * step, (baseGz + rows - 1) * step));
+            _missingTerrainChunks.Clear();
             for (int cy = loC.Y; cy <= hiC.Y; cy++)
                 for (int cx = loC.X; cx <= hiC.X; cx++)
-                    terrain.GetOrGenerateChunk(new Vector2I(cx, cy));
-            _lastTerrainChunkVer = terrain.ChunkVersion;
+                {
+                    var cc = new Vector2I(cx, cy);
+                    if (!terrain.Chunks.ContainsKey(cc)) _missingTerrainChunks.Add(cc);
+                }
+            if (_missingTerrainChunks.Count > 0)
+            {
+                terrain.PrewarmChunksParallel(_missingTerrainChunks);
+                _lastTerrainChunkVer = terrain.ChunkVersion;
+            }
         }
 
         bool isFixedGrid = terrain.FieldMode == TerrainField.Mode.FixedGrid;

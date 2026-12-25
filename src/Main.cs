@@ -453,8 +453,9 @@ public partial class Main : Node2D
         CommandController.PruneInvalidSelections();
         float renderSimTime = World.SimTime + MathF.Min(_accumulator, BattleWorld.FixedDt);
         var ist = CommandController.BuildInteractionState();
-        // Expand FoW texture coverage in tilted 2.5D perspective only when FoW is enabled!
-        var viewHalfFor2D = (Is25DMode && World.FogOfWarEnabled) ? viewHalfM * 1.48f : viewHalfM;
+        // Keep 2.5D tilted perspective frustum pre-streamed (1.48x with FoW for fog margin, 1.38x without FoW)
+        // — 2D drawing itself is skipped in lightMode25D so expanding TerrainLayer preload adds zero draw cost!
+        var viewHalfFor2D = Is25DMode ? viewHalfM * (World.FogOfWarEnabled ? 1.48f : 1.38f) : viewHalfM;
         BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfFor2D, activeZoom, TimeScale <= 0.0f, true, renderSimTime, lightMode25D: Is25DMode);
         if (Is25DMode && BattlefieldView3D != null)
         {
