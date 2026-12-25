@@ -145,9 +145,9 @@ public partial class CameraController3D : Node3D
             return new Vector2(hit.X, hit.Z);
         }
 
-        // March from top terrain bound (y = 42m) down to bottom bound (y = -8m)
-        float tStart = MathF.Max(0.5f, (42.0f - origin.Y) / dir.Y);
-        float tEnd = MathF.Min(780.0f, (-8.0f - origin.Y) / dir.Y);
+        // March from top terrain bound (y = 88m for 63m+ alpine peaks!) down to bottom bound (y = -8m)
+        float tStart = MathF.Max(0.5f, (88.0f - origin.Y) / dir.Y);
+        float tEnd = MathF.Min(920.0f, (-8.0f - origin.Y) / dir.Y);
         if (tEnd <= tStart)
         {
             float t0 = -origin.Y / dir.Y;
@@ -348,8 +348,11 @@ public partial class CameraController3D : Node3D
     private void ApplyCameraTransform()
     {
         if (Camera == null) return;
+        if (!float.IsFinite(FocusMeters.X) || !float.IsFinite(FocusMeters.Y))
+            FocusMeters = Vector2.Zero;
+
         float focusY = Terrain != null && !Terrain.IsFlat
-            ? MathF.Max(0.0f, Terrain.GetHeight(FocusMeters) * 0.65f)
+            ? MathF.Max(0.0f, Terrain.GetHeight(FocusMeters) * 0.72f)
             : 0.0f;
         var target = new Vector3(FocusMeters.X, focusY, FocusMeters.Y);
 
@@ -359,6 +362,13 @@ public partial class CameraController3D : Node3D
 
         // Yaw=0 puts camera South (+Z) looking North (-Z), matching 2D top-down North-up!
         var camPos = target + new Vector3(MathF.Sin(YawRad) * horizDist, vertDist, MathF.Cos(YawRad) * horizDist);
+        if (Terrain != null && !Terrain.IsFlat)
+        {
+            // Never allow camera to clip underground into towering 60m mountain flanks!
+            float camGroundY = Terrain.GetHeight(new Vector2(camPos.X, camPos.Z));
+            if (camPos.Y < camGroundY + 14.0f)
+                camPos.Y = camGroundY + 14.0f;
+        }
         Camera.LookAtFromPosition(camPos, target, Vector3.Up);
     }
 }

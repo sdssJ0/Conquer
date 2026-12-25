@@ -56,9 +56,9 @@ public partial class Battlefield25DAudit : SceneTree
                     var fortPos = _game.World.Fortresses.Fortresses.Count > 0
                         ? _game.World.Fortresses.Fortresses[0].KeepPos
                         : Vector2.Zero;
-                    _game.Camera3D.FocusOnMeters(fortPos + new Vector2(-16.0f, 4.0f));
-                    _game.Camera3D.SetDistanceImmediate(96.0f);
-                    _game.Camera3D.SetYawImmediate(-0.28f); // classic ~16° isometric 3/4 fortress angle!
+                    _game.Camera3D.FocusOnMeters(fortPos + new Vector2(-26.0f, 2.0f));
+                    _game.Camera3D.SetDistanceImmediate(86.0f);
+                    _game.Camera3D.SetYawImmediate(-0.26f); // classic ~15° isometric 3/4 view showing river, troops & castle!
                     _game.World.EnvClock.SetTimeOfDay(0.44f);
                     _game.World.SyncEnvConditions();
                     break;

@@ -74,6 +74,9 @@ public partial class BattlefieldView3D : Node3D
     private MultiMeshInstance3D _arrowBatch;
     private MultiMeshInstance3D _selectRingBatch;
     private MultiMeshInstance3D _previewDotBatch;
+    private MeshInstance3D _overlayLinesMesh;
+    private ImmediateMesh _overlayLinesIm;
+    private StandardMaterial3D _overlayLinesMat;
 
     private ShaderMaterial _stoneWallMat;
     private ShaderMaterial _stoneTrimMat;
@@ -405,12 +408,35 @@ public partial class BattlefieldView3D : Node3D
 
         var dotMesh = new CylinderMesh { TopRadius = 0.36f, BottomRadius = 0.36f, Height = 0.08f, RadialSegments = 8, Material = _previewMat };
         _previewDotBatch = CreateBatch("PreviewDots25D", dotMesh, MaxMarkerProxies, true, castShadow: false);
+
+        _overlayLinesIm = new ImmediateMesh();
+        _overlayLinesMat = new StandardMaterial3D
+        {
+            VertexColorUseAsAlbedo = true,
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            NoDepthTest = true,
+        };
+        _overlayLinesMesh = new MeshInstance3D
+        {
+            Name = "OverlayLines25D",
+            Mesh = _overlayLinesIm,
+            MaterialOverride = _overlayLinesMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            Visible = false,
+        };
+        AddChild(_overlayLinesMesh);
     }
 
     public override void _Ready()
     {
         var vp = GetViewport();
-        if (vp != null) vp.Msaa3D = Viewport.Msaa.Msaa2X;
+        if (vp != null)
+        {
+            // Avoid D3D12 MSAA + DEPTH_TEXTURE/SCREEN_TEXTURE resolve flicker on transparent water!
+            vp.Msaa3D = Viewport.Msaa.Disabled;
+            vp.ScreenSpaceAA = Viewport.ScreenSpaceAAEnum.Fxaa;
+        }
     }
 
     public void SetActive(bool active)
@@ -521,16 +547,21 @@ public partial class BattlefieldView3D : Node3D
         _rockMat?.SetShaderParameter("season_snow", st.Snow);
         _currentSeasonSnow = st.Snow;
 
-        // Optical 3D water sky reflection & seasonal color tinting (follows day / golden dusk / moonlit night!)
+        // Optical 3D water sky reflection, real sun glint angle & seasonal tinting
         if (_waterMat != null)
         {
-            var skyRef = new Color(0.42f, 0.64f, 0.82f)
-                .Lerp(new Color(0.84f, 0.58f, 0.38f), lowSun * 0.58f)
-                .Lerp(new Color(0.12f, 0.20f, 0.36f), night);
+            var skyRef = new Color(0.42f, 0.68f, 0.86f)
+                .Lerp(new Color(0.88f, 0.62f, 0.42f), lowSun * 0.62f)
+                .Lerp(new Color(0.12f, 0.22f, 0.38f), night);
             if (weather == WorldClock.Weather.Rain || weather == WorldClock.Weather.Fog)
                 skyRef = skyRef.Lerp(new Color(0.46f, 0.54f, 0.60f), 0.45f);
-            var shallowCol = new Color(0.14f * st.WaterTint.R, 0.48f * st.WaterTint.G, 0.52f * st.WaterTint.B);
-            var deepCol = new Color(0.04f * st.WaterTint.R, 0.17f * st.WaterTint.G, 0.29f * st.WaterTint.B);
+            var shallowCol = new Color(0.18f * st.WaterTint.R, 0.62f * st.WaterTint.G, 0.64f * st.WaterTint.B);
+            var deepCol = new Color(0.05f * st.WaterTint.R, 0.24f * st.WaterTint.G, 0.36f * st.WaterTint.B);
+            var glintCol = daySunCol.Lerp(new Color(0.65f, 0.80f, 1.0f), night);
+            float glintEnergy = Mathf.Lerp(1.15f, 0.42f, night) * Mathf.Lerp(1.0f, 0.22f, weatherSoften);
+            _waterMat.SetShaderParameter("sun_dir_world", toLight);
+            _waterMat.SetShaderParameter("sun_glint_col", new Vector3(glintCol.R, glintCol.G, glintCol.B));
+            _waterMat.SetShaderParameter("sun_glint_energy", glintEnergy);
             _waterMat.SetShaderParameter("sky_reflect_col", new Vector3(skyRef.R, skyRef.G, skyRef.B));
             _waterMat.SetShaderParameter("shallow_tint", new Vector3(shallowCol.R, shallowCol.G, shallowCol.B));
             _waterMat.SetShaderParameter("deep_tint", new Vector3(deepCol.R, deepCol.G, deepCol.B));
@@ -708,15 +739,15 @@ public partial class BattlefieldView3D : Node3D
                 if (isFixedGrid)
                 {
                     if (waterDepth > 0.005f)
-                        bedCarve = 0.22f + waterDepth * 1.12f;
-                    else if (riverGeo.X < 2.4f)
-                        bedCarve = (1.0f - SmoothStep(0.0f, 2.4f, riverGeo.X)) * 0.18f;
-                    surfY = -0.14f;
+                        bedCarve = 0.46f + waterDepth * 1.25f;
+                    else if (riverGeo.X < 2.8f)
+                        bedCarve = (1.0f - SmoothStep(0.0f, 2.8f, riverGeo.X)) * 0.40f;
+                    surfY = -0.34f;
                 }
                 else
                 {
                     if (waterDepth > 0.005f)
-                        bedCarve = waterDepth * 0.20f;
+                        bedCarve = waterDepth * 0.32f;
                     surfY = terrain.GetWaterSurfaceHeight(p);
                 }
 
@@ -836,8 +867,9 @@ public partial class BattlefieldView3D : Node3D
         arrays[(int)Mesh.ArrayType.Color] = _colors;
         arrays[(int)Mesh.ArrayType.Index] = _indices;
 
-        _terrainArrayMesh.ClearSurfaces();
-        _terrainArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        var freshTerrainMesh = new ArrayMesh();
+        freshTerrainMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        _terrainArrayMesh = freshTerrainMesh;
         _terrainMesh.Mesh = _terrainArrayMesh;
         _terrainMesh.Position = Vector3.Zero;
 
@@ -912,8 +944,9 @@ public partial class BattlefieldView3D : Node3D
         wArrays[(int)Mesh.ArrayType.Color] = _waterCols.ToArray();
         wArrays[(int)Mesh.ArrayType.Index] = _waterIndices.ToArray();
 
-        _waterArrayMesh.ClearSurfaces();
-        _waterArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, wArrays);
+        var freshWaterMesh = new ArrayMesh();
+        freshWaterMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, wArrays);
+        _waterArrayMesh = freshWaterMesh;
         _waterMesh.Mesh = _waterArrayMesh;
         _waterMesh.Visible = true;
     }
@@ -1110,8 +1143,9 @@ public partial class BattlefieldView3D : Node3D
         rArrays[(int)Mesh.ArrayType.Normal] = _rockTriNorms.ToArray();
         rArrays[(int)Mesh.ArrayType.Color] = _rockTriCols.ToArray();
 
-        _rockArrayMesh.ClearSurfaces();
-        _rockArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, rArrays);
+        var freshRockMesh = new ArrayMesh();
+        freshRockMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, rArrays);
+        _rockArrayMesh = freshRockMesh;
         _rockMesh.Mesh = _rockArrayMesh;
         _rockMesh.Visible = true;
     }
@@ -1166,6 +1200,44 @@ public partial class BattlefieldView3D : Node3D
                 bMm.SetInstanceTransform(bCount, new Transform3D(basis, new Vector3(p.X, h + sy * 0.26f, p.Y)));
                 float tint = Mathf.Lerp(0.86f, 1.08f, Hash2D(gx, gz, 97));
                 bMm.SetInstanceColor(bCount, new Color(tint, tint * 0.97f, tint * 0.92f, 1.0f));
+                bCount++;
+            }
+        }
+
+        // Real 3D riverbank boulders & submerged riverbed cobble rocks (visible right through clear 3D water!)
+        bool isFixedMap = terrain.FieldMode == TerrainField.Mode.FixedGrid;
+        const float rCell = 5.4f;
+        int rx0 = (int)MathF.Floor((centerM.X - halfSpanM) / rCell);
+        int rx1 = (int)MathF.Ceiling((centerM.X + halfSpanM) / rCell);
+        int rz0 = (int)MathF.Floor((centerM.Y - halfSpanM) / rCell);
+        int rz1 = (int)MathF.Ceiling((centerM.Y + halfSpanM) / rCell);
+        for (int gz = rz0; gz <= rz1 && bCount < MaxBoulderProxies; gz++)
+        {
+            for (int gx = rx0; gx <= rx1 && bCount < MaxBoulderProxies; gx++)
+            {
+                if (Hash2D(gx, gz, 311) > 0.44f) continue;
+                var p = new Vector2(
+                    (gx + 0.5f) * rCell + (Hash2D(gx, gz, 313) - 0.5f) * (rCell * 0.80f),
+                    (gz + 0.5f) * rCell + (Hash2D(gx, gz, 317) - 0.5f) * (rCell * 0.80f));
+                float wd = terrain.GetWaterDepth(p);
+                float rDist = terrain.GetRiverGeometry(p).X;
+                bool isBankOrBed = wd > 0.04f || (rDist >= -0.2f && rDist <= 1.8f);
+                if (!isBankOrBed) continue;
+
+                float h = terrain.GetHeight(p);
+                float bedY = isFixedMap
+                    ? h - (wd > 0.005f ? (0.46f + wd * 1.25f) : (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, rDist))) * 0.40f)
+                    : h - wd * 0.32f;
+
+                float rScale = Mathf.Lerp(0.32f, 0.82f, Hash2D(gx, gz, 331)) * (wd > 0.45f ? 0.85f : 1.0f);
+                float sx = rScale * Mathf.Lerp(0.95f, 1.45f, Hash2D(gx, gz, 337));
+                float sz = rScale * Mathf.Lerp(0.85f, 1.35f, Hash2D(gx, gz, 347));
+                float sy = rScale * Mathf.Lerp(0.36f, 0.62f, Hash2D(gx, gz, 349));
+                var basis = new Basis(Vector3.Up, Hash2D(gx, gz, 353) * MathF.Tau) * Basis.FromScale(new Vector3(sx, sy, sz));
+                bMm.SetInstanceTransform(bCount, new Transform3D(basis, new Vector3(p.X, bedY + sy * 0.28f, p.Y)));
+                float wetShade = wd > 0.04f ? 0.62f : 0.78f;
+                float tint = Mathf.Lerp(0.84f, 1.08f, Hash2D(gx, gz, 359)) * wetShade;
+                bMm.SetInstanceColor(bCount, new Color(tint * 0.92f, tint * 0.95f, tint * 0.88f, 1.0f));
                 bCount++;
             }
         }
@@ -1513,9 +1585,9 @@ public partial class BattlefieldView3D : Node3D
                 if (wd > TerrainField.ShallowWaterMin)
                 {
                     if (_currentSeasonSnow > 0.45f)
-                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? -0.12f : terrain.GetWaterSurfaceHeight(sp);
+                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? -0.32f : terrain.GetWaterSurfaceHeight(sp);
                     else if (terrain.FieldMode == TerrainField.Mode.FixedGrid)
-                        effY -= MathF.Min(0.55f, wd * 0.65f);
+                        effY -= MathF.Min(0.75f, 0.34f + wd * 0.55f);
                 }
                 else if (baseY > 4.5f)
                 {
@@ -1610,25 +1682,81 @@ public partial class BattlefieldView3D : Node3D
     private void SyncPreviewMarkers(BattleWorld world, InteractionState interaction)
     {
         var mm = _previewDotBatch.Multimesh;
+        var terrain = world.Terrain;
+
+        // 3D Ground Box-Selection Outline + RMB Command Guide Lines (restores full 2.5D UI feedback!)
+        _overlayLinesIm.ClearSurfaces();
+        bool hasLines = false;
+        void BeginLinesIfNeeded()
+        {
+            if (hasLines) return;
+            _overlayLinesIm.SurfaceBegin(Mesh.PrimitiveType.Lines);
+            hasLines = true;
+        }
+        float SampleOverlayY(Vector2 p)
+        {
+            float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
+            if (terrain != null && !terrain.IsFlat && h > 4.5f)
+            {
+                float sl = terrain.GetGradient(p).Length();
+                float rm = EvalRockMaskAt(terrain, null, p, h, sl);
+                if (rm > 0.22f) h = MathF.Max(h, EvalMonolithVisualY(p.X, p.Y, h, sl, rm));
+            }
+            return h + 0.35f;
+        }
+        void AddGroundSegment(Vector2 a, Vector2 b, Color col, int steps = 8)
+        {
+            BeginLinesIfNeeded();
+            _overlayLinesIm.SurfaceSetColor(col);
+            for (int i = 0; i < steps; i++)
+            {
+                var p0 = a.Lerp(b, (float)i / steps);
+                var p1 = a.Lerp(b, (float)(i + 1) / steps);
+                _overlayLinesIm.SurfaceAddVertex(new Vector3(p0.X, SampleOverlayY(p0), p0.Y));
+                _overlayLinesIm.SurfaceAddVertex(new Vector3(p1.X, SampleOverlayY(p1), p1.Y));
+            }
+        }
+
+        if (interaction != null && interaction.IsBoxSelecting && interaction.SelectionRectWorld.Size.LengthSquared() > 0.05f)
+        {
+            var r = interaction.SelectionRectWorld;
+            var cBox = interaction.IsSoldierBox ? new Color(0.35f, 0.78f, 1.0f, 0.92f) : new Color(0.98f, 0.84f, 0.30f, 0.95f);
+            var tl = r.Position;
+            var tr = new Vector2(r.End.X, r.Position.Y);
+            var br = r.End;
+            var bl = new Vector2(r.Position.X, r.End.Y);
+            AddGroundSegment(tl, tr, cBox, 6);
+            AddGroundSegment(tr, br, cBox, 6);
+            AddGroundSegment(br, bl, cBox, 6);
+            AddGroundSegment(bl, tl, cBox, 6);
+        }
+
         if (interaction?.PreviewOrders == null || interaction.PreviewOrders.Count == 0)
         {
             mm.VisibleInstanceCount = 0;
+            if (hasLines) _overlayLinesIm.SurfaceEnd();
+            _overlayLinesMesh.Visible = hasLines;
             return;
         }
-        var terrain = world.Terrain;
+
         int count = 0;
         foreach (var item in interaction.PreviewOrders)
         {
             var col = !item.PreviewValid
                 ? new Color(0.92f, 0.28f, 0.24f, 0.85f)
                 : (item.Mode == "detach" ? new Color(0.28f, 0.65f, 0.96f, 0.85f) : new Color(0.95f, 0.74f, 0.22f, 0.85f));
+            var guideCol = (item.GuideEnemyId >= 0 || item.GuideSiege)
+                ? new Color(0.95f, 0.28f, 0.22f, 0.92f)
+                : col;
+            if (float.IsFinite(item.GuideOrigin.X) && item.GuideOrigin.DistanceSquaredTo(item.TargetPos) > 1.0f)
+                AddGroundSegment(item.GuideOrigin, item.TargetPos, guideCol, 10);
+
             if (item.WorldSlots != null && item.WorldSlots.Length > 0)
             {
                 for (int i = 0; i < item.WorldSlots.Length && count < MaxMarkerProxies; i++)
                 {
                     var p = item.WorldSlots[i];
-                    float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
-                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, h + 0.14f, p.Y)));
+                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, SampleOverlayY(p) - 0.18f, p.Y)));
                     mm.SetInstanceColor(count, col);
                     count++;
                 }
@@ -1640,14 +1768,15 @@ public partial class BattlefieldView3D : Node3D
                 {
                     var l = item.LocalSlots[i];
                     var p = item.TargetPos + new Vector2(l.X * c - l.Y * s, l.X * s + l.Y * c);
-                    float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
-                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, h + 0.14f, p.Y)));
+                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, SampleOverlayY(p) - 0.18f, p.Y)));
                     mm.SetInstanceColor(count, col);
                     count++;
                 }
             }
         }
         mm.VisibleInstanceCount = count;
+        if (hasLines) _overlayLinesIm.SurfaceEnd();
+        _overlayLinesMesh.Visible = hasLines;
     }
 
     private void SyncFireLights(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM, float clockSec)
@@ -1832,13 +1961,13 @@ public partial class BattlefieldView3D : Node3D
         Q(v100, v101, v111, v110); Q(v001, v000, v010, v011);
     }
 
+    // Clean iconic geometric tabletop wargame tokens:
+    //   Infantry = Sphere (球) | Archer = Triangular Pyramid (三棱锥) | Cavalry/General = Horizontal Capsule (胶囊型)
     private static ArrayMesh BuildInfantryPawnMesh(Material mat)
     {
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
-        AppendPrismBox(st, new Vector3(0.0f, 0.42f, 0.0f), new Vector3(0.46f, 0.84f, 0.52f)); // body
-        AppendLobe(st, new Vector3(0.0f, 0.98f, 0.0f), new Vector3(0.24f, 0.24f, 0.24f), 6, 3); // helmet head
-        AppendPrismBox(st, new Vector3(0.30f, 0.48f, 0.08f), new Vector3(0.10f, 0.62f, 0.56f)); // front shield (+X facing)
+        AppendLobe(st, new Vector3(0.0f, 0.42f, 0.0f), new Vector3(0.42f, 0.42f, 0.42f), 12, 7);
         return st.Commit();
     }
 
@@ -1846,9 +1975,18 @@ public partial class BattlefieldView3D : Node3D
     {
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
-        AppendPrismBox(st, new Vector3(-0.04f, 0.42f, 0.0f), new Vector3(0.40f, 0.84f, 0.46f)); // agile torso
-        AppendLobe(st, new Vector3(-0.02f, 0.98f, 0.0f), new Vector3(0.22f, 0.24f, 0.22f), 6, 3); // hooded head
-        AppendPrismBox(st, new Vector3(0.32f, 0.62f, 0.0f), new Vector3(0.08f, 0.78f, 0.12f)); // forward bow stave
+        // Upright crisp triangular pyramid (三棱锥) with front vertex pointing along +X facing!
+        const float r = 0.48f;
+        const float h = 1.06f;
+        var apex = new Vector3(0.0f, h, 0.0f);
+        var v0 = new Vector3(r, 0.0f, 0.0f);
+        var v1 = new Vector3(-0.5f * r, 0.0f, 0.8660254f * r);
+        var v2 = new Vector3(-0.5f * r, 0.0f, -0.8660254f * r);
+        var center = new Vector3(0.0f, h * 0.25f, 0.0f);
+        AddOutwardTri(st, v0, v1, apex, center, flat: true);
+        AddOutwardTri(st, v1, v2, apex, center, flat: true);
+        AddOutwardTri(st, v2, v0, apex, center, flat: true);
+        AddOutwardTri(st, v0, v2, v1, center, flat: true);
         return st.Commit();
     }
 
@@ -1856,20 +1994,61 @@ public partial class BattlefieldView3D : Node3D
     {
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
-        AppendPrismBox(st, new Vector3(0.0f, 0.42f, 0.0f), new Vector3(0.48f, 0.84f, 0.50f)); // armored body
-        AppendLobe(st, new Vector3(0.0f, 0.98f, 0.0f), new Vector3(0.24f, 0.24f, 0.24f), 6, 3); // helmet
-        AppendPrismBox(st, new Vector3(0.24f, 1.05f, 0.22f), new Vector3(0.08f, 2.05f, 0.08f)); // tall iconic spear!
+        AppendLobe(st, new Vector3(0.0f, 0.44f, 0.0f), new Vector3(0.44f, 0.44f, 0.44f), 12, 7);
         return st.Commit();
     }
 
     private static ArrayMesh BuildCavalryPawnMesh(Material mat)
     {
+        // Smooth horizontal capsule (胶囊型) aligned along +X facing direction!
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
-        AppendPrismBox(st, new Vector3(0.0f, 0.56f, 0.0f), new Vector3(1.24f, 0.56f, 0.52f)); // horse body along +X
-        AppendPrismBox(st, new Vector3(0.56f, 0.94f, 0.0f), new Vector3(0.32f, 0.52f, 0.30f)); // horse neck & head
-        AppendPrismBox(st, new Vector3(-0.04f, 1.08f, 0.0f), new Vector3(0.42f, 0.62f, 0.44f)); // mounted rider torso
-        AppendLobe(st, new Vector3(-0.02f, 1.54f, 0.0f), new Vector3(0.22f, 0.22f, 0.22f), 6, 3); // rider helmet
+        const float rad = 0.34f;
+        const float halfCyl = 0.38f; // total length = 2*halfCyl + 2*rad = 1.44m
+        const float cy = rad;
+        const int segs = 12;
+        const int capRings = 5;
+        var refCenter = new Vector3(0.0f, cy, 0.0f);
+
+        // Middle horizontal cylinder along X
+        for (int s = 0; s < segs; s++)
+        {
+            float a0 = MathF.Tau * s / segs, a1 = MathF.Tau * (s + 1) / segs;
+            var d0 = new Vector3(0.0f, MathF.Cos(a0), MathF.Sin(a0));
+            var d1 = new Vector3(0.0f, MathF.Cos(a1), MathF.Sin(a1));
+            var p00 = new Vector3(-halfCyl, cy, 0.0f) + d0 * rad;
+            var p10 = new Vector3(halfCyl, cy, 0.0f) + d0 * rad;
+            var p01 = new Vector3(-halfCyl, cy, 0.0f) + d1 * rad;
+            var p11 = new Vector3(halfCyl, cy, 0.0f) + d1 * rad;
+            AddOutwardTri(st, p00, p10, p11, refCenter);
+            AddOutwardTri(st, p00, p11, p01, refCenter);
+        }
+
+        // Front (+X) & Rear (-X) hemispherical end-caps
+        for (int side = -1; side <= 1; side += 2)
+        {
+            var capCenter = new Vector3(side * halfCyl, cy, 0.0f);
+            Vector3 CapPt(int r, int s)
+            {
+                float phi = (MathF.PI * 0.5f) * r / capRings; // 0 = equator, pi/2 = tip
+                float theta = MathF.Tau * s / segs;
+                float ringR = MathF.Cos(phi) * rad;
+                float xOff = side * MathF.Sin(phi) * rad;
+                return capCenter + new Vector3(xOff, MathF.Cos(theta) * ringR, MathF.Sin(theta) * ringR);
+            }
+            for (int r = 0; r < capRings; r++)
+            {
+                for (int s = 0; s < segs; s++)
+                {
+                    var q00 = CapPt(r, s);
+                    var q10 = CapPt(r, s + 1);
+                    var q01 = CapPt(r + 1, s);
+                    var q11 = CapPt(r + 1, s + 1);
+                    AddOutwardTri(st, q00, q10, q11, capCenter);
+                    if (r < capRings - 1) AddOutwardTri(st, q00, q11, q01, capCenter);
+                }
+            }
+        }
         return st.Commit();
     }
 
