@@ -27,6 +27,7 @@ uniform vec2 window_origin_xz = vec2(0.0);
 uniform vec2 window_size_xz   = vec2(256.0);
 
 uniform sampler2D fog_texture : filter_linear, repeat_disable;
+uniform sampler2D fog_paper   : repeat_enable, filter_linear_mipmap;
 uniform vec4 fog_rect = vec4(0.0);
 uniform bool fog_enabled = false;
 
@@ -388,20 +389,37 @@ void fragment() {
 
 	col *= clamp(v_cavity_ao, 0.82, 1.06);
 
-	// 7. 3D Fog of War integration
-	if (fog_enabled && fog_rect.z > 0.0) {
-		vec2 fog_uv = (wxz - fog_rect.xy) / fog_rect.zw;
-		if (all(greaterThanEqual(fog_uv, vec2(0.0))) && all(lessThanEqual(fog_uv, vec2(1.0)))) {
-			vec2 f = texture(fog_texture, fog_uv).rg;
-			float explored_dim = mix(0.26, 0.62, smoothstep(0.05, 0.45, f.g));
-			float vis_factor = mix(explored_dim, 1.0, smoothstep(0.15, 0.55, f.r));
-			vec3 fog_tint = mix(vec3(0.32, 0.35, 0.40), vec3(1.0), vis_factor);
-			col *= fog_tint;
+	// 7. True 2.5D Fog of War (matches map_fog.gdshaderinc: f.r = explored, f.g = live sight!)
+	vec3 fog_emission = vec3(0.0);
+	if (fog_enabled) {
+		vec2 f = vec2(0.0);
+		if (fog_rect.z > 0.0 && fog_rect.w > 0.0) {
+			vec2 fog_uv = (wxz - fog_rect.xy) / fog_rect.zw;
+			if (all(greaterThanEqual(fog_uv, vec2(0.0))) && all(lessThanEqual(fog_uv, vec2(1.0)))) {
+				f = texture(fog_texture, clamp(fog_uv, vec2(0.005), vec2(0.995))).rg;
+			}
 		}
+		float wash = textureLod(fog_paper, wxz / 156.0, 1.0).r - 0.885;
+		float fibre = textureLod(fog_paper, wxz / 48.0, 0.0).r - 0.885;
+		float seen = smoothstep(0.08, 0.24, f.g);
+		float clear_vis = smoothstep(0.32, 0.56, f.g);
+		float raw_rev = max(f.r, smoothstep(0.015, 0.21, f.g));
+		float reveal = smoothstep(0.02, 0.96, raw_rev + (wash + fibre) * raw_rev * (1.0 - raw_rev) * 2.4);
+
+		float lum = dot(col, vec3(0.299, 0.587, 0.114));
+		vec3 mem_col = mix(vec3(lum) * vec3(0.46, 0.43, 0.39), col * vec3(0.56, 0.53, 0.48), mix(0.32, 0.76, seen));
+		col = mix(mem_col, col, clear_vis);
+
+		// Unexplored ancient parchment shroud: suppress PBR lighting via ALBEDO *= reveal so cliffs/shadows never leak!
+		vec3 shroud_col = vec3(0.115, 0.095, 0.076) + vec3(wash * 0.28 + fibre * 0.16);
+		col *= reveal;
+		fog_emission = max(shroud_col, vec3(0.03)) * (1.0 - reveal);
+		specular *= reveal;
 	}
 
 	NORMAL = normalize(mat3(VIEW_MATRIX) * wn);
-	ALBEDO = clamp(col, vec3(0.03), vec3(0.96));
+	ALBEDO = clamp(col, vec3(0.0), vec3(0.96));
+	EMISSION = fog_emission;
 	ROUGHNESS = roughness;
 	SPECULAR = specular;
 	METALLIC = 0.0;

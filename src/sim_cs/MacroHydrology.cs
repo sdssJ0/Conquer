@@ -552,8 +552,8 @@ public partial class MacroHydrology : RefCounted
                     basin.Bridges.Add(new TerrainField.BridgeDef
                     {
                         Center = bp,
-                        HalfLength = hw + 5.8f,
-                        HalfWidth = hw >= 4.2f ? 4.4f : 3.6f,
+                        HalfLength = hw + 6.0f,
+                        HalfWidth = hw >= 4.2f ? 5.0f : 4.2f,
                         Axis = crossAxis,
                         Normal = tan,
                         DeckHeight = surf + 0.56f,

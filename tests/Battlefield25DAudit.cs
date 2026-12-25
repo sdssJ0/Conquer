@@ -1,6 +1,7 @@
 using Godot;
 using System;
 using System.IO;
+using Conquerer.Data;
 using Conquerer.Sim;
 
 namespace Conquerer.Tests;
@@ -49,7 +50,7 @@ public partial class Battlefield25DAudit : SceneTree
         double avgLum = samples > 0 ? lumSum / samples : 0.0;
         if (avgLum < 0.06) throw new InvalidOperationException($"BLACK SCREEN DETECTED in {name}: avgLum={avgLum:F4}");
         var v3 = _game.BattlefieldView3D;
-        GD.Print($"CAPTURED 25D {name} | avgLum={avgLum:F3} is25D={_game.Is25DMode} trees={v3.ActiveTreeCount} pines={v3.ActivePineCount} boulders={v3.ActiveBoulderCount} shrubs={v3.ActiveShrubCount} soldiers={v3.ActiveSoldierCount} fires={v3.ActiveFireCount} syncMs={v3.LastSyncMs:F2}");
+        GD.Print($"CAPTURED 25D {name} | avgLum={avgLum:F3} is25D={_game.Is25DMode} trees={v3.ActiveTreeCount} pines={v3.ActivePineCount} boulders={v3.ActiveBoulderCount} shrubs={v3.ActiveShrubCount} soldiers={v3.ActiveSoldierCount} blood={v3.ActiveBloodCount} hoof={v3.ActiveHoofCount} vfx={v3.ActiveCombatVfxCount} fires={v3.ActiveFireCount} syncMs={v3.LastSyncMs:F2}");
     }
 
     public override bool _Process(double delta)
@@ -100,12 +101,20 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.World.FogOfWarEnabled = true;
                     _game.World.RefreshVision();
                     _game.Camera3D.FocusOnMeters(new Vector2(0.0f, 0.0f));
-                    _game.Camera3D.SetDistanceImmediate(96.0f);
+                    _game.Camera3D.SetDistanceImmediate(108.0f);
                     _game.Camera3D.SetYawImmediate(-0.20f);
+                    // Issue a VERY FAR offscreen move order (260m away!) to verify far guide line never clips out!
+                    if (_game.CommandController.SelectedSquadIds.Count > 0)
+                        _game.World.IssueSquadMoveOrder(_game.CommandController.SelectedSquadIds[0], new Vector2(260.0f, -140.0f), 0.0f);
+                    _game.World.EnvClock.SetTimeOfDay(0.44f); // Daytime WITH Fog of War ON!
+                    _game.World.SyncEnvConditions();
+                    break;
+                case 172:
+                    SaveFrame("b25d_infinite_day_fow");
                     _game.World.EnvClock.SetTimeOfDay(0.86f); // 20:38 evening/night WITH Fog of War ON!
                     _game.World.SyncEnvConditions();
                     break;
-                case 178:
+                case 194:
                     SaveFrame("b25d_infinite_night_fow");
                     _game.World.FogOfWarEnabled = false;
                     _game.World.RefreshVision();
@@ -115,13 +124,13 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.World.EnvClock.SetTimeOfDay(0.44f);
                     _game.World.SyncEnvConditions();
                     break;
-                case 215:
+                case 225:
                     SaveFrame("b25d_mountain_day");
                     _game.Camera3D.SetYawImmediate(0.42f); // verify Q/E rotation from another angle!
                     _game.World.EnvClock.SetTimeOfDay(0.73f);
                     _game.World.SyncEnvConditions();
                     break;
-                case 238:
+                case 248:
                     SaveFrame("b25d_mountain_dusk");
                     // Scan a 1200m x 1200m macro region to verify plains + towering continuous mountain range provinces
                     float minH = float.PositiveInfinity, maxH = float.NegativeInfinity;
@@ -142,7 +151,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.World.EnvClock.SetTimeOfDay(0.42f);
                     _game.World.SyncEnvConditions();
                     break;
-                case 278:
+                case 285:
                     SaveFrame("b25d_range_panorama");
                     _game.CurrentMapMode = (int)Main.MapMode.MountainPass;
                     _game.Call("OnResetBattle");
@@ -151,12 +160,64 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.World.FogOfWarEnabled = false;
                     _game.World.EnvClock.SetTimeOfDay(0.42f);
                     _game.World.SyncEnvConditions();
+                    // Verify diagonal-to-diagonal A* bridge routing turns smoothly into the bridge center!
+                    if (_game.World.Terrain.Bridges.Count > 0)
+                    {
+                        var br = _game.World.Terrain.Bridges[0];
+                        var diagStart = br.Center - br.Axis * (br.HalfLength + 12.0f) - br.Normal * 14.0f;
+                        var diagGoal = br.Center + br.Axis * (br.HalfLength + 12.0f) + br.Normal * 14.0f;
+                        var bridgePath = _game.World.NavGrid.FindPath(diagStart, diagGoal);
+                        float maxMidAcross = 0.0f;
+                        int onBridgeSamples = 0;
+                        for (int wi = 0; wi < bridgePath.Length - 1; wi++)
+                        {
+                            var a = bridgePath[wi];
+                            var b = bridgePath[wi + 1];
+                            int steps = Math.Max(2, (int)MathF.Ceiling(a.DistanceTo(b)));
+                            for (int si = 0; si <= steps; si++)
+                            {
+                                var wp = a.Lerp(b, (float)si / steps);
+                                float al = (wp - br.Center).Dot(br.Axis);
+                                float ac = MathF.Abs((wp - br.Center).Dot(br.Normal));
+                                if (MathF.Abs(al) <= br.HalfLength - 0.5f)
+                                {
+                                    onBridgeSamples++;
+                                    if (ac > maxMidAcross) maxMidAcross = ac;
+                                }
+                            }
+                        }
+                        GD.Print($"BRIDGE_PATH_AUDIT waypoints={bridgePath.Length} onBridgeSamples={onBridgeSamples} maxAcross={maxMidAcross:F2}m (clearHalfW={br.HalfWidth - TerrainFieldCs.BridgeParapetInset:F2}m) pts=[{string.Join(" -> ", Array.ConvertAll(bridgePath, p => $"({p.X:F1},{p.Y:F1})"))}]");
+                        if (onBridgeSamples == 0 || maxMidAcross > br.HalfWidth - TerrainFieldCs.BridgeParapetInset)
+                            throw new InvalidOperationException($"Bridge path cut corner or missed deck: onBridge={onBridgeSamples} maxAcross={maxMidAcross:F2}");
+                        // Also show a diagonal bridge-crossing guide line on screen for visual inspection!
+                        if (_game.CommandController.SelectedSquadIds.Count > 0)
+                            _game.World.IssueSquadMoveOrder(_game.CommandController.SelectedSquadIds[0], diagGoal, 0.0f);
+                    }
                     _game.Camera3D.FocusOnMeters(new Vector2(-4.0f, 0.0f));
                     _game.Camera3D.SetDistanceImmediate(185.0f);
                     _game.Camera3D.SetYawImmediate(-0.22f);
                     break;
-                case 302:
+                case 308:
                     SaveFrame("b25d_mountain_pass");
+                    // Live melee + cavalry charge clash closeup to verify blood splatters, hoofprints, slash arcs & knockback!
+                    var clashOrigin = new Vector2(-28.0f, 2.0f);
+                    var pSq = _game.World.SpawnSquad(0, UnitDefs.Infantry, 36, clashOrigin + new Vector2(-3.5f, 0.0f), 0.0f);
+                    var pCav = _game.World.SpawnSquad(0, UnitDefs.Cavalry, 12, clashOrigin + new Vector2(-12.0f, -6.0f), 0.35f);
+                    var eSq = _game.World.SpawnSquad(1, UnitDefs.Infantry, 36, clashOrigin + new Vector2(3.5f, 0.0f), MathF.PI);
+                    _game.World.IssueSquadMoveOrder(pSq.Id, clashOrigin + new Vector2(4.0f, 0.0f), 0.0f);
+                    _game.World.IssueSquadMoveOrder(pCav.Id, clashOrigin + new Vector2(3.5f, 0.0f), 0.25f, false, true);
+                    _game.World.IssueSquadMoveOrder(eSq.Id, clashOrigin + new Vector2(-4.0f, 0.0f), MathF.PI);
+                    _game.Camera3D.FocusOnMeters(clashOrigin);
+                    _game.Camera3D.SetDistanceImmediate(46.0f);
+                    _game.Camera3D.SetYawImmediate(-0.18f);
+                    _game.TimeScale = 1.5f;
+                    break;
+                case 495:
+                    // Capture while live melee is raging (freeze only AFTER capture so slashes/sparks are mid-swing!)
+                    SaveFrame("b25d_combat_blood_vfx");
+                    _game.TimeScale = 0.0f;
+                    if (_game.BattlefieldView3D.ActiveBloodCount == 0 || _game.BattlefieldView3D.ActiveCombatVfxCount == 0)
+                        throw new InvalidOperationException($"Missing combat VFX/blood: blood={_game.BattlefieldView3D.ActiveBloodCount} vfx={_game.BattlefieldView3D.ActiveCombatVfxCount}");
                     GD.Print("BATTLEFIELD 2.5D AUDIT PASSED");
                     Quit(0);
                     return true;

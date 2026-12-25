@@ -348,13 +348,29 @@ public sealed partial class NavGridCs
                     continue;
                 }
 
-                // Passable stone/timber bridge spanning over deep water: fast dry road crossing!
-                if (!tFlat && terrain.TrySampleBridge(wx, wy, out float bridgeDeckY))
+                // Passable stone/timber bridge with solid parapets, centerline magnet & corner-avoidance approach funnel!
+                float bridgeApproachMult = 1.0f;
+                if (!tFlat && terrain != null)
                 {
-                    passable[idx] = 1;
-                    baseCost[idx] = 0.85f;
-                    if (bridgeDeckY > effHeight[idx]) effHeight[idx] = bridgeDeckY;
-                    continue;
+                    int bNav = terrain.SampleBridgeNav(wx, wy, out float bridgeDeckY, out float bCost, out _, out _);
+                    if (bNav == 2)
+                    {
+                        // Solid bridge side parapet or corner bollard -> blocks corner slicing!
+                        passable[idx] = 0;
+                        baseCost[idx] = float.PositiveInfinity;
+                        continue;
+                    }
+                    if (bNav == 1)
+                    {
+                        passable[idx] = 1;
+                        baseCost[idx] = bCost;
+                        if (bridgeDeckY > effHeight[idx]) effHeight[idx] = bridgeDeckY;
+                        continue;
+                    }
+                    if (bNav == 3)
+                    {
+                        bridgeApproachMult = bCost;
+                    }
                 }
 
                 // Unfrozen deep river channels are strictly impassable -> forces tactical routing through bridges & shallow fords!
@@ -399,7 +415,7 @@ public sealed partial class NavGridCs
                 else if (wd > shallowW)
                     baseCost[idx] = terrain.RiverFrozen ? 1.08f : FordBaseCost;
                 else
-                    baseCost[idx] = (1.0f + SlopeCostWeight * (gradSq > 0.0f ? MathF.Sqrt(gradSq) : 0.0f)) / terrain.RoadSpeed(wx, wy);
+                    baseCost[idx] = ((1.0f + SlopeCostWeight * (gradSq > 0.0f ? MathF.Sqrt(gradSq) : 0.0f)) / terrain.RoadSpeed(wx, wy)) * bridgeApproachMult;
             }
         });
 
@@ -421,6 +437,8 @@ public sealed partial class NavGridCs
                     bool eBlk = passable[idx + 1] == 0;
                     if ((wBlk && eBlk) || (nBlk && sBlk))
                     {
+                        if (terrain != null && terrain.TrySampleBridge(originX + gx * cellSize, originY + gy * cellSize, out _))
+                            continue;
                         passable[idx] = 0;
                         baseCost[idx] = float.PositiveInfinity;
                     }

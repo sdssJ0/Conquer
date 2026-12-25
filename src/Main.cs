@@ -159,8 +159,13 @@ public partial class Main : Node2D
         World.PrisonersCaptured += OnPrisonersCaptured;
         World.Generals.PlayerAvatarFallen += OnPlayerAvatarFallen;
         World.Generals.WarcryTriggered += pos => AudioEngine?.PlayWorld(BattleAudioEngine.SfxKind.WarcryHorn, pos, 180.0f, 0.0f, 0.03f);
-        World.ImpactVfxRequested += (_, targetSid, flags) => AudioEngine?.OnCombatImpact(World, targetSid, flags);
-        World.BleedVfxRequested += (_, _, posM, fatal) => BattlefieldView3D?.AddBloodDecal(World, posM, fatal);
+        World.ImpactVfxRequested += (attSid, targetSid, flags) =>
+        {
+            AudioEngine?.OnCombatImpact(World, targetSid, flags);
+            BattlefieldView3D?.OnCombatImpact(World, attSid, targetSid, flags);
+        };
+        World.BleedVfxRequested += (_, defenderSid, splatterDir, fatal) =>
+            BattlefieldView3D?.AddBloodDecalForSoldier(World, defenderSid, splatterDir, fatal);
         World.ArrowEnvironmentEvent += (fromM, toM, _, _) => AudioEngine?.OnArrowEvent(fromM, toM);
         World.Fortresses.GateToggled += (pos, opened) => AudioEngine?.PlayGateToggle(pos, opened);
         World.Couriers.CourierAlertFired += (_, _) => AudioEngine?.PlayUi(BattleAudioEngine.SfxKind.CourierAlert, -5.0f, 0.04f);
@@ -442,7 +447,9 @@ public partial class Main : Node2D
         CommandController.PruneInvalidSelections();
         float renderSimTime = World.SimTime + MathF.Min(_accumulator, BattleWorld.FixedDt);
         var ist = CommandController.BuildInteractionState();
-        BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfM, activeZoom, TimeScale <= 0.0f, true, renderSimTime);
+        // Expand FoW texture coverage in tilted 2.5D perspective so even the far top horizon stays inside fog_rect!
+        var viewHalfFor2D = Is25DMode ? viewHalfM * 1.48f : viewHalfM;
+        BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfFor2D, activeZoom, TimeScale <= 0.0f, true, renderSimTime);
         if (Is25DMode && BattlefieldView3D != null)
         {
             if (World.EnvClock != null && (World != _lastAtmoWorld3D || World.EnvClock.Version != _lastAtmoVer3D))

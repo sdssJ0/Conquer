@@ -31,6 +31,7 @@ public partial class BattlefieldView3D : Node3D
     private const int MaxMarkerProxies = 4096;
     private const int MaxBloodDecals = 1024;
     private const int MaxHoofDecals = 1536;
+    private const int MaxCombatVfx = 2048;
     private const int FireLightPoolSize = 12;
 
     public bool Active { get; private set; } = true;
@@ -41,6 +42,9 @@ public partial class BattlefieldView3D : Node3D
     public int ActiveShrubCount { get; private set; }
     public int ActiveSoldierCount { get; private set; }
     public int ActiveFireCount { get; private set; }
+    public int ActiveBloodCount => _bloodCount;
+    public int ActiveHoofCount => _hoofCount;
+    public int ActiveCombatVfxCount => _combatVfxCount;
 
     private WorldEnvironment _worldEnv;
     private Godot.Environment _envResource;
@@ -81,6 +85,7 @@ public partial class BattlefieldView3D : Node3D
     private MultiMeshInstance3D _previewDotBatch;
     private MultiMeshInstance3D _bloodBatch;
     private MultiMeshInstance3D _hoofBatch;
+    private MultiMeshInstance3D _combatVfxBatch;
     private MeshInstance3D _overlayLinesMesh;
     private ImmediateMesh _overlayLinesIm;
     private StandardMaterial3D _overlayLinesMat;
@@ -94,10 +99,12 @@ public partial class BattlefieldView3D : Node3D
     private ShaderMaterial _canopyMat;
     private ShaderMaterial _pineCanopyMat;
     private ShaderMaterial _shrubMat;
-    private StandardMaterial3D _timberMat;
-    private StandardMaterial3D _trunkMat;
-    private StandardMaterial3D _bannerMat;
-    private StandardMaterial3D _waterWellMat;
+    private ShaderMaterial _timberMat;
+    private ShaderMaterial _trunkMat;
+    private ShaderMaterial _bannerMat;
+    private ShaderMaterial _waterWellMat;
+    private ShaderMaterial[] _fogMats;
+    private Texture2D _fogPaperTex;
     private StandardMaterial3D _unitPawnMat;
     private StandardMaterial3D _arrowMat;
     private StandardMaterial3D _ringMat;
@@ -117,6 +124,7 @@ public partial class BattlefieldView3D : Node3D
     private int _lastTreeVer = -1;
     private Vector4 _lastFogRect;
     private bool _lastFogEnabled;
+    private int _lastFogUploadCount = -1;
 
     // Zero-GC reusable terrain buffers
     private int _bufGridN;
@@ -176,15 +184,18 @@ public partial class BattlefieldView3D : Node3D
     private readonly HashSet<int> _selectedSquadSet = new();
     private readonly HashSet<int> _selectedSoldierSet = new();
 
-    // Zero-GC 3D ground blood & horseshoe/boot track decal ring pools (exact 2D shader ports!)
+    // Zero-GC 3D ground blood, horseshoe/boot track & kinetic combat slash/spark VFX ring pools (exact 2D shader ports!)
     private int _bloodCursor;
     private int _bloodCount;
     private int _hoofCursor;
     private int _hoofCount;
+    private int _combatVfxCursor;
+    private int _combatVfxCount;
     private readonly Dictionary<int, (Vector2 LastPos, float TrailAccum, int StationaryCount, Queue<int> Slots)> _hoofTrackers = new();
     private TerrainField _lastDecalTerrainRef;
     private ShaderMaterial _bloodDecalMat;
     private ShaderMaterial _trackDecalMat;
+    private ShaderMaterial _combatVfxMat;
 
     private static readonly Color[] UnitColors = FactionDefs.BuildUnitColorPalette(
         RenderConstants.ColorMoraleShakenTint, RenderConstants.ColorMoraleRoutTint);
@@ -216,10 +227,6 @@ public partial class BattlefieldView3D : Node3D
     {
         Name = "BattlefieldView3D";
 
-        _timberMat = MakeMatte(new Color(0.45f, 0.30f, 0.18f), 0.90f);
-        _trunkMat = MakeMatte(new Color(0.34f, 0.23f, 0.14f), 0.94f);
-        _bannerMat = MakeMatte(new Color(0.76f, 0.25f, 0.17f), 0.86f);
-        _waterWellMat = MakeMatte(new Color(0.24f, 0.44f, 0.48f), 0.65f);
         _unitPawnMat = new StandardMaterial3D
         {
             VertexColorUseAsAlbedo = true,
@@ -251,11 +258,17 @@ public partial class BattlefieldView3D : Node3D
         var stoneShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_stone_diorama.gdshader");
         var roofShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_roof_diorama.gdshader");
         var canopyShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_canopy_diorama.gdshader");
+        _fogPaperTex = ResourceLoader.Load<Texture2D>("res://assets/terrain/parchment_wash_tex.png");
 
         _stoneWallMat = MakeStoneShaderMat(stoneShader, new Color(0.67f, 0.63f, 0.55f), new Color(0.40f, 0.37f, 0.31f), 0.78f, 0.48f, 0.24f, false);
         _stoneTrimMat = MakeStoneShaderMat(stoneShader, new Color(0.56f, 0.52f, 0.45f), new Color(0.33f, 0.30f, 0.25f), 0.90f, 0.52f, 0.28f, false);
         _rubbleMat = MakeStoneShaderMat(stoneShader, new Color(0.49f, 0.45f, 0.39f), new Color(0.28f, 0.25f, 0.21f), 1.15f, 0.55f, 0.35f, false);
         _boulderMat = MakeStoneShaderMat(stoneShader, new Color(0.62f, 0.52f, 0.37f), new Color(0.40f, 0.33f, 0.23f), 0.70f, 0.0f, 0.0f, true);
+        // Timber, tree trunks, banners & wells also use our FoW-aware diorama shader so ZERO props ever glow through unexplored fog!
+        _timberMat = MakeStoneShaderMat(stoneShader, new Color(0.45f, 0.30f, 0.18f), new Color(0.28f, 0.18f, 0.10f), 1.40f, 0.12f, 0.0f, false);
+        _trunkMat = MakeStoneShaderMat(stoneShader, new Color(0.34f, 0.23f, 0.14f), new Color(0.22f, 0.14f, 0.08f), 1.60f, 0.0f, 0.0f, false);
+        _bannerMat = MakeStoneShaderMat(stoneShader, new Color(0.76f, 0.25f, 0.17f), new Color(0.52f, 0.16f, 0.10f), 1.00f, 0.0f, 0.0f, false);
+        _waterWellMat = MakeStoneShaderMat(stoneShader, new Color(0.24f, 0.44f, 0.48f), new Color(0.18f, 0.34f, 0.38f), 1.00f, 0.0f, 0.0f, false);
 
         _roofTerracottaMat = MakeRoofShaderMat(roofShader, new Color(0.62f, 0.26f, 0.14f), new Color(0.74f, 0.52f, 0.35f), new Color(0.38f, 0.15f, 0.08f), 2.15f, 1.45f);
         _roofVillageMat = MakeRoofShaderMat(roofShader, new Color(0.58f, 0.38f, 0.21f), new Color(0.72f, 0.57f, 0.38f), new Color(0.36f, 0.22f, 0.12f), 1.85f, 1.25f);
@@ -302,6 +315,20 @@ public partial class BattlefieldView3D : Node3D
         _shrubMat.SetShaderParameter("facet_strength", 0.72f);
         _shrubMat.SetShaderParameter("wind_strength", 0.03f);
         _shrubMat.SetShaderParameter("is_conifer", 0.0f);
+
+        _fogMats = new[]
+        {
+            _terrainMat, _rockMat, _waterMat,
+            _canopyMat, _pineCanopyMat, _shrubMat,
+            _stoneWallMat, _stoneTrimMat, _rubbleMat, _boulderMat,
+            _timberMat, _trunkMat, _bannerMat, _waterWellMat,
+            _roofTerracottaMat, _roofVillageMat,
+        };
+        if (_fogPaperTex != null)
+        {
+            _terrainMat.SetShaderParameter("fog_paper", _fogPaperTex);
+            _waterMat.SetShaderParameter("fog_paper", _fogPaperTex);
+        }
 
         // Sky + AgX + crisp tight SSAO + subtle atmospheric depth haze
         _skyMat = new ProceduralSkyMaterial
@@ -455,14 +482,30 @@ public partial class BattlefieldView3D : Node3D
         var dotMesh = BuildPreviewGhostMesh(_previewMat);
         _previewDotBatch = CreateBatch("PreviewDots25D", dotMesh, MaxMarkerProxies, true, castShadow: false);
 
-        // 2D-grade 3D Ground Blood Splatter/River Plumes & U-shaped Horseshoe/Boot Track decal pools!
-        _bloodDecalMat = new ShaderMaterial { Shader = ResourceLoader.Load<Shader>("res://assets/shaders/decal_blood_3d.gdshader") };
+        // 2D-grade 3D Ground Blood Splatter/River Plumes, Horseshoe/Boot Tracks & Kinetic Melee Slash/Spark VFX pools!
+        _bloodDecalMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/decal_blood_3d.gdshader"),
+            RenderPriority = 2,
+        };
         var bloodPlane = new PlaneMesh { Size = new Vector2(2.0f, 2.0f), Material = _bloodDecalMat };
         _bloodBatch = CreateBatch("BloodDecals25D", bloodPlane, MaxBloodDecals, true, castShadow: false, useCustomData: true);
 
-        _trackDecalMat = new ShaderMaterial { Shader = ResourceLoader.Load<Shader>("res://assets/shaders/decal_track_3d.gdshader") };
+        _trackDecalMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/decal_track_3d.gdshader"),
+            RenderPriority = 1,
+        };
         var trackPlane = new PlaneMesh { Size = new Vector2(2.0f, 2.0f), Material = _trackDecalMat };
         _hoofBatch = CreateBatch("HoofDecals25D", trackPlane, MaxHoofDecals, true, castShadow: false, useCustomData: true);
+
+        _combatVfxMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/combat_vfx_3d.gdshader"),
+            RenderPriority = 8,
+        };
+        var vfxPlane = new PlaneMesh { Size = new Vector2(1.0f, 1.0f), Material = _combatVfxMat };
+        _combatVfxBatch = CreateBatch("CombatVfx25D", vfxPlane, MaxCombatVfx, true, castShadow: false, useCustomData: true);
 
         _overlayLinesIm = new ImmediateMesh();
         _overlayLinesMat = new StandardMaterial3D
@@ -523,6 +566,7 @@ public partial class BattlefieldView3D : Node3D
         {
             Name = name,
             Multimesh = mm,
+            CustomAabb = new Aabb(new Vector3(-1e5f, -500.0f, -1e5f), new Vector3(2e5f, 1000.0f, 2e5f)),
             CastShadow = castShadow
                 ? GeometryInstance3D.ShadowCastingSetting.On
                 : GeometryInstance3D.ShadowCastingSetting.Off,
@@ -651,7 +695,7 @@ public partial class BattlefieldView3D : Node3D
         if (!Active || world == null) return;
         ulong t0 = Time.GetTicksUsec();
 
-        RenderingServer.GlobalShaderParameterSet("sim_time", world.SimTime);
+        RenderingServer.GlobalShaderParameterSet("sim_time", clockSec);
         _terrainMat?.SetShaderParameter("water_time", clockSec);
         _waterMat?.SetShaderParameter("water_time", clockSec);
         _canopyMat?.SetShaderParameter("wind_time", clockSec);
@@ -662,20 +706,24 @@ public partial class BattlefieldView3D : Node3D
         {
             var fogRect = fogLayer.CanopyCoverage();
             bool fogOn = world.FogOfWarEnabled;
-            if (fogRect != _lastFogRect || fogOn != _lastFogEnabled)
+            int uploadCnt = fogLayer.TextureUploadCount;
+            if (fogRect != _lastFogRect || fogOn != _lastFogEnabled || uploadCnt != _lastFogUploadCount)
             {
                 _lastFogRect = fogRect;
                 _lastFogEnabled = fogOn;
+                _lastFogUploadCount = uploadCnt;
                 var fogTex = fogLayer.CanopyTexture();
-                _terrainMat?.SetShaderParameter("fog_rect", fogRect);
-                _terrainMat?.SetShaderParameter("fog_texture", fogTex);
-                _terrainMat?.SetShaderParameter("fog_enabled", fogOn);
-                _rockMat?.SetShaderParameter("fog_rect", fogRect);
-                _rockMat?.SetShaderParameter("fog_texture", fogTex);
-                _rockMat?.SetShaderParameter("fog_enabled", fogOn);
-                _waterMat?.SetShaderParameter("fog_rect", fogRect);
-                _waterMat?.SetShaderParameter("fog_texture", fogTex);
-                _waterMat?.SetShaderParameter("fog_enabled", fogOn);
+                if (_fogMats != null)
+                {
+                    for (int i = 0; i < _fogMats.Length; i++)
+                    {
+                        var fm = _fogMats[i];
+                        if (fm == null) continue;
+                        fm.SetShaderParameter("fog_rect", fogRect);
+                        fm.SetShaderParameter("fog_texture", fogTex);
+                        fm.SetShaderParameter("fog_enabled", fogOn);
+                    }
+                }
             }
         }
 
@@ -705,9 +753,12 @@ public partial class BattlefieldView3D : Node3D
         _bloodCount = 0;
         _hoofCursor = 0;
         _hoofCount = 0;
+        _combatVfxCursor = 0;
+        _combatVfxCount = 0;
         _hoofTrackers.Clear();
         if (_bloodBatch?.Multimesh != null) _bloodBatch.Multimesh.VisibleInstanceCount = 0;
         if (_hoofBatch?.Multimesh != null) _hoofBatch.Multimesh.VisibleInstanceCount = 0;
+        if (_combatVfxBatch?.Multimesh != null) _combatVfxBatch.Multimesh.VisibleInstanceCount = 0;
     }
 
     private static float DecalHash01(int a, int b, int c)
@@ -718,7 +769,18 @@ public partial class BattlefieldView3D : Node3D
         return (h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
     }
 
-    public void AddBloodDecal(BattleWorld world, Vector2 posM, bool fatal)
+    public void AddBloodDecalForSoldier(BattleWorld world, int defenderSid, Vector2 splatterDir, bool fatal)
+    {
+        if (!Active || world?.Kernel == null) return;
+        var k = world.Kernel;
+        if ((uint)defenderSid >= (uint)k.SoldierSlots) return;
+        if (world.FogOfWarEnabled && k.FactionArr[defenderSid] != 0 && k.VisibilityTierArr[defenderSid] < 2)
+            return;
+        var posM = new Vector2(k.PosXArr[defenderSid], k.PosYArr[defenderSid]);
+        AddBloodDecal(world, posM, fatal, splatterDir);
+    }
+
+    public void AddBloodDecal(BattleWorld world, Vector2 posM, bool fatal, Vector2? splatterDir = null)
     {
         if (!Active || _bloodBatch?.Multimesh == null || world?.Terrain == null) return;
         var terrain = world.Terrain;
@@ -728,43 +790,49 @@ public partial class BattlefieldView3D : Node3D
             _lastDecalTerrainRef = terrain;
         }
         float h = terrain.GetHeight(posM);
+        bool onBridge = terrain.TryGetBridgeDeckHeight(posM, out float bridgeDeckY) && bridgeDeckY > h;
+        if (onBridge) h = bridgeDeckY;
         if (world.Fortresses != null && !world.Fortresses.IsEmpty())
-            h = world.Fortresses.GetEffectiveHeight(posM, h);
-        float wd = terrain.GetWaterDepth(posM);
+            h = MathF.Max(h, world.Fortresses.GetEffectiveHeight(posM, h));
+        float wd = onBridge ? 0.0f : terrain.GetWaterDepth(posM);
         bool inWater = wd > TerrainField.ShallowWaterMin && !terrain.RiverFrozen;
 
-        var g = terrain.GetGradient(posM);
+        var g = onBridge ? Vector2.Zero : terrain.GetGradient(posM);
         var up = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
-        float yaw = DecalHash01((int)(posM.X * 19.0f) + _bloodCursor, (int)(posM.Y * 23.0f), 911) * MathF.Tau;
+        float yaw;
+        if (splatterDir.HasValue && splatterDir.Value.LengthSquared() > 0.0001f)
+            yaw = MathF.Atan2(splatterDir.Value.Y, splatterDir.Value.X) + (DecalHash01(_bloodCursor, 5, 19) - 0.5f) * 0.45f;
+        else
+            yaw = DecalHash01((int)(posM.X * 19.0f) + _bloodCursor, (int)(posM.Y * 23.0f), 911) * MathF.Tau;
         var fwd = new Vector3(MathF.Cos(yaw), 0.0f, MathF.Sin(yaw));
-        var right = up.Cross(fwd);
+        var right = fwd.Cross(up);
         if (right.LengthSquared() < 0.001f) right = Vector3.Right;
         else right = right.Normalized();
-        fwd = right.Cross(up).Normalized();
+        fwd = up.Cross(right).Normalized();
 
         float rBase = fatal
-            ? (0.95f + DecalHash01(_bloodCursor, 3, 41) * 0.55f)
-            : (0.48f + DecalHash01(_bloodCursor, 7, 41) * 0.30f);
-        if (inWater) rBase *= 1.45f;
-        float elong = inWater ? 1.35f : (0.92f + DecalHash01(_bloodCursor, 11, 41) * 0.32f);
+            ? (1.10f + DecalHash01(_bloodCursor, 3, 41) * 0.58f)
+            : (0.62f + DecalHash01(_bloodCursor, 7, 41) * 0.34f);
+        if (inWater) rBase *= 1.48f;
+        float elong = inWater ? 1.40f : (1.05f + DecalHash01(_bloodCursor, 11, 41) * 0.34f);
         if (inWater)
         {
             var flow = terrain.GetWaterFlow(posM);
             if (flow.LengthSquared() > 0.001f)
             {
                 fwd = new Vector3(flow.X, 0.0f, flow.Y).Normalized();
-                right = Vector3.Up.Cross(fwd).Normalized();
+                right = fwd.Cross(Vector3.Up).Normalized();
                 up = Vector3.Up;
             }
         }
         var basis = new Basis(fwd * (rBase * elong), up, right * rBase);
-        float y = inWater ? (terrain.GetWaterSurfaceHeight(posM) - 0.24f) : (h + 0.045f);
+        float y = inWater ? (terrain.GetWaterSurfaceHeight(posM) - 0.14f) : (h + 0.075f);
         if (inWater && terrain.FieldMode == TerrainField.Mode.FixedGrid)
-            y = h - 0.74f;
+            y = h - 0.72f;
 
         float seed = DecalHash01(_bloodCursor, (int)(posM.X * 13.0f), 719);
-        float life = inWater ? (8.5f + seed * 4.5f) : (fatal ? (22.0f + seed * 10.0f) : (14.0f + seed * 6.0f));
-        float intensity = fatal ? 1.0f : 0.72f;
+        float life = inWater ? (9.0f + seed * 4.5f) : (fatal ? (26.0f + seed * 12.0f) : (16.0f + seed * 7.0f));
+        float intensity = fatal ? 1.05f : 0.78f;
         float dNorm = Math.Clamp(wd / 1.8f, 0.0f, 1.0f);
 
         int slot = _bloodCursor;
@@ -775,6 +843,97 @@ public partial class BattlefieldView3D : Node3D
         mm.SetInstanceColor(slot, new Color(1.0f, 1.0f, dNorm, inWater ? 1.0f : 0.0f));
         mm.SetInstanceCustomData(slot, new Color(world.SimTime, life, seed, intensity));
         mm.VisibleInstanceCount = _bloodCount;
+    }
+
+    public void OnCombatImpact(BattleWorld world, int attSid, int defSid, int flags)
+    {
+        if (!Active || _combatVfxBatch?.Multimesh == null || world?.Kernel == null) return;
+        var k = world.Kernel;
+        if ((uint)attSid >= (uint)k.SoldierSlots || (uint)defSid >= (uint)k.SoldierSlots) return;
+        if (world.FogOfWarEnabled && k.FactionArr[attSid] != 0 && k.FactionArr[defSid] != 0
+            && k.VisibilityTierArr[attSid] < 2 && k.VisibilityTierArr[defSid] < 2)
+            return;
+
+        var aPos = new Vector2(k.PosXArr[attSid], k.PosYArr[attSid]);
+        var dPos = new Vector2(k.PosXArr[defSid], k.PosYArr[defSid]);
+        var dir = dPos - aPos;
+        dir = dir.LengthSquared() > 1e-4f ? dir.Normalized() : Vector2.FromAngle(k.FacingArr[attSid]);
+        var mid = (aPos + dPos) * 0.5f;
+
+        var terrain = world.Terrain;
+        if (terrain != null && terrain != _lastDecalTerrainRef)
+        {
+            ClearDecals();
+            _lastDecalTerrainRef = terrain;
+        }
+        float h = terrain != null ? terrain.GetHeight(mid) : 0.0f;
+        if (terrain != null && terrain.TryGetBridgeDeckHeight(mid, out float by)) h = MathF.Max(h, by);
+        if (world.Fortresses != null && !world.Fortresses.IsEmpty())
+            h = MathF.Max(h, world.Fortresses.GetEffectiveHeight(mid, h));
+
+        float now = world.SimTime;
+        bool shield = (flags & (int)BattleWorld.MeleeImpact.Shield) != 0;
+        bool charge = (flags & (int)BattleWorld.MeleeImpact.Charge) != 0;
+        bool heavy = (flags & (int)BattleWorld.MeleeImpact.Heavy) != 0;
+        float h0 = DecalHash01(attSid, defSid, world.TickCount);
+        float yaw = MathF.Atan2(dir.Y, dir.X);
+
+        if (charge)
+        {
+            // Bold cavalry charge shockwave arc + kinetic forward streaks!
+            float diam = 3.2f + h0 * 1.1f;
+            StampCombatVfx3D(mid + dir * 0.25f, h + 0.92f, yaw, diam, diam, new Color(0.97f, 0.94f, 0.86f, 0.90f), now, 0.22f, 1.0f, 0.0f);
+            for (int i = 0; i < 4; i++)
+            {
+                float r1 = DecalHash01(attSid + i * 17, defSid, world.TickCount + 3);
+                float a = yaw + (r1 - 0.5f) * 1.75f;
+                var sp = mid + new Vector2(MathF.Cos(a), MathF.Sin(a)) * 0.45f;
+                StampCombatVfx3D(sp, h + 0.88f, a, 0.85f, 0.30f, new Color(1.0f, 0.93f, 0.78f, 0.88f), now, 0.18f, 2.0f, 1.35f + r1 * 0.9f);
+            }
+            return;
+        }
+
+        // Melee slash crescent arc (white-hot edge + golden sweep + bronze rim)
+        if (heavy || h0 < 0.78f)
+        {
+            float diam = (heavy ? 2.45f : 1.95f) + h0 * 0.45f;
+            float flip = DecalHash01(attSid, defSid, world.TickCount + 11) < 0.5f ? -1.0f : 1.0f;
+            StampCombatVfx3D(aPos + dir * 0.52f, h + 0.86f, yaw, diam, diam, new Color(1.0f, 0.96f, 0.86f, 0.96f), now, heavy ? 0.19f : 0.15f, 0.0f, flip);
+            if (!shield)
+            {
+                StampCombatVfx3D(mid, h + 0.92f, 0.0f, 0.85f, 0.85f, new Color(0.98f, 0.76f, 0.28f, 0.92f), now, 0.11f, 5.0f, h0 * MathF.Tau);
+            }
+        }
+
+        if (shield)
+        {
+            var clash = dPos + Vector2.FromAngle(k.FacingArr[defSid]) * 0.35f;
+            StampCombatVfx3D(clash, h + 0.92f, 0.0f, 1.35f, 1.35f, new Color(0.96f, 0.64f, 0.20f, 0.98f), now, 0.12f, 5.0f, h0 * MathF.Tau);
+            float baseAng = MathF.Atan2(-dir.Y, -dir.X);
+            for (int i = 0; i < 5; i++)
+            {
+                float r1 = DecalHash01(defSid + i * 29, attSid, world.TickCount + 7);
+                float side = (i & 1) == 0 ? 1.0f : -1.0f;
+                float a = baseAng + side * (0.45f + r1 * 1.10f);
+                var col = new Color(0.87f, 0.36f, 0.10f, 0.96f).Lerp(new Color(1.0f, 0.62f, 0.16f, 0.96f), r1);
+                StampCombatVfx3D(clash, h + 0.90f, a, 0.95f + r1 * 0.35f, 0.30f, col, now, 0.18f + r1 * 0.07f, 2.0f, 2.0f + r1 * 1.4f);
+            }
+        }
+    }
+
+    private void StampCombatVfx3D(Vector2 posM, float y, float yaw, float scaleX, float scaleZ, Color col, float now, float life, float kind, float extra)
+    {
+        var mm = _combatVfxBatch.Multimesh;
+        int slot = _combatVfxCursor;
+        _combatVfxCursor = (_combatVfxCursor + 1) % MaxCombatVfx;
+        _combatVfxCount = Math.Min(MaxCombatVfx, _combatVfxCount + 1);
+        var fwd = new Vector3(MathF.Cos(yaw), 0.0f, MathF.Sin(yaw));
+        var right = new Vector3(-MathF.Sin(yaw), 0.0f, MathF.Cos(yaw));
+        var basis = new Basis(fwd * scaleX, Vector3.Up, right * scaleZ);
+        mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(posM.X, y, posM.Y)));
+        mm.SetInstanceColor(slot, col);
+        mm.SetInstanceCustomData(slot, new Color(now, life, kind, extra));
+        mm.VisibleInstanceCount = _combatVfxCount;
     }
 
     private void SyncGroundDecals(BattleWorld world)
@@ -831,10 +990,10 @@ public partial class BattlefieldView3D : Node3D
                 var up = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
                 float ang = MathF.Atan2(vy, vx);
                 var fwd = new Vector3(MathF.Cos(ang), 0.0f, MathF.Sin(ang));
-                var right = up.Cross(fwd);
+                var right = fwd.Cross(up);
                 if (right.LengthSquared() < 0.001f) right = Vector3.Right;
                 else right = right.Normalized();
-                fwd = right.Cross(up).Normalized();
+                fwd = up.Cross(right).Normalized();
 
                 bool isCharge = isCav && (k.ChargeLevelArr[sid] >= 0.45f || sq.Sprint);
                 float kind = isCav ? (isCharge ? 2.0f : 0.0f) : 1.0f;
@@ -850,7 +1009,7 @@ public partial class BattlefieldView3D : Node3D
                 _hoofCursor = (_hoofCursor + 1) % MaxHoofDecals;
                 _hoofCount = Math.Min(MaxHoofDecals, _hoofCount + 1);
                 float seed = DecalHash01(sid, slot, 577);
-                mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(pos.X, h + 0.036f, pos.Y)));
+                mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(pos.X, h + 0.055f, pos.Y)));
                 mm.SetInstanceColor(slot, col);
                 // retire_time = -1.0 means stay persistent until pushed off the tail of this soldier's trail!
                 mm.SetInstanceCustomData(slot, new Color(-1.0f, 4.5f, kind, seed));
@@ -1967,13 +2126,14 @@ public partial class BattlefieldView3D : Node3D
         var ringMm = _selectRingBatch.Multimesh;
         int slots = k.SoldierSlots;
         int maxTeamIdx = Math.Max(0, UnitColors.Length - 4);
+        float simTime = world.SimTime;
 
         for (int sid = 0; sid < slots; sid++)
         {
             if (k.AliveArr[sid] == 0) continue;
             ref readonly var visual = ref k.VisualAt(sid);
             int faction = k.FactionArr[sid];
-            if (fogOn && faction != 0 && !visual.Clear) continue;
+            if (fogOn && faction != 0 && k.VisibilityTierArr[sid] < 2) continue;
 
             float sx = k.PosXArr[sid];
             float sy = k.PosYArr[sid];
@@ -2009,11 +2169,11 @@ public partial class BattlefieldView3D : Node3D
                 if (wd > TerrainField.ShallowWaterMin)
                 {
                     if (_currentSeasonSnow > 0.45f)
-                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? -1.08f : (terrain.GetWaterSurfaceHeight(sp) - 0.56f);
+                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? (baseY - 0.72f) : (terrain.GetWaterSurfaceHeight(sp) - 0.16f);
                     else if (terrain.FieldMode == TerrainField.Mode.FixedGrid)
-                        effY -= MathF.Min(1.75f, 1.25f + wd * 0.70f);
+                        effY -= MathF.Min(1.38f, 0.96f + wd * 0.48f);
                     else
-                        effY -= 0.75f + wd * 0.25f;
+                        effY -= 0.42f + wd * 0.24f;
                 }
             }
             baseY = effY;
@@ -2021,13 +2181,29 @@ public partial class BattlefieldView3D : Node3D
             byte rank = (uint)sid < (uint)k.RankArr.Length ? k.RankArr[sid] : (byte)0;
             float scale = visual.IsGeneral ? 1.32f : (rank >= 2 ? 1.12f : (rank == 1 ? 1.06f : 1.0f));
             float facing = k.FacingArr[sid];
+
+            // Kinetic melee lunge, hit recoil/flash & physical knockback stagger so every clash feels weighty!
+            float atkAge = simTime - visual.Attack;
+            float lunge = (atkAge >= 0.0f && atkAge < 0.22f) ? MathF.Sin((atkAge / 0.22f) * MathF.PI) : 0.0f;
+            float hitAge = simTime - visual.Hit;
+            float hitWave = (hitAge >= 0.0f && hitAge < 0.24f) ? MathF.Sin((hitAge / 0.24f) * MathF.PI) : 0.0f;
+            float hitFlash = (hitAge >= 0.0f && hitAge < 0.14f) ? (1.0f - hitAge / 0.14f) : 0.0f;
+            float kbx = k.KnockbackXArr[sid], kby = k.KnockbackYArr[sid];
+            float kbSpeed = MathF.Sqrt(kbx * kbx + kby * kby);
+            float stagger = Math.Clamp(kbSpeed * 0.18f + hitWave * 0.34f, 0.0f, 0.65f);
+
+            float cosF = MathF.Cos(facing), sinF = MathF.Sin(facing);
+            float dispX = cosF * (lunge * 0.34f - hitWave * 0.22f);
+            float dispZ = sinF * (lunge * 0.34f - hitWave * 0.22f);
+            float hopY = lunge * 0.12f + hitWave * 0.16f + MathF.Min(kbSpeed * 0.045f, 0.22f);
+
             Basis basis;
             if (family == 2 && terrain != null && !terrain.IsFlat && !onFortressElev)
             {
                 // Align elongated horizontal cavalry capsule to terrain slope so front/back never clip or float on hills!
                 var gSlope = terrain.GetGradient(sp);
                 var upN = new Vector3(-Math.Clamp(gSlope.X, -0.72f, 0.72f), 1.0f, -Math.Clamp(gSlope.Y, -0.72f, 0.72f)).Normalized();
-                var fwdH = new Vector3(MathF.Cos(facing), 0.0f, MathF.Sin(facing));
+                var fwdH = new Vector3(cosF, 0.0f, sinF);
                 var fwdS = (fwdH - upN * fwdH.Dot(upN));
                 fwdS = fwdS.LengthSquared() > 1e-4f ? fwdS.Normalized() : Vector3.Right;
                 var rightS = upN.Cross(fwdS).Normalized();
@@ -2035,15 +2211,33 @@ public partial class BattlefieldView3D : Node3D
             }
             else
             {
-                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(scale, scale, scale));
+                basis = new Basis(Vector3.Up, -facing + visual.Swing * hitWave * 0.55f);
+                if (stagger > 0.02f)
+                {
+                    // Lean backward along knockback vector (or away from facing) during stagger!
+                    Vector3 pushDir = kbSpeed > 0.25f
+                        ? new Vector3(kbx / kbSpeed, 0.0f, kby / kbSpeed)
+                        : new Vector3(-cosF, 0.0f, -sinF);
+                    var tiltAxis = Vector3.Up.Cross(pushDir);
+                    if (tiltAxis.LengthSquared() > 1e-4f)
+                        basis = new Basis(tiltAxis.Normalized(), stagger * 0.58f) * basis;
+                }
+                else if (lunge > 0.02f)
+                {
+                    var tiltAxis = new Vector3(-sinF, 0.0f, cosF);
+                    basis = new Basis(tiltAxis, -lunge * 0.24f) * basis;
+                }
+                basis *= Basis.FromScale(new Vector3(scale, scale * (1.0f - hitWave * 0.10f), scale));
             }
-            mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(sx, baseY, sy)));
+            mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(sx + dispX, baseY + hopY, sy + dispZ)));
 
             int team = Math.Min(faction * 2, maxTeamIdx);
             float hpRatio = Math.Clamp(k.HpArr[sid] / MathF.Max(1.0f, visual.MaxHp), 0.0f, 1.0f);
             var col = UnitColors[team].Lerp(UnitColors[team + 1], 0.35f + 0.65f * hpRatio);
             if (visual.IsGeneral) col = col.Lerp(new Color(1.0f, 0.85f, 0.35f), 0.32f);
             else if (rank >= 2) col = col.Lerp(new Color(1.0f, 0.88f, 0.48f), 0.22f);
+            if (hitFlash > 0.01f)
+                col = col.Lerp(visual.Shield ? new Color(1.0f, 0.84f, 0.42f) : new Color(1.0f, 0.96f, 0.92f), hitFlash * 0.68f);
             mm.SetInstanceColor(idx, col);
             counts[family] = idx + 1;
 
@@ -2078,6 +2272,7 @@ public partial class BattlefieldView3D : Node3D
             return;
         }
         var terrain = world.Terrain;
+        bool fogOn = world.FogOfWarEnabled && world.VisionSystem != null;
         var cull = new Rect2(cameraCenterM - viewHalfSizeM, viewHalfSizeM * 2.0f).Grow(30.0f);
         int count = 0;
         for (int i = 0; i < flights.Count && count < MaxArrowProxies; i++)
@@ -2088,6 +2283,7 @@ public partial class BattlefieldView3D : Node3D
             float u = Math.Clamp((float)f.elapsed / dur, 0.0f, 1.0f);
             var pos2 = f.start_pos.Lerp(f.target_pos, u);
             if (!cull.HasPoint(pos2)) continue;
+            if (fogOn && f.faction != 0 && world.VisionSystem.SampleClarityWorld(pos2) < 0.20f) continue;
 
             float y0 = terrain != null ? terrain.GetHeight(f.start_pos) + 1.1f : 1.1f;
             float y1 = terrain != null ? terrain.GetHeight(f.target_pos) + 0.9f : 0.9f;

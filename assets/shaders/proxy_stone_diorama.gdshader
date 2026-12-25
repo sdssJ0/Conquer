@@ -14,6 +14,9 @@ uniform float mortar_bump : hint_range(0.0, 0.4) = 0.14;
 uniform float moss_strength : hint_range(0.0, 0.6) = 0.22;
 uniform float facet_strength : hint_range(0.0, 1.0) = 0.35;
 uniform float is_boulder : hint_range(0.0, 1.0) = 0.0;
+uniform sampler2D fog_texture : filter_linear, repeat_disable;
+uniform vec4 fog_rect = vec4(0.0);
+uniform bool fog_enabled = false;
 
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
@@ -122,7 +125,26 @@ void fragment() {
 		NORMAL = normalize(mat3(VIEW_MATRIX) * n_world);
 	}
 
-	ALBEDO = clamp(col, vec3(0.06), vec3(0.96));
+	vec3 out_col = clamp(col, vec3(0.06), vec3(0.96));
+	vec3 fog_emission = vec3(0.0);
+	if (fog_enabled) {
+		vec2 f = vec2(0.0);
+		if (fog_rect.z > 0.0 && fog_rect.w > 0.0) {
+			vec2 fog_uv = (v_world_pos.xz - fog_rect.xy) / fog_rect.zw;
+			if (all(greaterThanEqual(fog_uv, vec2(0.0))) && all(lessThanEqual(fog_uv, vec2(1.0)))) {
+				f = texture(fog_texture, clamp(fog_uv, vec2(0.005), vec2(0.995))).rg;
+			}
+		}
+		float seen = smoothstep(0.08, 0.24, f.g);
+		float clear_vis = smoothstep(0.32, 0.56, f.g);
+		float reveal = smoothstep(0.02, 0.96, max(f.r, smoothstep(0.015, 0.21, f.g)));
+		float lum = dot(out_col, vec3(0.299, 0.587, 0.114));
+		vec3 mem_col = mix(vec3(lum) * vec3(0.46, 0.43, 0.39), out_col * vec3(0.56, 0.53, 0.48), mix(0.32, 0.76, seen));
+		out_col = mix(mem_col, out_col, clear_vis) * reveal;
+		fog_emission = vec3(0.115, 0.095, 0.076) * (1.0 - reveal);
+	}
+	ALBEDO = out_col;
+	EMISSION = fog_emission;
 	ROUGHNESS = 0.93;
 	METALLIC = 0.0;
 }

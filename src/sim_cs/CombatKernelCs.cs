@@ -729,7 +729,7 @@ public sealed class CombatKernelCs
         float curHp = hp[defenderId];
         float actual = MathF.Min(curHp, amount);
         float nextHp = MathF.Max(0.0f, curHp - amount);
-        if (_captureBleeds && (nextHp <= 0.0f || actual >= maxHp * 0.30f) && BleedEventCount < BleedEvents.Length)
+        if (_captureBleeds && (nextHp <= 0.0f || actual >= maxHp * 0.28f || (curHp > maxHp * 0.45f && nextHp <= maxHp * 0.45f)) && BleedEventCount < BleedEvents.Length)
         {
             BleedEvents[BleedEventCount++] = new Vector4(defenderId,
                 posX[defenderId] - posX[attackerId], posY[defenderId] - posY[attackerId],

@@ -109,6 +109,86 @@ public sealed class TerrainFieldCs
         return false;
     }
 
+    public const float BridgeParapetInset = 0.82f;
+
+    /// <summary>
+    /// Classifies bridge geometry for both physical collision and NavGrid routing:
+    /// - Parapet walls &amp; corner bollards block side clipping;
+    /// - Clear center deck lane has low cost (0.60) rising toward edges (1.85);
+    /// - Bridge-mouth approach funnel guides A*/FlowField to curve smoothly into the center before entering!
+    /// Returns: 0 = not near bridge, 1 = clear bridge deck, 2 = solid parapet/corner bollard, 3 = mouth approach zone.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int SampleBridgeNav(float x, float y, out float deckY, out float costMult, out float pushX, out float pushY)
+    {
+        deckY = 0.0f;
+        costMult = 1.0f;
+        pushX = 0.0f;
+        pushY = 0.0f;
+        var arr = Bridges;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            ref readonly var b = ref arr[i];
+            float dx = x - b.CenterX;
+            float dy = y - b.CenterY;
+            float along = dx * b.AxisX + dy * b.AxisY;
+            float absAlong = MathF.Abs(along);
+            if (absAlong > b.HalfLength + 6.5f) continue;
+
+            float across = dx * b.NormX + dy * b.NormY;
+            float absAcross = MathF.Abs(across);
+            if (absAcross > b.HalfWidth + 3.6f) continue;
+
+            float clearHalfW = MathF.Max(1.6f, b.HalfWidth - BridgeParapetInset);
+            float signAcross = across >= 0.0f ? 1.0f : -1.0f;
+
+            // 1. Solid side parapets + 4 bridge-end stone corner bollards
+            if (absAlong <= b.HalfLength + 0.95f && absAcross >= clearHalfW && absAcross <= b.HalfWidth + 0.90f)
+            {
+                // Push inward if inside bridge span, or smoothly toward the centerline approach if near the corner!
+                if (absAlong <= b.HalfLength - 0.45f)
+                {
+                    float dir = absAcross < b.HalfWidth ? -signAcross : signAcross;
+                    pushX = b.NormX * dir;
+                    pushY = b.NormY * dir;
+                }
+                else
+                {
+                    float endSign = along >= 0.0f ? 1.0f : -1.0f;
+                    float px = b.AxisX * endSign * 0.65f - b.NormX * signAcross * 0.76f;
+                    float py = b.AxisY * endSign * 0.65f - b.NormY * signAcross * 0.76f;
+                    float inv = 1.0f / MathF.Sqrt(px * px + py * py);
+                    pushX = px * inv;
+                    pushY = py * inv;
+                }
+                return 2;
+            }
+
+            // 2. Clear drivable bridge deck with strong centerline preference
+            if (absAlong <= b.HalfLength && absAcross < clearHalfW)
+            {
+                float u = along / MathF.Max(1.0f, b.HalfLength);
+                deckY = b.DeckHeight + b.ArchHeight * MathF.Max(0.0f, 1.0f - u * u);
+                float edgeT = Math.Clamp((absAcross - 1.2f) / MathF.Max(0.5f, clearHalfW - 1.2f), 0.0f, 1.0f);
+                costMult = 0.60f + edgeT * edgeT * 1.35f;
+                return 1;
+            }
+
+            // 3. Bridge mouth approach funnel: invite centerline entry & heavily penalize corner cutting!
+            if (absAlong > b.HalfLength - 0.45f && absAlong <= b.HalfLength + 6.5f)
+            {
+                if (absAcross <= clearHalfW - 0.5f)
+                    costMult = 0.72f;
+                else if (absAcross >= clearHalfW - 0.35f && absAcross <= b.HalfWidth + 3.4f)
+                    costMult = 6.2f;
+                else
+                    continue;
+                return 3;
+            }
+        }
+        return 0;
+    }
+
     public void Clear()
     {
         IsFlat = true;
@@ -452,8 +532,10 @@ public sealed class TerrainFieldCs
     public bool IsPassable(float x, float y)
     {
         if (IsFlat) return true;
-        // Bridges span safely across deep rivers!
-        if (TrySampleBridge(x, y, out _)) return true;
+        // Bridges span safely across deep rivers, while solid side parapets & corner bollards prevent side/corner clipping!
+        int bNav = SampleBridgeNav(x, y, out _, out _, out _, out _);
+        if (bNav == 2) return false;
+        if (bNav == 1) return true;
         // Deep rivers block passage unless frozen in winter -> armies must contest bridges & shallow fords!
         if (!RiverFrozen && GetWaterDepth(x, y) > DeepWaterDepth) return false;
         return !IsCliffLine(x, y, CliffLineHalfWidth);
@@ -506,6 +588,14 @@ public sealed class TerrainFieldCs
     public void GetImpassableNormal(float x, float y, out float nx, out float ny)
     {
         if (IsFlat) { nx = 0f; ny = 0f; return; }
+
+        // Push cleanly off bridge side parapets & corner bollards toward the bridge centerline/mouth!
+        if (SampleBridgeNav(x, y, out _, out _, out float bpx, out float bpy) == 2)
+        {
+            nx = bpx;
+            ny = bpy;
+            return;
+        }
 
         // Push smoothly back toward shallow bank if touching an unfrozen deep river channel
         if (!RiverFrozen && GetWaterDepth(x, y) > DeepWaterDepth)

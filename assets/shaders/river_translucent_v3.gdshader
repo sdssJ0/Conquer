@@ -12,6 +12,7 @@ uniform bool use_normal_map = true;
 
 // --- 战争迷雾与季节联动 ---
 uniform sampler2D fog_texture : filter_linear, repeat_disable;
+uniform sampler2D fog_paper   : repeat_enable, filter_linear_mipmap;
 uniform vec4 fog_rect = vec4(0.0);
 uniform bool fog_enabled = false;
 uniform float season_snow : hint_range(0.0, 1.0) = 0.0;
@@ -199,24 +200,35 @@ void fragment() {
 		out_emission *= (1.0 - freeze_t * 0.75);
 	}
 
-	// 战争迷雾联动（同步压暗水体与透射河底）
-	if (fog_enabled && fog_rect.z > 0.0) {
-		vec2 fog_uv = (v_world_pos.xz - fog_rect.xy) / fog_rect.zw;
-		if (all(greaterThanEqual(fog_uv, vec2(0.0))) && all(lessThanEqual(fog_uv, vec2(1.0)))) {
-			vec2 f = texture(fog_texture, fog_uv).rg;
-			float explored_dim = mix(0.24, 0.58, smoothstep(0.05, 0.45, f.g));
-			float vis_factor = mix(explored_dim, 1.0, smoothstep(0.15, 0.55, f.r));
-			vec3 fog_tint = mix(vec3(0.32, 0.35, 0.40), vec3(1.0), vis_factor);
-			out_albedo *= fog_tint;
-			out_emission *= fog_tint;
+	// 战争迷雾联动（严格对齐 map_fog.gdshaderinc：f.r = 永久探索，f.g = 实时视野；未探索区无缝沉入古卷迷雾）
+	float fog_spec_scale = 1.0;
+	if (fog_enabled) {
+		vec2 f = vec2(0.0);
+		if (fog_rect.z > 0.0 && fog_rect.w > 0.0) {
+			vec2 fog_uv = (v_world_pos.xz - fog_rect.xy) / fog_rect.zw;
+			if (all(greaterThanEqual(fog_uv, vec2(0.0))) && all(lessThanEqual(fog_uv, vec2(1.0)))) {
+				f = texture(fog_texture, clamp(fog_uv, vec2(0.005), vec2(0.995))).rg;
+			}
 		}
+		float wash = textureLod(fog_paper, v_world_pos.xz / 156.0, 1.0).r - 0.885;
+		float fibre = textureLod(fog_paper, v_world_pos.xz / 48.0, 0.0).r - 0.885;
+		float seen = smoothstep(0.08, 0.24, f.g);
+		float clear_vis = smoothstep(0.32, 0.56, f.g);
+		float raw_rev = max(f.r, smoothstep(0.015, 0.21, f.g));
+		float reveal = smoothstep(0.02, 0.96, raw_rev + (wash + fibre) * raw_rev * (1.0 - raw_rev) * 2.4);
+
+		float dim = mix(mix(0.42, 0.68, seen), 1.0, clear_vis);
+		vec3 shroud_col = max(vec3(0.115, 0.095, 0.076) + vec3(wash * 0.28 + fibre * 0.16), vec3(0.03));
+		out_albedo *= dim * reveal;
+		out_emission = out_emission * (dim * reveal) + shroud_col * (1.0 - reveal);
+		fog_spec_scale = reveal * clear_vis;
 	}
 
 	ALBEDO = clamp(out_albedo, vec3(0.0), vec3(0.95));
 	EMISSION = clamp(out_emission, vec3(0.0), vec3(1.4));
 	NORMAL = normalize((VIEW_MATRIX * vec4(world_normal, 0.0)).xyz);
 	ROUGHNESS = mix(mix(water_roughness, 0.85, foam_mask), 0.36, freeze_t);
-	SPECULAR  = mix(mix(water_specular, 0.05, foam_mask), 0.42, freeze_t);
+	SPECULAR  = mix(mix(water_specular, 0.05, foam_mask), 0.42, freeze_t) * fog_spec_scale;
 	METALLIC  = 0.0;
 
 	// 极浅水线柔边淡出，消除水面网格与岸坡交界处的像素锯齿

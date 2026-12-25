@@ -62,15 +62,20 @@ public partial class TacticalOverlay3D : CanvasLayer
             QueueRedraw();
         }
 
-        private bool TryProject(Vector2 worldM, float yLift, out Vector2 screenPos)
+        private Vector3 WorldTo3D(Vector2 worldM, float yLift)
         {
-            var cam = _cam3d.Camera;
             float h = _world.Terrain != null ? _world.Terrain.GetHeight(worldM) : 0.0f;
             if (_world.Terrain != null && _world.Terrain.TryGetBridgeDeckHeight(worldM, out float by))
                 h = MathF.Max(h, by);
             if (_world.Fortresses != null && !_world.Fortresses.IsEmpty())
                 h = MathF.Max(h, _world.Fortresses.GetEffectiveHeight(worldM, h));
-            var p3 = new Vector3(worldM.X, h + yLift, worldM.Y);
+            return new Vector3(worldM.X, h + yLift, worldM.Y);
+        }
+
+        private bool TryProject(Vector2 worldM, float yLift, out Vector2 screenPos)
+        {
+            var cam = _cam3d.Camera;
+            var p3 = WorldTo3D(worldM, yLift);
             if (cam.IsPositionBehind(p3))
             {
                 screenPos = Vector2.Zero;
@@ -80,6 +85,63 @@ public partial class TacticalOverlay3D : CanvasLayer
             var sz = GetViewportRect().Size;
             return screenPos.X >= -96.0f && screenPos.X <= sz.X + 96.0f
                 && screenPos.Y >= -96.0f && screenPos.Y <= sz.Y + 96.0f;
+        }
+
+        // Projects a 3D world segment cleanly to 2D screen space WITHOUT dropping offscreen endpoints!
+        // Clips against the camera near plane in 3D, then Cohen-Sutherland / Liang-Barsky clips in 2D
+        // so far-distance command guide lines always draw smoothly all the way across the viewport edge!
+        private bool TryProjectSegment3D(Vector3 a3, Vector3 b3, out Vector2 sa, out Vector2 sb)
+        {
+            var cam = _cam3d.Camera;
+            var invCam = cam.GlobalTransform.AffineInverse();
+            var va = invCam * a3;
+            var vb = invCam * b3;
+            const float nearZ = -2.2f; // Camera looks along -Z in Godot view space
+            bool aIn = va.Z <= nearZ;
+            bool bIn = vb.Z <= nearZ;
+            if (!aIn && !bIn)
+            {
+                sa = sb = Vector2.Zero;
+                return false;
+            }
+            if (!aIn)
+            {
+                float t = (nearZ - va.Z) / (vb.Z - va.Z);
+                a3 = a3.Lerp(b3, t);
+            }
+            else if (!bIn)
+            {
+                float t = (nearZ - vb.Z) / (va.Z - vb.Z);
+                b3 = b3.Lerp(a3, t);
+            }
+            sa = cam.UnprojectPosition(a3);
+            sb = cam.UnprojectPosition(b3);
+            return true;
+        }
+
+        private static bool ClipScreenSegment(Vector2 a, Vector2 b, Rect2 bounds, out Vector2 ca, out Vector2 cb)
+        {
+            float dx = b.X - a.X, dy = b.Y - a.Y;
+            float t0 = 0.0f, t1 = 1.0f;
+            static bool ClipTest(float p, float q, ref float lo, ref float hi)
+            {
+                if (MathF.Abs(p) < 1e-6f) return q >= 0.0f;
+                float r = q / p;
+                if (p < 0.0f) { if (r > hi) return false; if (r > lo) lo = r; }
+                else { if (r < lo) return false; if (r < hi) hi = r; }
+                return true;
+            }
+            if (!ClipTest(-dx, a.X - bounds.Position.X, ref t0, ref t1)
+                || !ClipTest(dx, bounds.End.X - a.X, ref t0, ref t1)
+                || !ClipTest(-dy, a.Y - bounds.Position.Y, ref t0, ref t1)
+                || !ClipTest(dy, bounds.End.Y - a.Y, ref t0, ref t1))
+            {
+                ca = cb = Vector2.Zero;
+                return false;
+            }
+            ca = a + new Vector2(dx, dy) * t0;
+            cb = a + new Vector2(dx, dy) * t1;
+            return true;
         }
 
         public override void _Draw()
@@ -107,9 +169,10 @@ public partial class TacticalOverlay3D : CanvasLayer
             if (worldPts == null || worldPts.Count < 2) return;
             var outlineCol = new Color(0.11f, 0.08f, 0.06f, coreCol.A * 0.85f);
             float offset = Mathf.PosMod(-motionPx, periodPx);
+            var vpRect = GetViewportRect().Grow(48.0f);
 
-            // Subdivide long segments onto terrain so the dashed path drapes naturally over hills & bridges!
-            var screenPts = new List<Vector2>(worldPts.Count * 3);
+            // Subdivide long spans onto terrain and clip cleanly in 3D+2D so far offscreen destinations NEVER disappear!
+            var poly3 = new List<Vector3>(worldPts.Count * 4);
             for (int i = 0; i < worldPts.Count; i++)
             {
                 if (i > 0)
@@ -117,38 +180,45 @@ public partial class TacticalOverlay3D : CanvasLayer
                     var a = worldPts[i - 1];
                     var b = worldPts[i];
                     float d = a.DistanceTo(b);
-                    int subs = Math.Clamp((int)(d / 5.5f), 1, 10);
+                    int subs = Math.Clamp((int)(d / 8.0f), 1, 24);
                     for (int s = 1; s < subs; s++)
-                    {
-                        var mid = a.Lerp(b, (float)s / subs);
-                        if (TryProject(mid, 0.28f, out var mp)) screenPts.Add(mp);
-                    }
+                        poly3.Add(WorldTo3D(a.Lerp(b, (float)s / subs), 0.28f));
                 }
-                if (TryProject(worldPts[i], 0.28f, out var sp)) screenPts.Add(sp);
+                poly3.Add(WorldTo3D(worldPts[i], 0.28f));
             }
-            if (screenPts.Count < 2) return;
+            if (poly3.Count < 2) return;
 
-            var segs = new List<Vector2>(screenPts.Count * 8);
-            for (int i = 1; i < screenPts.Count; i++)
+            var segs = new List<Vector2>(poly3.Count * 8);
+            for (int i = 1; i < poly3.Count; i++)
             {
-                var from = screenPts[i - 1];
-                var delta = screenPts[i] - from;
-                float len = delta.Length();
-                if (len <= 0.5f) continue;
-                var dir = delta / len;
-                float along = -Mathf.PosMod(offset, periodPx);
-                while (along < len)
+                if (!TryProjectSegment3D(poly3[i - 1], poly3[i], out var sA, out var sB)) continue;
+                float fullLen = sA.DistanceTo(sB);
+                if (fullLen <= 0.5f) continue;
+
+                if (ClipScreenSegment(sA, sB, vpRect, out var cA, out var cB))
                 {
-                    float s0 = MathF.Max(0.0f, along);
-                    float s1 = MathF.Min(len, along + dashPx);
-                    if (s1 > s0 + 0.4f)
+                    var delta = cB - cA;
+                    float len = delta.Length();
+                    if (len > 0.5f)
                     {
-                        segs.Add(from + dir * s0);
-                        segs.Add(from + dir * s1);
+                        var dir = delta / len;
+                        float clipStart = sA.DistanceTo(cA);
+                        float localOff = Mathf.PosMod(offset + clipStart, periodPx);
+                        float along = -localOff;
+                        while (along < len)
+                        {
+                            float s0 = MathF.Max(0.0f, along);
+                            float s1 = MathF.Min(len, along + dashPx);
+                            if (s1 > s0 + 0.4f)
+                            {
+                                segs.Add(cA + dir * s0);
+                                segs.Add(cA + dir * s1);
+                            }
+                            along += periodPx;
+                        }
                     }
-                    along += periodPx;
                 }
-                offset = Mathf.PosMod(offset + len, periodPx);
+                offset = Mathf.PosMod(offset + MathF.Min(fullLen, 4000.0f), periodPx);
             }
             if (segs.Count >= 2)
             {
@@ -281,14 +351,23 @@ public partial class TacticalOverlay3D : CanvasLayer
                         gCol = new Color("#EC642C", 0.95f);
                         endFacing = (pts[pts.Count - 1] - origin).Angle();
                     }
-                    else if (sq.PathWaypoints != null && sq.PathWaypoints.Length > 0 && sq.PathIndex < sq.PathWaypoints.Length)
+                    else
                     {
-                        // Follow exact remaining NavGrid waypoints (around cliffs, over bridges & fords!)
-                        for (int wi = sq.PathIndex; wi < sq.PathWaypoints.Length; wi++)
+                        if (sq.PathWaypoints != null && sq.PathWaypoints.Length > 0 && sq.PathIndex < sq.PathWaypoints.Length)
                         {
-                            if (pts[pts.Count - 1].DistanceSquaredTo(sq.PathWaypoints[wi]) > 0.36f)
-                                pts.Add(sq.PathWaypoints[wi]);
+                            // Follow exact remaining NavGrid waypoints (around cliffs, over bridges & fords!)
+                            for (int wi = sq.PathIndex; wi < sq.PathWaypoints.Length; wi++)
+                            {
+                                if (pts[pts.Count - 1].DistanceSquaredTo(sq.PathWaypoints[wi]) > 0.36f)
+                                    pts.Add(sq.PathWaypoints[wi]);
+                            }
                         }
+                        // Always extend to true far destination (sq.LongGoal in InfiniteWorld or sq.TargetPos)!
+                        Vector2 finalGoal = (sq.HasLongGoal && sq.LongGoalPos.IsFinite()) ? sq.LongGoalPos : sq.TargetPos;
+                        bool hasMoveIntent = sq.HasLongGoal || sq.OrderKind == OrderKind.Move || sq.OrderKind == OrderKind.Patrol
+                            || (sq.PathWaypoints != null && sq.PathIndex < sq.PathWaypoints.Length);
+                        if (hasMoveIntent && finalGoal.IsFinite() && pts[pts.Count - 1].DistanceSquaredTo(finalGoal) > 2.2f * 2.2f)
+                            pts.Add(finalGoal);
                     }
 
                     if (pts.Count >= 2 && origin.DistanceSquaredTo(pts[pts.Count - 1]) > 2.0f * 2.0f)

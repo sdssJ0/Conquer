@@ -676,11 +676,50 @@ public partial class TerrainField : RefCounted
         return false;
     }
 
-    public bool IsPassable(Vector2 pos) => IsFlat || TryGetBridgeDeckHeight(pos, out _) || (!IsDeepWater(pos) && !IsCliff(pos));
+    public bool IsBridgeParapet(Vector2 pos, out Vector2 pushDir)
+    {
+        for (int i = 0; i < Bridges.Count; i++)
+        {
+            var b = Bridges[i];
+            float dx = pos.X - b.Center.X;
+            float dy = pos.Y - b.Center.Y;
+            float along = dx * b.Axis.X + dy * b.Axis.Y;
+            float absAlong = MathF.Abs(along);
+            if (absAlong > b.HalfLength + 0.95f) continue;
+            float across = dx * b.Normal.X + dy * b.Normal.Y;
+            float absAcross = MathF.Abs(across);
+            float clearHalfW = MathF.Max(1.6f, b.HalfWidth - TerrainFieldCs.BridgeParapetInset);
+            if (absAcross >= clearHalfW && absAcross <= b.HalfWidth + 0.90f)
+            {
+                float signAcross = across >= 0.0f ? 1.0f : -1.0f;
+                if (absAlong <= b.HalfLength - 0.45f)
+                {
+                    pushDir = b.Normal * (absAcross < b.HalfWidth ? -signAcross : signAcross);
+                }
+                else
+                {
+                    float endSign = along >= 0.0f ? 1.0f : -1.0f;
+                    pushDir = (b.Axis * (endSign * 0.65f) - b.Normal * (signAcross * 0.76f)).Normalized();
+                }
+                return true;
+            }
+        }
+        pushDir = Vector2.Zero;
+        return false;
+    }
+
+    public bool IsPassable(Vector2 pos)
+    {
+        if (IsFlat) return true;
+        if (IsBridgeParapet(pos, out _)) return false;
+        if (TryGetBridgeDeckHeight(pos, out _)) return true;
+        return !IsDeepWater(pos) && !IsCliff(pos);
+    }
 
     public Vector2 GetImpassableNormal(Vector2 pos)
     {
         if (IsFlat) return Vector2.Zero;
+        if (IsBridgeParapet(pos, out var bridgePush)) return bridgePush;
         if (IsDeepWater(pos))
         {
             float dx = GetWaterDepth(pos + new Vector2(1.5f, 0.0f)) - GetWaterDepth(pos - new Vector2(1.5f, 0.0f));

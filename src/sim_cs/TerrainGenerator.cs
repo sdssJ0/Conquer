@@ -569,8 +569,8 @@ public static class TerrainGenerator
             terrain.AddBridge(new TerrainField.BridgeDef
             {
                 Center = bInfo.Point,
-                HalfLength = bInfo.HalfWidth + 5.6f,
-                HalfWidth = 4.6f,
+                HalfLength = bInfo.HalfWidth + 5.8f,
+                HalfWidth = 5.2f,
                 Axis = new Vector2(-bInfo.Tangent.Y, bInfo.Tangent.X),
                 Normal = bInfo.Tangent,
                 DeckHeight = 2.45f,
