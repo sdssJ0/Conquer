@@ -178,64 +178,35 @@ void fragment() {
 	vec3 water_tint = mix(shallow_tint, mid_water_col, band_mid);
 	water_tint = mix(water_tint, deep_scatter, band_deep);
 
-	// Dual counter-scrolling Voronoi cellular caustics dancing on shallow bed, stones & bridge piers!
-	float caustic_fade = smoothstep(0.05, 0.24, final_vdepth) * (1.0 - smoothstep(0.90, 2.05, final_vdepth));
+	// Dual counter-scrolling Voronoi cellular caustics web ("网状条纹") on shallow & mid-depth riverbed/lakes
+	float caustic_fade = smoothstep(0.03, 0.18, final_vdepth) * (1.0 - smoothstep(1.35, 2.85, final_vdepth) * 0.72);
 	float caustic_dist_fade = 1.0 - smoothstep(130.0, 260.0, cam_dist);
 	float c1 = voronoi_caustic(final_bed_world.xz * 0.36 - dir * (t * 0.90));
 	float c2 = voronoi_caustic(final_bed_world.xz * 0.50 - dir * (t * 0.50) + perp * (t * 0.24) + vec2(4.7, 2.3));
 	float caustic_net = smoothstep(0.50, 0.90, max(c1, c2 * 0.85));
 	float sun_caustic = day_light_scale * day_light_scale;
-	vec3 caustic_glow = caustic_color * (caustic_net * caustic_fade * caustic_dist_fade * sun_caustic * 0.32 * (1.0 - freeze_t));
+	vec3 caustic_glow = caustic_color * (caustic_net * caustic_fade * caustic_dist_fade * sun_caustic * 0.34 * (1.0 - freeze_t));
 
 	vec3 tinted_bed = bed_lit_col * mix(vec3(1.0), shallow_tint * 1.48, smoothstep(0.04, 0.72, final_vdepth) * 0.42);
 	vec3 transmitted_bed = (tinted_bed + caustic_glow) * transmittance;
 
-	// 6. Crisp Stylized Hand-Painted Shore, Boulder, Pier & Rapids Foam (noise-clipped anime edge!)
-	float f_noise_a = smooth_noise(v_world_pos.xz * 1.15 - dir * (t * 1.45));
-	float f_noise_b = smooth_noise(v_world_pos.xz * 2.35 - dir * (t * 2.10) + vec2(5.1, 3.7));
-	float f_noise = f_noise_a * 0.65 + f_noise_b * 0.35;
+	// 6. Clean foam-free & sparkle-free surface (all white foam & white wave-crest glints removed;
+	//    only the clear turquoise depth bands + Voronoi cellular caustic web remain!)
+	float foam_mask = 0.0;
 
-	// Animated shoreline contour wave ring (signature Zelda/Ghibli moving shore band)
-	float shore_zone = 1.0 - smoothstep(0.01, foam_depth_max, final_vdepth);
-	float edge_contact = 1.0 - smoothstep(0.01, 0.055, final_vdepth);
-	float ring_wave = 0.5 + 0.5 * sin(final_vdepth * 24.0 - water_time * 2.8 + f_noise_a * 2.8);
-	float stylized_shore = smoothstep(0.50, 0.62, shore_zone * (0.46 + 0.54 * ring_wave) + (f_noise - 0.5) * 0.40);
-	float contact_rim = smoothstep(0.42, 0.62, edge_contact + (f_noise - 0.5) * 0.26);
-	// Suppress broad shore wash slightly on narrow steep mountain streams so turquoise water shines between foam streaks
-	float shore_atten = 1.0 - rapids_t * 0.45;
-
-	// Translation-invariant flowing whitewater wisps on steep downhill mountain rapids (zero bend-arc distortion!)
-	float rp0 = fract(t * 0.52);
-	float rp1 = fract(rp0 + 0.5);
-	float rw  = abs(2.0 * rp0 - 1.0);
-	float rf0 = smooth_noise(v_world_pos.xz * 0.82 - dir * (rp0 * 2.6));
-	float rf1 = smooth_noise(v_world_pos.xz * 0.82 - dir * (rp1 * 2.6) + vec2(9.3, 4.7));
-	float rapid_n = mix(rf0, rf1, rw);
-	float rapid_foam = rapids_t * smoothstep(0.62, 0.78, rapid_n) * 0.48;
-	float ford_foam = v_ford_mask * smoothstep(0.68, 0.80, f_noise) * 0.20;
-
-	float foam_mask = clamp(max(max(stylized_shore * foam_opacity * shore_atten, contact_rim * 0.72 * shore_atten), max(rapid_foam, ford_foam)), 0.0, 0.78);
-	foam_mask *= smoothstep(0.0, 0.025, vertical_depth) * (1.0 - freeze_t * 0.78);
-
-	// 7. Crisp Stylized Two-Tone Sky Fresnel Reflection & Sunlit Wave-Crest Sparkles
+	// 7. Gentle Sky Fresnel Reflection (no white wave-crest sparkle dots)
 	vec3 view_dir_world = normalize(CAMERA_POSITION_WORLD - v_world_pos);
 	float ndotv = clamp(dot(world_normal, view_dir_world), 0.0, 1.0);
-	float raw_fres = pow(max(1.0 - ndotv, 1e-4), 2.5);
-	// Softly stepped anime sky sheen band
-	float fresnel = mix(raw_fres, smoothstep(0.18, 0.42, raw_fres), 0.45) * fresnel_boost * smoothstep(0.04, 0.35, final_vdepth);
-
-	// Subtle crisp stylized wave-crest glint
-	float glint_n = smooth_noise(v_world_pos.xz * 1.45 - dir * (t * 2.2) + slope * 4.5);
-	float wave_glint = smoothstep(0.79, 0.88, glint_n) * dist_atten * day_light_scale * 0.28 * (1.0 - foam_mask) * (1.0 - freeze_t);
+	float raw_fres = pow(max(1.0 - ndotv, 1e-4), 2.8);
+	float fresnel = raw_fres * fresnel_boost * smoothstep(0.04, 0.35, final_vdepth);
 
 	// 8. Energy-Conserving Channel Split:
-	//    Transmitted riverbed + caustics + stylized sky gleam -> EMISSION (prevents riverbed double-shadowing!)
-	//    Water volume teal color + crisp white foam -> ALBEDO (receives true 3D sunlight, bridge & cliff shadows!)
-	vec3 water_body_weight = (vec3(1.0) - transmittance) * (1.0 - foam_mask);
-	vec3 out_albedo = water_tint * water_body_weight + foam_color * foam_mask;
-	vec3 out_emission = transmitted_bed * (1.0 - foam_mask) * (1.0 - fresnel * 0.72)
-	                  + (sky_haze_color * day_light_scale) * fresnel * (1.0 - foam_mask)
-	                  + vec3(0.95, 0.98, 1.0) * wave_glint;
+	//    Transmitted riverbed + caustics + gentle sky sheen -> EMISSION (prevents riverbed double-shadowing!)
+	//    Water volume teal/cerulean color -> ALBEDO (receives true 3D sunlight, bridge & cliff shadows!)
+	vec3 water_body_weight = vec3(1.0) - transmittance;
+	vec3 out_albedo = water_tint * water_body_weight;
+	vec3 out_emission = transmitted_bed * (1.0 - fresnel * 0.72)
+	                  + (sky_haze_color * day_light_scale) * fresnel;
 
 	// Winter frozen stream
 	if (freeze_t > 0.01) {
