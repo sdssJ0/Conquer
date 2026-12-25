@@ -58,6 +58,8 @@ public partial class BattlefieldView3D : Node3D
     private ShaderMaterial _waterMat;
     private ImageTexture _waterNormalTexA;
     private ImageTexture _waterNormalTexB;
+    private ImageTexture _riverbedAlbedoTex;
+    private ImageTexture _riverbedNormalTex;
     private float _currentSeasonSnow;
 
     private Node3D _fortressRoot;
@@ -235,8 +237,14 @@ public partial class BattlefieldView3D : Node3D
             Shader = ResourceLoader.Load<Shader>("res://assets/shaders/rock_25d_monolith.gdshader"),
         };
 
-        _waterNormalTexA = GenerateSeamlessWaterNormalTex(256, 41, 6, 3.2f);
-        _waterNormalTexB = GenerateSeamlessWaterNormalTex(256, 97, 11, 2.4f);
+        _waterNormalTexA = GenerateOrganicWaterNormalTex(512, 41, 0.018f, 5.2f);
+        _waterNormalTexB = GenerateOrganicWaterNormalTex(512, 97, 0.036f, 4.4f);
+        (_riverbedAlbedoTex, _riverbedNormalTex) = GenerateRiverbedPebblesPbr(512, 703);
+
+        _terrainMat.SetShaderParameter("riverbed_pebbles_tex", _riverbedAlbedoTex);
+        _terrainMat.SetShaderParameter("riverbed_normal_tex", _riverbedNormalTex);
+        _terrainMat.SetShaderParameter("has_riverbed_tex", true);
+
         _waterMat = new ShaderMaterial
         {
             Shader = ResourceLoader.Load<Shader>("res://assets/shaders/water_25d_optical.gdshader"),
@@ -307,10 +315,10 @@ public partial class BattlefieldView3D : Node3D
             DirectionalShadowSplit2 = 0.28f,
             DirectionalShadowSplit3 = 0.56f,
             DirectionalShadowBlendSplits = true,
-            ShadowBias = 0.03f,
-            ShadowNormalBias = 0.85f,
-            ShadowBlur = 1.20f,
-            ShadowOpacity = 0.92f,
+            ShadowBias = 0.018f,
+            ShadowNormalBias = 0.28f,
+            ShadowBlur = 1.10f,
+            ShadowOpacity = 0.94f,
         };
         AddChild(_sunLight);
 
@@ -547,21 +555,16 @@ public partial class BattlefieldView3D : Node3D
         _rockMat?.SetShaderParameter("season_snow", st.Snow);
         _currentSeasonSnow = st.Snow;
 
-        // Optical 3D water sky reflection, real sun glint angle & seasonal tinting
+        // Pure physical transparent clear-blue water tint & sky reflection (no fake emission!)
         if (_waterMat != null)
         {
-            var skyRef = new Color(0.42f, 0.68f, 0.86f)
-                .Lerp(new Color(0.88f, 0.62f, 0.42f), lowSun * 0.62f)
-                .Lerp(new Color(0.12f, 0.22f, 0.38f), night);
+            var skyRef = new Color(0.55f, 0.76f, 0.92f)
+                .Lerp(new Color(0.92f, 0.66f, 0.44f), lowSun * 0.65f)
+                .Lerp(new Color(0.14f, 0.24f, 0.42f), night);
             if (weather == WorldClock.Weather.Rain || weather == WorldClock.Weather.Fog)
-                skyRef = skyRef.Lerp(new Color(0.46f, 0.54f, 0.60f), 0.45f);
-            var shallowCol = new Color(0.18f * st.WaterTint.R, 0.62f * st.WaterTint.G, 0.64f * st.WaterTint.B);
-            var deepCol = new Color(0.05f * st.WaterTint.R, 0.24f * st.WaterTint.G, 0.36f * st.WaterTint.B);
-            var glintCol = daySunCol.Lerp(new Color(0.65f, 0.80f, 1.0f), night);
-            float glintEnergy = Mathf.Lerp(1.15f, 0.42f, night) * Mathf.Lerp(1.0f, 0.22f, weatherSoften);
-            _waterMat.SetShaderParameter("sun_dir_world", toLight);
-            _waterMat.SetShaderParameter("sun_glint_col", new Vector3(glintCol.R, glintCol.G, glintCol.B));
-            _waterMat.SetShaderParameter("sun_glint_energy", glintEnergy);
+                skyRef = skyRef.Lerp(new Color(0.50f, 0.58f, 0.64f), 0.45f);
+            var shallowCol = new Color(0.36f * st.WaterTint.R, 0.70f * st.WaterTint.G, 0.84f * st.WaterTint.B);
+            var deepCol = new Color(0.08f * st.WaterTint.R, 0.34f * st.WaterTint.G, 0.52f * st.WaterTint.B);
             _waterMat.SetShaderParameter("sky_reflect_col", new Vector3(skyRef.R, skyRef.G, skyRef.B));
             _waterMat.SetShaderParameter("shallow_tint", new Vector3(shallowCol.R, shallowCol.G, shallowCol.B));
             _waterMat.SetShaderParameter("deep_tint", new Vector3(deepCol.R, deepCol.G, deepCol.B));
@@ -734,21 +737,24 @@ public partial class BattlefieldView3D : Node3D
                 // True carved riverbed height + separated water surface elevation:
                 //   - InfiniteStream: WorldGen already carved h = surfH - waterDepth; add slight optical clarity depth
                 //   - FixedGrid (Siege/River Valley): visually carve the U-channel riverbed below bank level (-0.14m water)
+                // Deep sculpted 3D river embankment (~1.12m crisp bank wall above waterline!)
+                // so the back-lit bank shades dramatically dark AND casts a real hardware 3D shadow
+                // across the transparent water & submerged PBR pebble riverbed!
                 float bedCarve = 0.0f;
                 float surfY;
                 if (isFixedGrid)
                 {
                     if (waterDepth > 0.005f)
-                        bedCarve = 0.46f + waterDepth * 1.25f;
-                    else if (riverGeo.X < 2.8f)
-                        bedCarve = (1.0f - SmoothStep(0.0f, 2.8f, riverGeo.X)) * 0.40f;
-                    surfY = -0.34f;
+                        bedCarve = 1.38f + waterDepth * 1.15f;
+                    else if (riverGeo.X < 2.6f)
+                        bedCarve = (1.0f - SmoothStep(0.0f, 2.6f, riverGeo.X)) * 1.32f;
+                    surfY = -1.10f;
                 }
                 else
                 {
-                    if (waterDepth > 0.005f)
-                        bedCarve = waterDepth * 0.32f;
-                    surfY = terrain.GetWaterSurfaceHeight(p);
+                    float bankIncise = (riverGeo.X < 2.8f) ? (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, riverGeo.X))) * 0.82f : 0.0f;
+                    bedCarve = bankIncise + (waterDepth > 0.005f ? waterDepth * 0.35f : 0.0f);
+                    surfY = terrain.GetWaterSurfaceHeight(p) - 0.58f;
                 }
 
                 _waterSurfY[vi] = surfY;
@@ -1226,8 +1232,8 @@ public partial class BattlefieldView3D : Node3D
 
                 float h = terrain.GetHeight(p);
                 float bedY = isFixedMap
-                    ? h - (wd > 0.005f ? (0.46f + wd * 1.25f) : (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, rDist))) * 0.40f)
-                    : h - wd * 0.32f;
+                    ? h - (wd > 0.005f ? (1.38f + wd * 1.15f) : (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, rDist))) * 1.32f)
+                    : h - ((rDist < 2.8f ? (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, rDist))) * 0.82f : 0.0f) + wd * 0.35f);
 
                 float rScale = Mathf.Lerp(0.32f, 0.82f, Hash2D(gx, gz, 331)) * (wd > 0.45f ? 0.85f : 1.0f);
                 float sx = rScale * Mathf.Lerp(0.95f, 1.45f, Hash2D(gx, gz, 337));
@@ -1585,9 +1591,11 @@ public partial class BattlefieldView3D : Node3D
                 if (wd > TerrainField.ShallowWaterMin)
                 {
                     if (_currentSeasonSnow > 0.45f)
-                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? -0.32f : terrain.GetWaterSurfaceHeight(sp);
+                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? -1.08f : (terrain.GetWaterSurfaceHeight(sp) - 0.56f);
                     else if (terrain.FieldMode == TerrainField.Mode.FixedGrid)
-                        effY -= MathF.Min(0.75f, 0.34f + wd * 0.55f);
+                        effY -= MathF.Min(1.75f, 1.25f + wd * 0.70f);
+                    else
+                        effY -= 0.75f + wd * 0.25f;
                 }
                 else if (baseY > 4.5f)
                 {
@@ -2210,76 +2218,135 @@ public partial class BattlefieldView3D : Node3D
     }
 
     /// <summary>
-    /// Synthesizes a 100% seamlessly tileable tangent-space water ripple normal map on startup
-    /// by summing periodic multi-directional Gerstner/capillary wave octaves on a toroidal domain.
-    /// Zero external texture dependency, zero tiling seams, and true GPU mipmapped normal filtering.
+    /// Generates an organic, seamlessly tileable 512x512 water ripple Normal Map using Godot's native
+    /// toroidal FastNoiseLite (SimplexSmooth FBM + DomainWarp) + C++ Sobel BumpMapToNormalMap.
+    /// Produces fluid wind-blown ripples & crisp sunlight specular glints with zero repetitive sine bands!
     /// </summary>
-    private static ImageTexture GenerateSeamlessWaterNormalTex(int size, int seed, int baseFreq, float strength)
+    private static ImageTexture GenerateOrganicWaterNormalTex(int size, int seed, float freq, float bumpStrength)
     {
-        var rng = new Random(seed);
-        const int waveCount = 18;
-        int[] kx = new int[waveCount];
-        int[] ky = new int[waveCount];
-        float[] phase = new float[waveCount];
-        float[] amp = new float[waveCount];
-
-        for (int i = 0; i < waveCount; i++)
+        var fn = new FastNoiseLite
         {
-            int band = i < 6 ? 1 : (i < 12 ? 2 : 3);
-            int maxK = baseFreq * band;
-            int minK = Math.Max(1, maxK / 2);
-            int vx = rng.Next(-maxK, maxK + 1);
-            int vy = rng.Next(-maxK, maxK + 1);
-            if (vx == 0 && vy == 0) vx = minK;
-            kx[i] = vx;
-            ky[i] = vy;
-            phase[i] = (float)(rng.NextDouble() * MathF.Tau);
-            float kLen = MathF.Sqrt(vx * vx + vy * vy);
-            amp[i] = (1.0f / MathF.Pow(MathF.Max(1.0f, kLen), 1.35f)) * (0.75f + 0.5f * (float)rng.NextDouble());
-        }
-
-        float[] hField = new float[size * size];
-        float invSize = MathF.Tau / size;
-        for (int y = 0; y < size; y++)
-        {
-            float ty = y * invSize;
-            int row = y * size;
-            for (int x = 0; x < size; x++)
-            {
-                float tx = x * invSize;
-                float sum = 0.0f;
-                for (int i = 0; i < waveCount; i++)
-                {
-                    float a = tx * kx[i] + ty * ky[i] + phase[i];
-                    sum += MathF.Sin(a) * amp[i];
-                }
-                hField[row + x] = sum;
-            }
-        }
-
-        byte[] rgb = new byte[size * size * 3];
-        int mask = size - 1;
-        int off = 0;
-        for (int y = 0; y < size; y++)
-        {
-            int ym = ((y - 1) & mask) * size;
-            int y0 = y * size;
-            int yp = ((y + 1) & mask) * size;
-            for (int x = 0; x < size; x++)
-            {
-                int xm = (x - 1) & mask;
-                int xp = (x + 1) & mask;
-                float dhdx = (hField[y0 + xp] - hField[y0 + xm]) * strength;
-                float dhdy = (hField[yp + x] - hField[ym + x]) * strength;
-                var n = new Vector3(-dhdx, -dhdy, 1.0f).Normalized();
-                rgb[off++] = ToByte(n.X * 0.5f + 0.5f);
-                rgb[off++] = ToByte(n.Y * 0.5f + 0.5f);
-                rgb[off++] = ToByte(n.Z * 0.5f + 0.5f);
-            }
-        }
-
-        var img = Image.CreateFromData(size, size, false, Image.Format.Rgb8, rgb);
+            NoiseType = FastNoiseLite.NoiseTypeEnum.SimplexSmooth,
+            Seed = seed,
+            Frequency = freq,
+            FractalType = FastNoiseLite.FractalTypeEnum.Fbm,
+            FractalOctaves = 5,
+            FractalLacunarity = 2.08f,
+            FractalGain = 0.52f,
+            DomainWarpEnabled = true,
+            DomainWarpType = FastNoiseLite.DomainWarpTypeEnum.SimplexReduced,
+            DomainWarpAmplitude = 18.0f,
+            DomainWarpFrequency = freq * 1.4f,
+        };
+        var img = fn.GetSeamlessImage(size, size, false, false, 0.22f);
+        img.BumpMapToNormalMap(bumpStrength);
         img.GenerateMipmaps();
         return ImageTexture.CreateFromImage(img);
+    }
+
+    /// <summary>
+    /// Generates a seamlessly tileable 512x512 PBR Riverbed Pebbles &amp; Stream Sand Albedo + Normal Map pair
+    /// using multi-scale Cellular Voronoi stone silhouettes, per-stone natural mineral colors, sand fill &amp; Sobel normal map.
+    /// </summary>
+    private static (ImageTexture Albedo, ImageTexture Normal) GenerateRiverbedPebblesPbr(int size, int seed)
+    {
+        var stoneLarge = new FastNoiseLite
+        {
+            NoiseType = FastNoiseLite.NoiseTypeEnum.Cellular,
+            Seed = seed,
+            Frequency = 0.042f,
+            CellularDistanceFunction = FastNoiseLite.CellularDistanceFunctionEnum.Euclidean,
+            CellularReturnType = FastNoiseLite.CellularReturnTypeEnum.Distance2Sub,
+            CellularJitter = 0.92f,
+        };
+        var stoneLargeId = new FastNoiseLite
+        {
+            NoiseType = FastNoiseLite.NoiseTypeEnum.Cellular,
+            Seed = seed,
+            Frequency = 0.042f,
+            CellularDistanceFunction = FastNoiseLite.CellularDistanceFunctionEnum.Euclidean,
+            CellularReturnType = FastNoiseLite.CellularReturnTypeEnum.CellValue,
+            CellularJitter = 0.92f,
+        };
+        var stoneSmall = new FastNoiseLite
+        {
+            NoiseType = FastNoiseLite.NoiseTypeEnum.Cellular,
+            Seed = seed + 37,
+            Frequency = 0.095f,
+            CellularDistanceFunction = FastNoiseLite.CellularDistanceFunctionEnum.Euclidean,
+            CellularReturnType = FastNoiseLite.CellularReturnTypeEnum.Distance2Sub,
+            CellularJitter = 0.95f,
+        };
+        var sandNoise = new FastNoiseLite
+        {
+            NoiseType = FastNoiseLite.NoiseTypeEnum.SimplexSmooth,
+            Seed = seed + 83,
+            Frequency = 0.065f,
+            FractalType = FastNoiseLite.FractalTypeEnum.Fbm,
+            FractalOctaves = 3,
+        };
+
+        var lgEdge = stoneLarge.GetSeamlessImage(size, size, false, false, 0.20f);
+        var lgVal = stoneLargeId.GetSeamlessImage(size, size, false, false, 0.20f);
+        var smEdge = stoneSmall.GetSeamlessImage(size, size, false, false, 0.20f);
+        var sandImg = sandNoise.GetSeamlessImage(size, size, false, false, 0.20f);
+
+        byte[] eL = lgEdge.GetData();
+        byte[] vL = lgVal.GetData();
+        byte[] eS = smEdge.GetData();
+        byte[] sD = sandImg.GetData();
+
+        byte[] albedoBytes = new byte[size * size * 3];
+        byte[] heightBytes = new byte[size * size];
+
+        Color[] stonePalette =
+        {
+            new(0.48f, 0.45f, 0.40f), // warm river slate
+            new(0.64f, 0.56f, 0.43f), // golden sandstone cobble
+            new(0.36f, 0.37f, 0.35f), // dark wet basalt pebble
+            new(0.72f, 0.67f, 0.56f), // pale limestone pebble
+            new(0.54f, 0.46f, 0.35f), // ochre river stone
+            new(0.42f, 0.44f, 0.40f), // mossy grey cobble
+        };
+
+        int pxCount = size * size;
+        int aOff = 0;
+        for (int i = 0; i < pxCount; i++)
+        {
+            float dL = eL[i] * (1.0f / 255.0f);
+            float idL = vL[i] * (1.0f / 255.0f);
+            float dS = eS[i] * (1.0f / 255.0f);
+            float sn = sD[i] * (1.0f / 255.0f);
+
+            // Rounded river cobbles emerging from fine sandy silt crevices
+            float mL = SmoothStep(0.06f, 0.34f, dL);
+            float domeL = MathF.Sqrt(Math.Clamp(mL, 0.0f, 1.0f));
+            float mS = SmoothStep(0.08f, 0.38f, dS);
+            float domeS = MathF.Sqrt(Math.Clamp(mS, 0.0f, 1.0f));
+
+            float useLarge = SmoothStep(0.32f, 0.56f, idL);
+            float stoneH = MathF.Max(domeL * useLarge * 0.95f, domeS * 0.62f);
+            float hVal = Math.Clamp(0.14f * sn + stoneH * 0.86f, 0.0f, 1.0f);
+            heightBytes[i] = ToByte(hVal);
+
+            // Sand between pebbles vs per-stone mineral tint + crevice AO
+            var sandCol = new Color(0.62f, 0.54f, 0.39f) * (0.86f + 0.28f * sn);
+            int pIdx = Math.Clamp((int)(idL * stonePalette.Length), 0, stonePalette.Length - 1);
+            var stCol = stonePalette[pIdx] * (0.82f + 0.30f * (0.5f * sn + 0.5f * stoneH));
+            float stoneMask = SmoothStep(0.14f, 0.40f, stoneH);
+            var finalCol = sandCol.Lerp(stCol, stoneMask);
+            float creviceAo = Mathf.Lerp(0.62f, 1.05f, SmoothStep(0.05f, 0.45f, stoneH));
+
+            albedoBytes[aOff++] = ToByte(Math.Clamp(finalCol.R * creviceAo, 0.0f, 1.0f));
+            albedoBytes[aOff++] = ToByte(Math.Clamp(finalCol.G * creviceAo, 0.0f, 1.0f));
+            albedoBytes[aOff++] = ToByte(Math.Clamp(finalCol.B * creviceAo, 0.0f, 1.0f));
+        }
+
+        var albImg = Image.CreateFromData(size, size, false, Image.Format.Rgb8, albedoBytes);
+        albImg.GenerateMipmaps();
+        var nrmImg = Image.CreateFromData(size, size, false, Image.Format.L8, heightBytes);
+        nrmImg.BumpMapToNormalMap(7.0f);
+        nrmImg.GenerateMipmaps();
+        return (ImageTexture.CreateFromImage(albImg), ImageTexture.CreateFromImage(nrmImg));
     }
 }

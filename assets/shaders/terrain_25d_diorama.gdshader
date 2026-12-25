@@ -6,6 +6,9 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 // seasonal Spring/Summer/Autumn/Winter palettes, and Fog of War directly in the main 3D scene!
 
 uniform sampler2D surface_mask_tex : filter_linear, repeat_disable; // R=rockMask, G=roadMask, B=waterDepthNorm, A=court/ford
+uniform sampler2D riverbed_pebbles_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D riverbed_normal_tex  : hint_normal, filter_linear_mipmap, repeat_enable;
+uniform bool has_riverbed_tex = false;
 uniform vec2 window_origin_xz = vec2(0.0);
 uniform vec2 window_size_xz   = vec2(256.0);
 
@@ -99,33 +102,40 @@ void fragment() {
 		col = mix(col, vec3(0.90, 0.93, 0.96), snow_cov * 0.82 * (1.0 - road_core * 0.4));
 	}
 
-	// 5. Crisp Carved Riverbank & High-Contrast Sunlit Pebble/Sand Riverbed
-	//    Clearly visible right through our crystal-clear transparent 3D water surface!
-	float bank_slope = smoothstep(0.01, 0.14, water_norm) * (1.0 - smoothstep(0.16, 0.36, water_norm));
-	float wet_collar = smoothstep(0.03, 0.15, water_norm) * (1.0 - smoothstep(0.22, 0.40, water_norm));
-	col = mix(col, vec3(0.58, 0.49, 0.33) * (0.90 + 0.20 * n_fine), bank_slope * 0.85);
-	col *= 1.0 - wet_collar * 0.28; // crisp damp dark rim right above waterline gives strong 3D embankment depth!
+	// 5. Deeply Carved 3D Embankment & Real PBR Riverbed Pebbles Texture
+	//    Exposed steep bank walls shade naturally with sunlit vs back-lit shadow faces!
+	float bank_steep = smoothstep(0.12, 0.45, 1.0 - max(wn.y, 0.0));
+	float bank_zone  = smoothstep(0.01, 0.14, water_norm) * (1.0 - smoothstep(0.18, 0.42, water_norm));
+	float wet_rim    = smoothstep(0.06, 0.18, water_norm) * (1.0 - smoothstep(0.24, 0.45, water_norm));
+	vec3 bank_earth  = mix(vec3(0.56, 0.47, 0.32), vec3(0.42, 0.35, 0.25), bank_steep) * (0.90 + 0.20 * n_fine);
+	col = mix(col, bank_earth, clamp(bank_zone * 0.92 + bank_steep * smoothstep(0.005, 0.08, water_norm) * 0.70, 0.0, 0.95));
+	col *= 1.0 - wet_rim * 0.26; // darkened wet mud/stone band along waterline
 
-	float bed_mask = smoothstep(0.08, 0.20, water_norm);
+	float bed_mask = smoothstep(0.10, 0.24, water_norm);
 	if (bed_mask > 0.005) {
 		float ford_mask = smoothstep(0.56, 0.86, special);
-		// Multi-scale visible river stones & golden sand ripples (readable at 90m tactical zoom!)
-		float stones_lg = _noise2(wxz * 0.95);
-		float stones_md = _noise2(wxz * 2.25 + vec2(4.7, -2.3));
-		float sand_rip  = sin(wxz.x * 1.45 + wxz.y * 0.65 + n_med * 4.5) * 0.5 + 0.5;
-		float stone_pop = smoothstep(0.58, 0.78, stones_lg * 0.65 + stones_md * 0.35);
+		vec3 bed_col;
+		if (has_riverbed_tex) {
+			vec2 bed_uv = wxz * 0.16;
+			vec3 p_albedo = texture(riverbed_pebbles_tex, bed_uv).rgb;
+			vec3 p_norm_ts = texture(riverbed_normal_tex, bed_uv).xyz * 2.0 - 1.0;
+			vec3 p_norm_w = normalize(vec3(p_norm_ts.x, p_norm_ts.z, p_norm_ts.y));
+			wn = normalize(mix(wn, normalize(wn + vec3(p_norm_w.x, 0.0, p_norm_w.z) * 0.55), bed_mask * 0.85));
 
-		vec3 golden_sand = vec3(0.74, 0.65, 0.44) * (0.90 + 0.18 * sand_rip);
-		vec3 river_stone = mix(vec3(0.36, 0.35, 0.31), vec3(0.66, 0.61, 0.50), stones_md);
-		vec3 shallow_bed = mix(golden_sand, river_stone, stone_pop * 0.72);
-
-		vec3 ford_cobble = mix(vec3(0.78, 0.70, 0.50), vec3(0.52, 0.48, 0.38), smoothstep(0.45, 0.75, stones_md));
-		vec3 deep_bed    = mix(vec3(0.24, 0.33, 0.28), vec3(0.38, 0.42, 0.34), stone_pop * 0.65);
-
-		vec3 bed_col = mix(shallow_bed, deep_bed, smoothstep(0.18, 0.82, water_norm));
-		bed_col = mix(bed_col, ford_cobble, ford_mask * 0.75);
+			// Wet submerged darkening: deeper channel stones get cooler & darker; shallow ford stays brighter golden cobbles
+			float depth_dark = mix(0.84, 0.50, smoothstep(0.18, 0.85, water_norm));
+			bed_col = p_albedo * mix(depth_dark, 0.94, ford_mask * 0.65);
+			bed_col *= mix(vec3(1.0), vec3(0.86, 0.94, 0.96), smoothstep(0.22, 0.82, water_norm) * 0.45);
+		} else {
+			float stones_lg = _noise2(wxz * 0.95);
+			float stones_md = _noise2(wxz * 2.25 + vec2(4.7, -2.3));
+			float stone_pop = smoothstep(0.56, 0.78, stones_lg * 0.65 + stones_md * 0.35);
+			vec3 shallow_bed = mix(vec3(0.68, 0.60, 0.43), vec3(0.46, 0.43, 0.37), stone_pop * 0.70);
+			vec3 deep_bed    = mix(vec3(0.26, 0.31, 0.26), vec3(0.38, 0.40, 0.34), stone_pop * 0.65);
+			bed_col = mix(shallow_bed, deep_bed, smoothstep(0.18, 0.82, water_norm));
+		}
 		col = mix(col, bed_col, bed_mask);
-		roughness = mix(roughness, 0.86, bed_mask);
+		roughness = mix(roughness, 0.78, bed_mask);
 	}
 
 	col *= clamp(v_cavity_ao, 0.82, 1.06);
