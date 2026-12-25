@@ -860,9 +860,9 @@ public partial class BattlefieldView3D : Node3D
                 }
 
                 float rockMask = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
-                // Recess the smooth underlying terrain deep inside solid rock outcrops so coarse 6.6m
-                // monolith chords on razor-sharp 60m alpine crests NEVER get poked through by smooth patches!
-                float baseMeshY = h - bedCarve - 1.20f * SmoothStep(0.32f, 0.58f, rockMask);
+                // SINGLE-TRUTH GEOMETRY: Every dry land & mountain vertex sits at EXACT Y = terrain.GetHeight(p)!
+                // Zero floating rock shell, zero recess offset -> zero soldier/tree/building/click clipping!
+                float baseMeshY = h - bedCarve;
 
                 _heights[vi] = baseMeshY;
                 _verts[vi] = new Vector3(wx, baseMeshY, wz);
@@ -901,7 +901,7 @@ public partial class BattlefieldView3D : Node3D
         _terrainMat.SetShaderParameter("window_origin_xz", new Vector2(baseGx * step, baseGz * step));
         _terrainMat.SetShaderParameter("window_size_xz", new Vector2((cols - 1) * step, (rows - 1) * step));
 
-        // Cavity AO pass
+        // Cavity AO + convex ridge curvature pass (packed into Color.G = curvature, Color.B = cavity AO)
         for (int rz = 0; rz < rows; rz++)
         {
             for (int cx = 0; cx < cols; cx++)
@@ -913,8 +913,9 @@ public partial class BattlefieldView3D : Node3D
                 float hU = _heights[Math.Max(0, rz - 1) * cols + cx];
                 float hD = _heights[Math.Min(rows - 1, rz + 1) * cols + cx];
                 float lap = hC - 0.25f * (hL + hR + hU + hD);
+                float curv = Math.Clamp(0.5f + lap * 0.24f, 0.0f, 1.0f);
                 float ao = Math.Clamp(0.96f + lap * 0.14f, 0.80f, 1.05f);
-                _colors[idx] = new Color(_colors[idx].R, 0.5f, ao, 1.0f);
+                _colors[idx] = new Color(_colors[idx].R, curv, ao, 1.0f);
             }
         }
 
@@ -953,11 +954,12 @@ public partial class BattlefieldView3D : Node3D
         _terrainMesh.Mesh = _terrainArrayMesh;
         _terrainMesh.Position = Vector3.Zero;
 
-        // Separate transparent 3D optical river surface mesh suspended at WaterSurfaceHalo over carved riverbed!
+        // Separate transparent 3D optical river surface mesh suspended over carved riverbed!
         SyncOpticalWaterMesh(anyWater, cols, rows);
 
-        // Monumental ~6.6m sculpted macro-slab 3D rock monoliths emerging smoothly from olive grass!
-        SyncMonolithRockMesh(terrain, terrainLayer, centerM, neededHalf);
+        // Unified single-truth terrain renders sculpted rock slabs directly at exact Y = terrain.GetHeight(p)
+        // -> disable the old floating offset rock shell so ZERO soldiers/trees/buildings ever clip!
+        _rockMesh.Visible = false;
         SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 195.0f));
     }
 
@@ -1266,8 +1268,8 @@ public partial class BattlefieldView3D : Node3D
 
                 float slope = terrain.GetGradient(p).Length();
                 float h = terrain.GetHeight(p);
-                bool cliffSkirt = (slope >= 0.17f && slope <= 0.48f && h >= 3.2f && h <= 14.5f)
-                    || (slope >= 0.12f && slope < 0.17f && h >= 4.0f && h <= 10.5f && chance < 0.18f);
+                // Keep land boulders strictly on steeper non-walkable crag margins so armies never march through them!
+                bool cliffSkirt = (slope >= 0.48f && slope <= 0.82f && h >= 5.5f);
                 if (!cliffSkirt || IsBlockedForMicroProp(terrain, terrainLayer, p, 2.2f)) continue;
 
                 float rScale = Mathf.Lerp(0.55f, 1.48f, MathF.Pow(Hash2D(gx, gz, 43), 1.45f));
@@ -1402,8 +1404,9 @@ public partial class BattlefieldView3D : Node3D
             {
                 var r = fsys.Ramps[rId];
                 if (!r.Active) continue;
-                float h0 = terrain != null ? terrain.GetHeight(r.StartPos) : keepBaseY;
-                float h1 = h0 + (r.IsLadder ? 4.8f : 4.2f);
+                // Match exact simulation ramp heights (r.BaseHeight -> r.TopHeight) so soldiers climbing never float/sink!
+                float h0 = r.BaseHeight > 0.01f ? r.BaseHeight : (terrain != null ? terrain.GetHeight(r.StartPos) : keepBaseY);
+                float h1 = r.TopHeight > h0 + 0.5f ? r.TopHeight : (h0 + (r.IsLadder ? 5.5f : 5.5f));
                 AddSlopedRamp(_fortressRoot, r.StartPos, r.EndPos, h0, h1, r.HalfWidth * 2.0f, r.IsLadder ? _timberMat : _stoneTrimMat);
             }
 
@@ -1578,9 +1581,10 @@ public partial class BattlefieldView3D : Node3D
 
             if (trunkCount < MaxTreeProxies)
             {
-                float trunkH = r * (isPine ? 1.20f : 1.35f);
+                float trunkH = r * (isPine ? 1.25f : 1.40f) + 0.40f;
                 float trunkRad = Math.Clamp(r * 0.42f, 0.65f, 1.35f);
-                trunkMm.SetInstanceTransform(trunkCount, new Transform3D(Basis.FromScale(new Vector3(trunkRad, trunkH, trunkRad)), new Vector3(t.X, h + trunkH * 0.48f, t.Y)));
+                // Plant roots 0.35m below center height so tree trunks never float on hill slopes!
+                trunkMm.SetInstanceTransform(trunkCount, new Transform3D(Basis.FromScale(new Vector3(trunkRad, trunkH, trunkRad)), new Vector3(t.X, h - 0.35f + trunkH * 0.5f, t.Y)));
                 trunkCount++;
             }
 
@@ -1657,9 +1661,13 @@ public partial class BattlefieldView3D : Node3D
             var sp = new Vector2(sx, sy);
             float baseY = terrain != null ? terrain.GetHeight(sp) : 0.0f;
             float effY = baseY;
+            bool onFortressElev = false;
             if (hasForts)
+            {
                 effY = forts.SampleEffectiveHeightAndFlags(sp, baseY, faction);
-            if (terrain != null && !terrain.IsFlat && MathF.Abs(effY - baseY) < 0.05f)
+                onFortressElev = MathF.Abs(effY - baseY) >= 0.05f;
+            }
+            if (terrain != null && !terrain.IsFlat && !onFortressElev)
             {
                 float wd = terrain.GetWaterDepth(sp);
                 if (wd > TerrainField.ShallowWaterMin)
@@ -1671,23 +1679,28 @@ public partial class BattlefieldView3D : Node3D
                     else
                         effY -= 0.75f + wd * 0.25f;
                 }
-                else if (baseY > 4.5f)
-                {
-                    float sSlope = terrain.GetGradient(sp).Length();
-                    float sRock = EvalRockMaskAt(terrain, null, sp, baseY, sSlope);
-                    if (sRock > 0.22f)
-                    {
-                        float rockY = EvalMonolithVisualY(sx, sy, baseY, sSlope, sRock);
-                        effY = MathF.Max(baseY, rockY + 0.05f);
-                    }
-                }
             }
             baseY = effY;
 
             byte rank = (uint)sid < (uint)k.RankArr.Length ? k.RankArr[sid] : (byte)0;
             float scale = visual.IsGeneral ? 1.32f : (rank >= 2 ? 1.12f : (rank == 1 ? 1.06f : 1.0f));
             float facing = k.FacingArr[sid];
-            var basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(scale, scale, scale));
+            Basis basis;
+            if (family == 2 && terrain != null && !terrain.IsFlat && !onFortressElev)
+            {
+                // Align elongated horizontal cavalry capsule to terrain slope so front/back never clip or float on hills!
+                var gSlope = terrain.GetGradient(sp);
+                var upN = new Vector3(-Math.Clamp(gSlope.X, -0.72f, 0.72f), 1.0f, -Math.Clamp(gSlope.Y, -0.72f, 0.72f)).Normalized();
+                var fwdH = new Vector3(MathF.Cos(facing), 0.0f, MathF.Sin(facing));
+                var fwdS = (fwdH - upN * fwdH.Dot(upN));
+                fwdS = fwdS.LengthSquared() > 1e-4f ? fwdS.Normalized() : Vector3.Right;
+                var rightS = upN.Cross(fwdS).Normalized();
+                basis = new Basis(fwdS, upN, -rightS) * Basis.FromScale(new Vector3(scale, scale, scale));
+            }
+            else
+            {
+                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(scale, scale, scale));
+            }
             mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(sx, baseY, sy)));
 
             int team = Math.Min(faction * 2, maxTeamIdx);
@@ -1781,13 +1794,7 @@ public partial class BattlefieldView3D : Node3D
         float SampleOverlayY(Vector2 p)
         {
             float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
-            if (terrain != null && !terrain.IsFlat && h > 4.5f)
-            {
-                float sl = terrain.GetGradient(p).Length();
-                float rm = EvalRockMaskAt(terrain, null, p, h, sl);
-                if (rm > 0.22f) h = MathF.Max(h, EvalMonolithVisualY(p.X, p.Y, h, sl, rm));
-            }
-            return h + 0.42f;
+            return h + 0.36f;
         }
         void AddTri(Vector3 a, Vector3 b, Vector3 c, Color col)
         {
@@ -2361,7 +2368,9 @@ public partial class BattlefieldView3D : Node3D
 
     private void AddPitchedHouse(Node3D parent, Vector3 baseCenter, float lengthX, float wallH, float ridgeH, float widthZ, float rotY, Material wallMat, Material roofMat, bool addChimney)
     {
-        AddBox(parent, baseCenter + new Vector3(0.0f, 0.22f, 0.0f), new Vector3(lengthX * 1.02f, 0.44f, widthZ * 1.02f), rotY, _stoneTrimMat);
+        // Underground stone foundation skirt (-1.8m) prevents downhill corners from ever floating on sloped terrain!
+        const float skirt = 1.8f;
+        AddBox(parent, baseCenter + new Vector3(0.0f, 0.22f - skirt * 0.5f, 0.0f), new Vector3(lengthX * 1.04f, 0.44f + skirt, widthZ * 1.04f), rotY, _stoneTrimMat);
         AddBox(parent, baseCenter + new Vector3(0.0f, wallH * 0.5f, 0.0f), new Vector3(lengthX * 0.96f, wallH, widthZ * 0.96f), rotY, wallMat);
 
         float rx = (lengthX + 0.38f) * 0.5f, rz = (widthZ + 0.38f) * 0.5f;
@@ -2381,8 +2390,9 @@ public partial class BattlefieldView3D : Node3D
 
     private void AddCrenellatedWall(Node3D parent, FortressSystem.WallSegment seg, float baseY, float h)
     {
+        const float skirt = 1.8f;
         float fullLen = seg.HalfLength * 2.0f, fullThick = seg.HalfThickness * 2.0f;
-        AddBox(parent, new Vector3(seg.Center.X, baseY + h * 0.5f, seg.Center.Y), new Vector3(fullLen, h, fullThick), -seg.Angle, _stoneWallMat);
+        AddBox(parent, new Vector3(seg.Center.X, baseY + (h - skirt) * 0.5f, seg.Center.Y), new Vector3(fullLen, h + skirt, fullThick), -seg.Angle, _stoneWallMat);
         var inEdge = seg.Center - seg.OutwardNormal * (seg.HalfThickness - 0.24f);
         AddBox(parent, new Vector3(inEdge.X, baseY + h + 0.24f, inEdge.Y), new Vector3(fullLen, 0.48f, 0.46f), -seg.Angle, _stoneTrimMat);
 
@@ -2401,8 +2411,9 @@ public partial class BattlefieldView3D : Node3D
 
     private void AddCrenellatedTower(Node3D parent, Vector3 baseCenter, float r, float th)
     {
-        AddMesh(parent, new CylinderMesh { TopRadius = r, BottomRadius = r * 1.07f, Height = th, RadialSegments = 14, Material = _stoneWallMat },
-            new Vector3(baseCenter.X, baseCenter.Y + th * 0.5f, baseCenter.Z), 0.0f);
+        const float skirt = 1.8f;
+        AddMesh(parent, new CylinderMesh { TopRadius = r, BottomRadius = r * 1.08f, Height = th + skirt, RadialSegments = 14, Material = _stoneWallMat },
+            new Vector3(baseCenter.X, baseCenter.Y + (th - skirt) * 0.5f, baseCenter.Z), 0.0f);
         AddMesh(parent, new CylinderMesh { TopRadius = r * 1.06f, BottomRadius = r * 1.02f, Height = 0.48f, RadialSegments = 14, Material = _stoneTrimMat },
             new Vector3(baseCenter.X, baseCenter.Y + th - 0.18f, baseCenter.Z), 0.0f);
 
