@@ -79,6 +79,7 @@ public partial class BattlefieldView : Node2D
     {
         EnsureInitialized();
         Lighting3D.SetEnabled(enabled);
+        TerrainLayer.SetExternal3DShadows(enabled);
         ForestCanopy.SetExternal3DShadows(enabled);
         StructureLayer.SetExternal3DShadows(enabled);
         VillageLayer.SetExternal3DShadows(enabled);
@@ -152,7 +153,7 @@ public partial class BattlefieldView : Node2D
         {
             Lighting3D.SetPaused(isPaused);
             Lighting3D.SetHoverWindow(ForestCanopy.HoverWindow);
-            Lighting3D.Sync(world, ForestCanopy, FogOfWarLayer, cameraCenterM, half, clock);
+            Lighting3D.Sync(world, TerrainLayer, ForestCanopy, FogOfWarLayer, cameraCenterM, half, clock);
         }
         LastRenderSyncMs = (Time.GetTicksUsec() - viewStart) / 1000.0f;
 
@@ -198,7 +199,7 @@ public partial class BattlefieldView : Node2D
         ForestCanopy.SetAtmosphere(st.TreeTint, st.Autumn, st.TreeSnow, st.AtmoTint);
 
         ForestCanopy.SetLightDirection(st.LightDir);
-        Lighting3D?.SyncAtmosphere(st, (WorldClock.Weather)world.EnvClock.WeatherState);
+        Lighting3D?.SyncAtmosphere(st, (WorldClock.Weather)world.EnvClock.WeatherState, world.EnvClock.TimeOfDay);
         RenderingServer.GlobalShaderParameterSet("battle_building_tint", new Vector3(st.WorldMod.R, st.WorldMod.G, st.WorldMod.B));
         // Alpha bits hold actor state. Keep faction colours distinct under moonlight.
         EntityBatchLayer.Modulate = st.WorldMod.Lerp(Colors.White, 0.84f * st.NightFactor);

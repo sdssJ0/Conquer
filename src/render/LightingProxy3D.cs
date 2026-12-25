@@ -10,11 +10,13 @@ namespace Conquerer.Render;
 /// Option A — 3D Miniature Diorama Lighting &amp; Faceted Relief Pipeline.
 ///
 /// Shares ONE isolated World3D across three orthogonal camera cull layers (zero logic/sim changes):
-///   Layer 1 (Z = 12, below units): Faceted terraced 3D terrain light/shadow/SSAO/AgX map composited
-///           with full 3-temperature RGB chroma onto ink-free 2D meadow/sandstone/dirt roads/rivers.
-///   Layer 2 (Z = 13, below units): 3D weathered-stone &amp; terracotta-roof fortresses and villages.
-///   Layer 3 (Z = 34, above units): 3D faceted olive-green miniature tree balls (FoW &amp; hover reveal).
-///   Layer 4 (ShadowsOnly):         Soldier &amp; cavalry 3D capsules casting razor-sharp shadows onto
+///   Layer 1 (Z = 12, below units): C² B-Spline faceted terraced 3D terrain light/shadow/SSAO/AgX map
+///           composited with full 3-temperature RGB chroma onto ink-free 2D meadow/sandstone/roads/rivers.
+///   Layer 2 (Z = 13, below units): 3D procedural masonry fortresses, terracotta villages, 3D roadside
+///           settlements, tree trunks, sandstone boulders, and meadow grass shrubs.
+///   Layer 3 (Z = 34, above units): 3D multi-lobe olive broadleaf trees &amp; conical mountain pines
+///           with gentle breeze sway (FoW &amp; hover reveal).
+///   Layer 4 (ShadowsOnly):         Compact soldier &amp; cavalry 3D capsules casting crisp shadows onto
 ///                                  terrain, roads, and fortress wall tops without covering 2D units.
 /// </summary>
 public partial class LightingProxy3D : Node2D
@@ -24,6 +26,9 @@ public partial class LightingProxy3D : Node2D
     private const float TerrainStepM = 2.0f;
     private const float TerrainRebuildShiftM = 16.0f;
     private const int MaxTreeProxies = 4096;
+    private const int MaxPineProxies = 2048;
+    private const int MaxBoulderProxies = 768;
+    private const int MaxShrubProxies = 1024;
     private const int MaxSoldierProxies = 10000;
     private const int FireLightPoolSize = 12;
 
@@ -38,6 +43,9 @@ public partial class LightingProxy3D : Node2D
     public bool Enabled { get; private set; } = true;
     public float LastSyncMs { get; private set; }
     public int ActiveTreeProxies { get; private set; }
+    public int ActivePineProxies { get; private set; }
+    public int ActiveBoulderProxies { get; private set; }
+    public int ActiveShrubProxies { get; private set; }
     public int ActiveSoldierProxies { get; private set; }
     public int ActiveFireLights { get; private set; }
 
@@ -60,19 +68,39 @@ public partial class LightingProxy3D : Node2D
 
     private Node3D _fortressRoot;
     private Node3D _villageRoot;
+    private Node3D _roadsideRoot;
+
+    // Foliage batches (Detail 3: multi-lobe broadleaf + conical alpine pines + timber trunks)
     private MultiMeshInstance3D _treeBatch;
     private MultiMeshInstance3D _treeShadowBatch;
+    private MultiMeshInstance3D _pineBatch;
+    private MultiMeshInstance3D _pineShadowBatch;
+    private MultiMeshInstance3D _trunkBatch;
+    private MultiMeshInstance3D _trunkShadowBatch;
     private ShaderMaterial _canopyMat;
+    private ShaderMaterial _pineCanopyMat;
+
+    // Ground micro-props (Detail 1: cliff-foot boulders & meadow grass shrubs)
+    private MultiMeshInstance3D _boulderBatch;
+    private MultiMeshInstance3D _boulderShadowBatch;
+    private MultiMeshInstance3D _shrubBatch;
+    private MultiMeshInstance3D _shrubShadowBatch;
+    private ShaderMaterial _boulderMat;
+    private ShaderMaterial _shrubMat;
+
     private MultiMeshInstance3D _soldierBatch;
     private readonly OmniLight3D[] _fireLights = new OmniLight3D[FireLightPoolSize];
 
-    // Diorama placeholder materials (warm weathered stone, darker parapet, terracotta roof, timber, rubble)
-    private StandardMaterial3D _stoneWallMat;
-    private StandardMaterial3D _stoneTrimMat;
-    private StandardMaterial3D _roofTerracottaMat;
-    private StandardMaterial3D _roofVillageMat;
+    // Procedural architectural materials (Detail 2: masonry stone, terracotta tiles, timber, rubble)
+    private ShaderMaterial _stoneWallMat;
+    private ShaderMaterial _stoneTrimMat;
+    private ShaderMaterial _rubbleMat;
+    private ShaderMaterial _roofTerracottaMat;
+    private ShaderMaterial _roofVillageMat;
     private StandardMaterial3D _timberMat;
-    private StandardMaterial3D _rubbleMat;
+    private StandardMaterial3D _trunkMat;
+    private StandardMaterial3D _bannerMat;
+    private StandardMaterial3D _waterWellMat;
     private StandardMaterial3D _matteWhiteMat;
 
     private Sprite2D _compositeSprite;
@@ -83,6 +111,8 @@ public partial class LightingProxy3D : Node2D
 
     private Transform2D _lastCanvas = Transform2D.Identity;
     private Vector2I _lastFrameSize = Vector2I.Zero;
+    private Vector3 _lastSunDir = Vector3.Zero;
+    private int _shadowDistTier = 1; // 0=150m, 1=250m, 2=390m (hysteresis quantized -> zero zoom shimmer)
     private Vector2 _lastTerrainCenter = new(float.NaN, float.NaN);
     private float _lastTerrainHalfSpan = -1.0f;
     private TerrainField _lastTerrainRef;
@@ -90,6 +120,7 @@ public partial class LightingProxy3D : Node2D
     private int _lastStructureVer = -1;
     private int _lastFortCount = -1;
     private int _lastVillageVer = -1;
+    private int _lastRoadsideVer = -1;
     private int _lastTreeVer = -1;
     private Vector4 _lastFogRect;
     private Vector4 _lastHoverWindow;
@@ -119,8 +150,22 @@ public partial class LightingProxy3D : Node2D
         new(0.28f, 0.41f, 0.11f), // rich diorama olive green
         new(0.23f, 0.36f, 0.09f), // deep moss green
         new(0.35f, 0.47f, 0.13f), // sunlit warm olive
-        new(0.18f, 0.30f, 0.08f), // dark pine olive
+        new(0.21f, 0.33f, 0.09f), // shaded forest olive
         new(0.26f, 0.38f, 0.10f), // forest canopy olive
+    };
+
+    private static readonly Color[] PinePalette =
+    {
+        new(0.14f, 0.27f, 0.11f), // alpine spruce green
+        new(0.17f, 0.31f, 0.12f), // sunlit highland pine
+        new(0.12f, 0.23f, 0.10f), // deep shadow conifer
+    };
+
+    private static readonly Color[] ShrubPalette =
+    {
+        new(0.30f, 0.42f, 0.12f),
+        new(0.37f, 0.46f, 0.14f),
+        new(0.25f, 0.37f, 0.10f),
     };
 
     public LightingProxy3D()
@@ -128,27 +173,48 @@ public partial class LightingProxy3D : Node2D
         Name = "LightingProxy3D";
 
         _matteWhiteMat = MakeMatte(Colors.White, 0.95f);
-        _stoneWallMat = MakeMatte(new Color(0.75f, 0.72f, 0.65f), 0.92f);      // warm grey limestone
-        _stoneTrimMat = MakeMatte(new Color(0.64f, 0.60f, 0.53f), 0.94f);      // darker masonry battlements & plinth
-        _roofTerracottaMat = MakeMatte(new Color(0.74f, 0.36f, 0.23f), 0.88f); // diorama terracotta tiles
-        _roofVillageMat = MakeMatte(new Color(0.67f, 0.45f, 0.29f), 0.92f);    // warm ochre thatch/clay roofs
-        _timberMat = MakeMatte(new Color(0.47f, 0.32f, 0.20f), 0.90f);         // timber gates & ladders
-        _rubbleMat = MakeMatte(new Color(0.56f, 0.52f, 0.46f), 0.96f);         // breached wall stone rubble
+        _timberMat = MakeMatte(new Color(0.45f, 0.30f, 0.18f), 0.90f);
+        _trunkMat = MakeMatte(new Color(0.34f, 0.23f, 0.14f), 0.94f);
+        _bannerMat = MakeMatte(new Color(0.76f, 0.25f, 0.17f), 0.86f);
+        _waterWellMat = MakeMatte(new Color(0.24f, 0.44f, 0.48f), 0.72f);
+
+        var stoneShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_stone_diorama.gdshader");
+        var roofShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_roof_diorama.gdshader");
+        var canopyShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_canopy_diorama.gdshader");
+
+        _stoneWallMat = MakeStoneShaderMat(stoneShader, new Color(0.67f, 0.63f, 0.55f), new Color(0.40f, 0.37f, 0.31f), 0.78f, 0.48f, 0.24f, false);
+        _stoneTrimMat = MakeStoneShaderMat(stoneShader, new Color(0.56f, 0.52f, 0.45f), new Color(0.33f, 0.30f, 0.25f), 0.90f, 0.52f, 0.28f, false);
+        _rubbleMat = MakeStoneShaderMat(stoneShader, new Color(0.49f, 0.45f, 0.39f), new Color(0.28f, 0.25f, 0.21f), 1.15f, 0.55f, 0.35f, false);
+        _boulderMat = MakeStoneShaderMat(stoneShader, new Color(0.53f, 0.42f, 0.28f), new Color(0.35f, 0.28f, 0.19f), 0.70f, 0.0f, 0.0f, true);
+
+        _roofTerracottaMat = MakeRoofShaderMat(roofShader, new Color(0.75f, 0.36f, 0.22f), new Color(0.86f, 0.66f, 0.48f), new Color(0.45f, 0.20f, 0.12f), 2.15f, 1.45f);
+        _roofVillageMat = MakeRoofShaderMat(roofShader, new Color(0.69f, 0.47f, 0.28f), new Color(0.82f, 0.68f, 0.48f), new Color(0.44f, 0.29f, 0.16f), 1.85f, 1.25f);
 
         _terrainMat = new ShaderMaterial
         {
             Shader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_terrain_diorama.gdshader"),
         };
-        _canopyMat = new ShaderMaterial
-        {
-            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_canopy_diorama.gdshader"),
-        };
+
+        _canopyMat = new ShaderMaterial { Shader = canopyShader };
+        _canopyMat.SetShaderParameter("facet_strength", 0.76f);
+        _canopyMat.SetShaderParameter("wind_strength", 0.11f);
+        _canopyMat.SetShaderParameter("is_conifer", 0.0f);
+
+        _pineCanopyMat = new ShaderMaterial { Shader = canopyShader };
+        _pineCanopyMat.SetShaderParameter("facet_strength", 0.84f);
+        _pineCanopyMat.SetShaderParameter("wind_strength", 0.08f);
+        _pineCanopyMat.SetShaderParameter("is_conifer", 1.0f);
+
+        _shrubMat = new ShaderMaterial { Shader = canopyShader };
+        _shrubMat.SetShaderParameter("facet_strength", 0.72f);
+        _shrubMat.SetShaderParameter("wind_strength", 0.035f);
+        _shrubMat.SetShaderParameter("is_conifer", 0.0f);
 
         // Explicit shared World3D so all 3 orthogonal viewports share one Environment (AgX+SSAO),
         // one DirectionalLight3D sun/bounce rig, and zero duplicated geometry!
         var sharedWorld = new World3D();
 
-        // 1. Primary 3D Terrain Lighting Viewport (Layer 1: terrain + shadows cast by forts, trees & soldiers)
+        // 1. Primary 3D Terrain Lighting Viewport (Layer 1: terrain + shadows cast by forts, trees, props & soldiers)
         _terrainViewport = new SubViewport
         {
             Name = "LightProxySubViewport",
@@ -166,7 +232,7 @@ public partial class LightingProxy3D : Node2D
         };
         AddChild(_terrainViewport);
 
-        // 2. Transparent 3D Fortresses & Villages Viewport (shares World3D, Layer 2, Z = 13 below soldiers)
+        // 2. Transparent 3D Structures, Boulders, Shrubs & Tree Trunks Viewport (shares World3D, Layer 2, Z = 13 below units)
         _structuresViewport = new SubViewport
         {
             Name = "DioramaStructuresViewport",
@@ -184,7 +250,7 @@ public partial class LightingProxy3D : Node2D
         };
         AddChild(_structuresViewport);
 
-        // 3. Transparent 3D Faceted Olive-Green Tree Balls Viewport (shares World3D, Layer 3, Z = 34 above soldiers)
+        // 3. Transparent 3D Multi-Lobe Broadleaf & Alpine Pine Canopies Viewport (shares World3D, Layer 3, Z = 34 above units)
         _canopyViewport = new SubViewport
         {
             Name = "DioramaCanopyViewport",
@@ -202,7 +268,7 @@ public partial class LightingProxy3D : Node2D
         };
         AddChild(_canopyViewport);
 
-        // Environment: AgX tonemap + crisp tight SSAO + deep cool cobalt ambient skylight (6:1 dynamic range with sun!)
+        // Environment: AgX tonemap + crisp tight SSAO + deep cool cobalt ambient skylight
         _envResource = new Godot.Environment
         {
             BackgroundMode = Godot.Environment.BGMode.Color,
@@ -232,20 +298,20 @@ public partial class LightingProxy3D : Node2D
         _canopyCam = MakeOrthoCam("ProxyCanopyCam", LayerTrees);
         _canopyViewport.AddChild(_canopyCam);
 
-        // Key Sun / Moon Light (must set Layers across all 3 camera cull masks so Structures & Trees receive sunlight!)
+        // Key Sun / Moon Light (Layers across all 3 camera cull masks so Structures & Trees receive sunlight!)
         _sunLight = new DirectionalLight3D
         {
             Name = "ProxySunLight",
             Layers = LayerTerrain | LayerStructures | LayerTrees,
             LightColor = new Color(1.0f, 0.91f, 0.74f),
-            LightEnergy = 2.15f,
+            LightEnergy = 2.05f,
             LightCullMask = 0xFFFFFFFFu,
             ShadowEnabled = true,
             DirectionalShadowMode = DirectionalLight3D.ShadowMode.Orthogonal,
-            DirectionalShadowMaxDistance = 240.0f,
-            ShadowBias = 0.025f,
-            ShadowNormalBias = 0.38f,
-            ShadowBlur = 0.95f,
+            DirectionalShadowMaxDistance = 250.0f,
+            ShadowBias = 0.028f,
+            ShadowNormalBias = 0.42f,
+            ShadowBlur = 1.25f,
             ShadowOpacity = 0.94f,
         };
         _terrainViewport.AddChild(_sunLight);
@@ -279,48 +345,56 @@ public partial class LightingProxy3D : Node2D
         _villageRoot = new Node3D { Name = "VillageProxies" };
         _terrainViewport.AddChild(_villageRoot);
 
-        // Faceted low-poly olive-green miniature tree balls (Layer 3)
-        var treeSphere = new SphereMesh
-        {
-            Radius = 1.0f,
-            Height = 2.0f,
-            RadialSegments = 8,
-            Rings = 5,
-            Material = _canopyMat,
-        };
-        var treeMm = new MultiMesh
-        {
-            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            UseColors = true,
-            Mesh = treeSphere,
-            InstanceCount = MaxTreeProxies,
-            VisibleInstanceCount = 0,
-        };
-        _treeBatch = new MultiMeshInstance3D
-        {
-            Name = "TreeCanopyProxies",
-            Multimesh = treeMm,
-            Layers = LayerTrees,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
-        };
-        _terrainViewport.AddChild(_treeBatch);
+        _roadsideRoot = new Node3D { Name = "RoadsideProxies" };
+        _terrainViewport.AddChild(_roadsideRoot);
 
-        // Zero-copy shadow twin sharing the exact same MultiMesh so tree balls cast crisp 3D shadows
-        // onto Terrain (Layer 1) and Fortresses (Layer 2) while rendering colored spheres only on Layer 3!
-        _treeShadowBatch = new MultiMeshInstance3D
-        {
-            Name = "TreeCanopyShadowCasters",
-            Multimesh = treeMm,
-            Layers = LayerTerrain | LayerStructures,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
-        };
-        _terrainViewport.AddChild(_treeShadowBatch);
+        // Detail 3A: Multi-lobe organic faceted broadleaf tree crowns (Layer 3 + ShadowsOnly twin on Layer 1|2)
+        var broadleafMesh = BuildBroadleafCrownMesh(_canopyMat);
+        (_treeBatch, _treeShadowBatch) = CreateShadowPairedBatch(
+            "TreeCanopyProxies", "TreeCanopyShadowCasters",
+            broadleafMesh, MaxTreeProxies, useColors: true,
+            visualLayers: LayerTrees, shadowLayers: LayerTerrain | LayerStructures);
 
-        // ShadowsOnly soldier & cavalry capsules: cast razor-sharp 3D long shadows onto grass, roads & wall tops!
+        // Detail 3B: Tiered conical mountain pine/conifer trees (Layer 3 + ShadowsOnly twin on Layer 1|2)
+        var pineMesh = BuildPineCrownMesh(_pineCanopyMat);
+        (_pineBatch, _pineShadowBatch) = CreateShadowPairedBatch(
+            "PineCanopyProxies", "PineCanopyShadowCasters",
+            pineMesh, MaxPineProxies, useColors: true,
+            visualLayers: LayerTrees, shadowLayers: LayerTerrain | LayerStructures);
+
+        // Detail 3C: Dark timber trunks peeking under crowns (Layer 2 below units + ShadowsOnly twin on Layer 1)
+        var trunkMesh = new CylinderMesh
+        {
+            TopRadius = 0.13f,
+            BottomRadius = 0.22f,
+            Height = 1.0f,
+            RadialSegments = 6,
+            Material = _trunkMat,
+        };
+        (_trunkBatch, _trunkShadowBatch) = CreateShadowPairedBatch(
+            "TreeTrunkProxies", "TreeTrunkShadowCasters",
+            trunkMesh, MaxTreeProxies, useColors: false,
+            visualLayers: LayerStructures, shadowLayers: LayerTerrain);
+
+        // Detail 1A: Faceted sandstone boulders / talus chunks along cliff bases (Layer 2 + ShadowsOnly on Layer 1)
+        var boulderMesh = BuildBoulderMesh(_boulderMat);
+        (_boulderBatch, _boulderShadowBatch) = CreateShadowPairedBatch(
+            "BoulderProxies", "BoulderShadowCasters",
+            boulderMesh, MaxBoulderProxies, useColors: true,
+            visualLayers: LayerStructures, shadowLayers: LayerTerrain);
+
+        // Detail 1B: Low faceted olive grass tufts / meadow shrubs (Layer 2 + ShadowsOnly on Layer 1)
+        var shrubMesh = BuildShrubMesh(_shrubMat);
+        (_shrubBatch, _shrubShadowBatch) = CreateShadowPairedBatch(
+            "ShrubProxies", "ShrubShadowCasters",
+            shrubMesh, MaxShrubProxies, useColors: true,
+            visualLayers: LayerStructures, shadowLayers: LayerTerrain);
+
+        // Compact tabletop-proportioned soldier & cavalry ShadowsOnly capsules (grounded by day, dramatic at dusk!)
         var soldierCapsule = new CapsuleMesh
         {
-            Radius = 0.42f,
-            Height = 1.75f,
+            Radius = 0.34f,
+            Height = 1.28f,
             RadialSegments = 6,
             Rings = 2,
             Material = _matteWhiteMat,
@@ -367,25 +441,25 @@ public partial class LightingProxy3D : Node2D
         {
             Name = "Lighting3DComposite",
             ZIndex = RenderConstants.ZStructure + 2, // 12: above terrain/roads/rivers/blood/tracks, below FoW(15) & units(30)
-            Centered = false,
+            Centered = true,
             TextureFilter = TextureFilterEnum.Linear,
             Material = _compositeMat,
             Visible = Enabled,
         };
         AddChild(_compositeSprite);
 
-        // 2D Composite Layer 2 (Z = 13): 3D stone fortresses & terracotta-roof villages (below FoW(15) & units(30))
+        // 2D Composite Layer 2 (Z = 13): 3D masonry fortresses, villages, roadsides, boulders & shrubs (below units)
         _structuresSprite = new Sprite2D
         {
             Name = "DioramaStructuresSprite",
             ZIndex = RenderConstants.ZStructure + 3, // 13: units on walls (Z=30) stand cleanly on top!
-            Centered = false,
+            Centered = true,
             TextureFilter = TextureFilterEnum.Linear,
             Visible = Enabled,
         };
         AddChild(_structuresSprite);
 
-        // 2D Composite Layer 3 (Z = 34): 3D faceted olive-green tree balls (above units(30), with FoW & hover reveal!)
+        // 2D Composite Layer 3 (Z = 34): 3D multi-lobe broadleaf & pine canopies (above units(30), with FoW & hover reveal!)
         _canopyOverlayMat = new ShaderMaterial
         {
             Shader = ResourceLoader.Load<Shader>("res://assets/shaders/diorama_overlay_fow.gdshader"),
@@ -395,12 +469,43 @@ public partial class LightingProxy3D : Node2D
         {
             Name = "DioramaCanopySprite",
             ZIndex = RenderConstants.ZTreeCanopy, // 34
-            Centered = false,
+            Centered = true,
             TextureFilter = TextureFilterEnum.Linear,
             Material = _canopyOverlayMat,
             Visible = Enabled,
         };
         AddChild(_canopySprite);
+    }
+
+    private (MultiMeshInstance3D Visual, MultiMeshInstance3D Shadow) CreateShadowPairedBatch(
+        string visualName, string shadowName, Mesh mesh, int capacity, bool useColors, uint visualLayers, uint shadowLayers)
+    {
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = useColors,
+            Mesh = mesh,
+            InstanceCount = capacity,
+            VisibleInstanceCount = 0,
+        };
+        var visual = new MultiMeshInstance3D
+        {
+            Name = visualName,
+            Multimesh = mm,
+            Layers = visualLayers,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+        };
+        _terrainViewport.AddChild(visual);
+
+        var shadow = new MultiMeshInstance3D
+        {
+            Name = shadowName,
+            Multimesh = mm,
+            Layers = shadowLayers,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
+        };
+        _terrainViewport.AddChild(shadow);
+        return (visual, shadow);
     }
 
     private static StandardMaterial3D MakeMatte(Color albedo, float roughness) => new()
@@ -410,6 +515,32 @@ public partial class LightingProxy3D : Node2D
         Metallic = 0.0f,
         SpecularMode = BaseMaterial3D.SpecularModeEnum.Disabled,
     };
+
+    private static ShaderMaterial MakeStoneShaderMat(
+        Shader shader, Color baseCol, Color mortarCol, float brickScale, float mortarStr, float mossStr, bool isBoulder)
+    {
+        var mat = new ShaderMaterial { Shader = shader };
+        mat.SetShaderParameter("base_color", new Vector3(baseCol.R, baseCol.G, baseCol.B));
+        mat.SetShaderParameter("mortar_color", new Vector3(mortarCol.R, mortarCol.G, mortarCol.B));
+        mat.SetShaderParameter("brick_scale", brickScale);
+        mat.SetShaderParameter("mortar_strength", mortarStr);
+        mat.SetShaderParameter("moss_strength", mossStr);
+        mat.SetShaderParameter("facet_strength", isBoulder ? 0.92f : 0.30f);
+        mat.SetShaderParameter("is_boulder", isBoulder ? 1.0f : 0.0f);
+        return mat;
+    }
+
+    private static ShaderMaterial MakeRoofShaderMat(
+        Shader shader, Color baseCol, Color ridgeCol, Color darkCol, float freqX, float freqSlope)
+    {
+        var mat = new ShaderMaterial { Shader = shader };
+        mat.SetShaderParameter("base_color", new Vector3(baseCol.R, baseCol.G, baseCol.B));
+        mat.SetShaderParameter("ridge_color", new Vector3(ridgeCol.R, ridgeCol.G, ridgeCol.B));
+        mat.SetShaderParameter("dark_tile_color", new Vector3(darkCol.R, darkCol.G, darkCol.B));
+        mat.SetShaderParameter("tile_freq_x", freqX);
+        mat.SetShaderParameter("tile_freq_slope", freqSlope);
+        return mat;
+    }
 
     private static Camera3D MakeOrthoCam(string name, uint cullMask) => new()
     {
@@ -480,22 +611,40 @@ public partial class LightingProxy3D : Node2D
         _canopyOverlayMat?.SetShaderParameter("hover_window", hoverWindow);
     }
 
-    public void SyncAtmosphere(WorldClock.VisualState st, WorldClock.Weather weather)
+    public void SyncAtmosphere(WorldClock.VisualState st, WorldClock.Weather weather, float timeOfDay = 0.45f)
     {
         if (_sunLight == null || _bounceLight == null || _envResource == null || _compositeMat == null) return;
 
         float night = st.NightFactor;
         var ld = st.LightDir;
-        float elev = Math.Clamp(ld.Z * Mathf.Lerp(0.86f, 1.05f, night), 0.24f, 0.85f);
-        var toLight = new Vector3(ld.X, elev, ld.Y).Normalized();
-        _sunLight.LookAtFromPosition(toLight * 120.0f, Vector3.Zero, Vector3.Up);
 
-        // Bounce fill: strictly horizontal opposite of sun at ~24 deg elevation (sin(24°) ≈ 0.407)
-        var horizOpp = new Vector3(-ld.X, 0.0f, -ld.Y);
-        if (horizOpp.LengthSquared() < 1e-4f) horizOpp = new Vector3(1.0f, 0.0f, 0.0f);
-        horizOpp = horizOpp.Normalized();
-        var toBounce = (horizOpp * 0.9135f + Vector3.Up * 0.4067f).Normalized();
-        _bounceLight.LookAtFromPosition(toBounce * 120.0f, Vector3.Zero, Vector3.Up);
+        // True solar elevation arc: steep midday sun (~55-59° -> compact crisp daytime shadows!),
+        // dipping gracefully to ~22-29° at Dawn/Dusk for dramatic golden-hour shadows, and ~44° moonlight.
+        float t = Mathf.PosMod(timeOfDay, 1.0f);
+        float dayU = Math.Clamp((t - 0.22f) / 0.56f, 0.0f, 1.0f);
+        float sunArc = MathF.Sin(dayU * MathF.PI);
+        float dayElevDeg = Mathf.Lerp(18.0f, 59.0f, MathF.Pow(sunArc, 0.82f));
+        float elevDeg = Mathf.Lerp(dayElevDeg, 44.0f, night);
+        float elevRad = elevDeg * (MathF.PI / 180.0f);
+
+        var horiz = new Vector2(ld.X, ld.Y);
+        if (horiz.LengthSquared() < 1e-4f) horiz = new Vector2(-0.55f, -0.83f);
+        horiz = horiz.Normalized();
+        float cosE = MathF.Cos(elevRad);
+        float sinE = MathF.Sin(elevRad);
+        var toLight = new Vector3(horiz.X * cosE, sinE, horiz.Y * cosE).Normalized();
+
+        // Bounce fill: strictly horizontal opposite of sun at 24° elevation (sin(24°) ≈ 0.407)
+        var toBounce = new Vector3(-horiz.X * 0.9135f, 0.4067f, -horiz.Y * 0.9135f).Normalized();
+
+        // Quantize directional light rotation (~0.7° step) so shadow-map texels stay rock-solid
+        // instead of crawling every simulation tick during normal 1x play!
+        if (_lastSunDir == Vector3.Zero || toLight.AngleTo(_lastSunDir) >= 0.012f)
+        {
+            _lastSunDir = toLight;
+            _sunLight.LookAtFromPosition(toLight * 120.0f, Vector3.Zero, Vector3.Up);
+            _bounceLight.LookAtFromPosition(toBounce * 120.0f, Vector3.Zero, Vector3.Up);
+        }
 
         float weatherSoften = weather switch
         {
@@ -504,17 +653,18 @@ public partial class LightingProxy3D : Node2D
             _ => 0.0f,
         };
 
-        // 1. Warm sunlight (day) -> golden sunset (dusk) -> cool silver moonlight (night)
-        // High dynamic contrast under AgX so sunlit sandstone gleams warm ivory while back cliffs drop deep cobalt!
-        float lowSun = Math.Clamp(1.0f - ld.Z * 1.55f, 0.0f, 0.75f);
-        var daySunCol = new Color(1.0f, 0.91f, 0.74f).Lerp(new Color(1.0f, 0.74f, 0.46f), lowSun);
+        // 1. Warm sunlight (day) -> golden sunset (low sun < 42°) -> cool silver moonlight (night)
+        float lowSun = 1.0f - SmoothStep(22.0f, 44.0f, dayElevDeg);
+        var daySunCol = new Color(1.0f, 0.92f, 0.77f).Lerp(new Color(1.0f, 0.72f, 0.44f), lowSun * 0.85f);
         var moonCol = new Color(0.64f, 0.78f, 1.0f);
         var sunCol = daySunCol.Lerp(moonCol, night);
-        float sunEnergy = Mathf.Lerp(2.15f, 0.74f, night) * Mathf.Lerp(1.0f, 0.34f, weatherSoften);
+        // Slightly lower energy when sun is near zenith so AgX highlights stay rich and sculptural
+        float zenithComp = Mathf.Lerp(1.08f, 0.94f, SmoothStep(28.0f, 58.0f, dayElevDeg));
+        float sunEnergy = Mathf.Lerp(2.05f * zenithComp, 0.76f, night) * Mathf.Lerp(1.0f, 0.34f, weatherSoften);
 
         _sunLight.LightColor = sunCol;
         _sunLight.LightEnergy = sunEnergy;
-        _sunLight.ShadowBlur = Mathf.Lerp(0.95f, 2.40f, weatherSoften);
+        _sunLight.ShadowBlur = Mathf.Lerp(1.25f, 2.45f, weatherSoften);
         _sunLight.ShadowOpacity = Mathf.Lerp(0.95f, 0.54f, weatherSoften);
 
         // 2. Shadowless warm ochre bounce light for sculpted leeward rock facets
@@ -533,7 +683,7 @@ public partial class LightingProxy3D : Node2D
 
         // 4. Calibrate neutral_rgb under AgX tonemapping so flat sunlit meadow maps cleanly to ~1.0
         const float flatAlbedo = 0.88f;
-        float sunNdotL = MathF.Max(0.22f, toLight.Y);
+        float sunNdotL = MathF.Max(0.22f, _lastSunDir.Y);
         float bounceNdotL = toBounce.Y;
         float linR = (ambCol.R * ambEnergy + sunCol.R * sunEnergy * sunNdotL + bounceCol.R * bounceEnergy * bounceNdotL) * flatAlbedo;
         float linG = (ambCol.G * ambEnergy + sunCol.G * sunEnergy * sunNdotL + bounceCol.G * bounceEnergy * bounceNdotL) * flatAlbedo;
@@ -549,14 +699,20 @@ public partial class LightingProxy3D : Node2D
         _compositeMat.SetShaderParameter("night_factor", night);
         _compositeMat.SetShaderParameter("weather_soften", weatherSoften);
 
-        // Seasonal foliage tint on 3D faceted tree balls
-        _canopyMat?.SetShaderParameter("season_tint", new Vector3(st.TreeTint.R, st.TreeTint.G, st.TreeTint.B));
-        _canopyMat?.SetShaderParameter("season_autumn", st.Autumn);
-        _canopyMat?.SetShaderParameter("season_snow", st.TreeSnow);
+        // Seasonal foliage tint across broadleaf, pine & meadow shrub shaders
+        var sTint = new Vector3(st.TreeTint.R, st.TreeTint.G, st.TreeTint.B);
+        foreach (var mat in new[] { _canopyMat, _pineCanopyMat, _shrubMat })
+        {
+            if (mat == null) continue;
+            mat.SetShaderParameter("season_tint", sTint);
+            mat.SetShaderParameter("season_autumn", st.Autumn);
+            mat.SetShaderParameter("season_snow", st.TreeSnow);
+        }
     }
 
     public void Sync(
         BattleWorld world,
+        TerrainLayer terrainLayer,
         ForestCanopyLayer forestCanopy,
         FogOfWarLayer fogLayer,
         Vector2 cameraCenterM,
@@ -580,12 +736,19 @@ public partial class LightingProxy3D : Node2D
             }
         }
 
-        SyncTerrainMesh(world, cameraCenterM, viewHalfSizeM);
+        // Drive gentle wind sway from simulation clock (automatically freezes when paused!)
+        _canopyMat?.SetShaderParameter("wind_time", clockSec);
+        _pineCanopyMat?.SetShaderParameter("wind_time", clockSec);
+        _shrubMat?.SetShaderParameter("wind_time", clockSec);
+
+        SyncTerrainMesh(world, terrainLayer, cameraCenterM, viewHalfSizeM);
         SyncFortresses(world);
         SyncVillages(world);
+        SyncRoadsides(world, terrainLayer);
         SyncTrees(world, forestCanopy);
         SyncSoldiers(world, cameraCenterM, viewHalfSizeM);
         SyncFireLights(world, cameraCenterM, viewHalfSizeM, clockSec);
+        AlignCameras();
 
         if (_paused)
         {
@@ -619,9 +782,11 @@ public partial class LightingProxy3D : Node2D
             _canopyViewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
         }
 
+        // Pad SubViewport by +2px so snapping the 3D camera to exact world-texel increments never exposes
+        // a sub-pixel gap at viewport borders, eliminating shadow & MSAA crawl during camera panning!
         float scale = Math.Clamp(ProxyResolutionScale, 0.5f, 1.0f);
-        int subW = Math.Max(128, (int)MathF.Round(frame.X * scale));
-        int subH = Math.Max(72, (int)MathF.Round(frame.Y * scale));
+        int subW = Math.Max(128, (int)MathF.Round(frame.X * scale) + 2);
+        int subH = Math.Max(72, (int)MathF.Round(frame.Y * scale) + 2);
         var desiredSize = new Vector2I(subW, subH);
         if (_terrainViewport.Size != desiredSize) _terrainViewport.Size = desiredSize;
         if (_structuresViewport.Size != desiredSize) _structuresViewport.Size = desiredSize;
@@ -634,12 +799,18 @@ public partial class LightingProxy3D : Node2D
         float visHeightM = frameF.Y / (zoom * Pxm);
         float visWidthM = frameF.X / (zoom * Pxm);
 
-        var camPos = new Vector3(centerM.X, _terrainMaxY + 140.0f, centerM.Y);
+        float pixM = 1.0f / (zoom * Pxm * scale);
+        float camSize = subH * pixM;
+        var snappedCenterM = new Vector2(
+            MathF.Round(centerM.X / pixM) * pixM,
+            MathF.Round(centerM.Y / pixM) * pixM);
+
+        var camPos = new Vector3(snappedCenterM.X, _terrainMaxY + 140.0f, snappedCenterM.Y);
         float camFar = _terrainMaxY + 260.0f;
         foreach (var cam in new[] { _terrainCam, _structuresCam, _canopyCam })
         {
             if (cam == null) continue;
-            cam.Size = visHeightM;
+            cam.Size = camSize;
             cam.Position = camPos;
             cam.Far = camFar;
         }
@@ -648,13 +819,25 @@ public partial class LightingProxy3D : Node2D
         if (_envResource != null)
             _envResource.SsaoRadius = Math.Clamp(visHeightM * 0.017f, 0.95f, 2.25f);
 
+        // Quantize DirectionalShadowMaxDistance into 3 hysteresis tiers so zooming never shimmers shadow texels!
         if (_sunLight != null)
         {
             float span = MathF.Max(visWidthM, visHeightM);
-            _sunLight.DirectionalShadowMaxDistance = Math.Clamp(span * 1.65f + 60.0f, 110.0f, 440.0f);
+            if (_shadowDistTier == 0 && span > 106.0f) _shadowDistTier = 1;
+            else if (_shadowDistTier == 1 && span < 84.0f) _shadowDistTier = 0;
+            else if (_shadowDistTier == 1 && span > 188.0f) _shadowDistTier = 2;
+            else if (_shadowDistTier == 2 && span < 164.0f) _shadowDistTier = 1;
+            _sunLight.DirectionalShadowMaxDistance = _shadowDistTier switch
+            {
+                0 => 150.0f,
+                1 => 250.0f,
+                _ => 390.0f,
+            };
         }
 
-        var xform = invCanvas * Transform2D.Identity.Scaled(new Vector2(frameF.X / subW, frameF.Y / subH));
+        // Exact isotropic transform anchored at snappedCenterM -> 0.000px drift against 2D units/roads/rivers!
+        float spriteScale = pixM * Pxm;
+        var xform = new Transform2D(0.0f, new Vector2(spriteScale, spriteScale), 0.0f, snappedCenterM * Pxm);
         _compositeSprite.GlobalTransform = xform;
         _structuresSprite.GlobalTransform = xform;
         _canopySprite.GlobalTransform = xform;
@@ -694,14 +877,14 @@ public partial class LightingProxy3D : Node2D
         _indices = new int[qCount * 6];
     }
 
-    private void SyncTerrainMesh(BattleWorld world, Vector2 centerM, Vector2 halfSizeM)
+    private void SyncTerrainMesh(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM, Vector2 halfSizeM)
     {
         var terrain = world.Terrain;
         if (terrain == null) return;
 
         float neededHalf = MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM;
         bool terrainChanged = terrain != _lastTerrainRef || world.LandformVersion != _lastLandformVer
-            || world.StructureVersion != _lastStructureVer;
+            || world.StructureVersion != _lastStructureVer || (terrainLayer != null && terrainLayer.RoadsChanged);
         bool movedFar = float.IsNaN(_lastTerrainCenter.X)
             || centerM.DistanceSquaredTo(_lastTerrainCenter) > TerrainRebuildShiftM * TerrainRebuildShiftM
             || MathF.Abs(neededHalf - _lastTerrainHalfSpan) > 22.0f;
@@ -721,6 +904,10 @@ public partial class LightingProxy3D : Node2D
             _terrainMesh.Mesh = plane;
             _terrainMesh.Position = new Vector3(centerM.X, 0.0f, centerM.Y);
             _terrainMat?.SetShaderParameter("use_bspline_height", false);
+            _boulderBatch.Multimesh.VisibleInstanceCount = 0;
+            _shrubBatch.Multimesh.VisibleInstanceCount = 0;
+            ActiveBoulderProxies = 0;
+            ActiveShrubProxies = 0;
             return;
         }
 
@@ -739,8 +926,6 @@ public partial class LightingProxy3D : Node2D
         }
 
         // Align strictly to native 2.0m TerrainField lattice (3.0m far out) with PURE SMOOTH vertex heights!
-        // Eliminates 100% of ┐└┐└ grid sawtooth cast shadows; C² Cubic B-Spline height texture in the shader
-        // carves mathematically smooth geological contour benches & risers per pixel!
         float step = neededHalf > 165.0f ? 3.0f : TerrainStepM;
         int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / step);
         int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / step);
@@ -836,7 +1021,7 @@ public partial class LightingProxy3D : Node2D
             }
         }
 
-        // Pass 3: Adaptive diagonal flip (samples cell center on rocky cells only -> zero cliff checkerboarding & fast!)
+        // Pass 3: Adaptive diagonal flip
         int ii = 0;
         for (int rz = 0; rz < rows - 1; rz++)
         {
@@ -889,6 +1074,126 @@ public partial class LightingProxy3D : Node2D
         _terrainArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
         _terrainMesh.Mesh = _terrainArrayMesh;
         _terrainMesh.Position = Vector3.Zero;
+
+        // Detail 1: Scatter deterministic cliff-foot sandstone boulders & meadow shrubs in the same window!
+        SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 155.0f));
+    }
+
+    private bool IsBlockedForMicroProp(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float roadClearance)
+    {
+        if (terrain.GetWaterDepth(p) > 0.01f || terrain.GetRiverGeometry(p).X < 2.2f) return true;
+        if (terrainLayer != null && terrainLayer.IsOnLoadedRoad(p, roadClearance)) return true;
+        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+            if (_fortFlatBounds[fi].Grow(2.5f).HasPoint(p)) return true;
+        for (int vi = 0; vi < _villageCenters.Count; vi++)
+            if (p.DistanceSquaredTo(_villageCenters[vi]) < 15.0f * 15.0f) return true;
+        return false;
+    }
+
+    private void SyncMicroProps(TerrainField terrain, TerrainLayer terrainLayer, Vector2 centerM, float halfSpanM)
+    {
+        var bMm = _boulderBatch.Multimesh;
+        var sMm = _shrubBatch.Multimesh;
+        int bCount = 0;
+        int sCount = 0;
+
+        // 1. Cliff-foot talus & rocky slope boulders (world-locked 6.5m deterministic lattice)
+        const float bCell = 6.5f;
+        int bx0 = (int)MathF.Floor((centerM.X - halfSpanM) / bCell);
+        int bx1 = (int)MathF.Ceiling((centerM.X + halfSpanM) / bCell);
+        int bz0 = (int)MathF.Floor((centerM.Y - halfSpanM) / bCell);
+        int bz1 = (int)MathF.Ceiling((centerM.Y + halfSpanM) / bCell);
+
+        for (int gz = bz0; gz <= bz1 && bCount < MaxBoulderProxies; gz++)
+        {
+            for (int gx = bx0; gx <= bx1 && bCount < MaxBoulderProxies; gx++)
+            {
+                float chance = Hash2D(gx, gz, 71);
+                if (chance > 0.42f) continue;
+
+                float jx = (Hash2D(gx, gz, 13) - 0.5f) * (bCell * 0.78f);
+                float jz = (Hash2D(gx, gz, 29) - 0.5f) * (bCell * 0.78f);
+                var p = new Vector2((gx + 0.5f) * bCell + jx, (gz + 0.5f) * bCell + jz);
+
+                var g = terrain.GetGradient(p);
+                float slope = g.Length();
+                float h = terrain.GetHeight(p);
+
+                // Concentrate boulders naturally along rocky cliff bases & scree aprons (not flat hilltops)
+                bool cliffSkirt = (slope >= 0.19f && slope <= 0.48f && h >= 3.2f && h <= 14.5f)
+                    || (slope >= 0.14f && slope < 0.19f && h >= 4.2f && h <= 10.5f && chance < 0.16f);
+                if (!cliffSkirt) continue;
+                if (IsBlockedForMicroProp(terrain, terrainLayer, p, 2.2f)) continue;
+
+                float rScale = Mathf.Lerp(0.40f, 1.12f, MathF.Pow(Hash2D(gx, gz, 43), 1.55f));
+                float sx = rScale * Mathf.Lerp(0.85f, 1.35f, Hash2D(gx, gz, 53));
+                float sz = rScale * Mathf.Lerp(0.82f, 1.28f, Hash2D(gx, gz, 61));
+                float sy = rScale * Mathf.Lerp(0.40f, 0.72f, Hash2D(gx, gz, 67));
+                float yaw = Hash2D(gx, gz, 79) * MathF.Tau;
+                float tiltX = (Hash2D(gx, gz, 83) - 0.5f) * 0.26f;
+                float tiltZ = (Hash2D(gx, gz, 89) - 0.5f) * 0.26f;
+
+                var basis = new Basis(Vector3.Up, yaw)
+                    * new Basis(Vector3.Right, tiltX)
+                    * new Basis(Vector3.Forward, tiltZ)
+                    * Basis.FromScale(new Vector3(sx, sy, sz));
+                // Embed slightly into ground so boulders sit firmly on angled slopes
+                bMm.SetInstanceTransform(bCount, new Transform3D(basis, new Vector3(p.X, h + sy * 0.20f, p.Y)));
+
+                float tint = Mathf.Lerp(0.82f, 1.06f, Hash2D(gx, gz, 97));
+                bMm.SetInstanceColor(bCount, new Color(tint, tint * 0.96f, tint * 0.90f, 1.0f));
+                bCount++;
+            }
+        }
+
+        // 2. Meadow grass tufts & low foothill shrubs (organic clustered pockets on a 9.5m lattice)
+        const float sCell = 9.5f;
+        int sx0 = (int)MathF.Floor((centerM.X - halfSpanM) / sCell);
+        int sx1 = (int)MathF.Ceiling((centerM.X + halfSpanM) / sCell);
+        int sz0 = (int)MathF.Floor((centerM.Y - halfSpanM) / sCell);
+        int sz1 = (int)MathF.Ceiling((centerM.Y + halfSpanM) / sCell);
+
+        for (int gz = sz0; gz <= sz1 && sCount < MaxShrubProxies; gz++)
+        {
+            for (int gx = sx0; gx <= sx1 && sCount < MaxShrubProxies; gx++)
+            {
+                float chance = Hash2D(gx, gz, 113);
+                if (chance > 0.22f) continue;
+
+                float jx = (Hash2D(gx, gz, 127) - 0.5f) * (sCell * 0.78f);
+                float jz = (Hash2D(gx, gz, 131) - 0.5f) * (sCell * 0.78f);
+                var baseP = new Vector2((gx + 0.5f) * sCell + jx, (gz + 0.5f) * sCell + jz);
+
+                int clusterN = Hash2D(gx, gz, 163) < 0.45f ? 2 : 1;
+                for (int k = 0; k < clusterN && sCount < MaxShrubProxies; k++)
+                {
+                    var p = k == 0
+                        ? baseP
+                        : baseP + new Vector2(Hash2D(gx, gz, 173) - 0.5f, Hash2D(gx, gz, 179) - 0.5f) * 2.2f;
+                    float h = terrain.GetHeight(p);
+                    float slope = terrain.GetGradient(p).Length();
+                    if (h < 0.45f || h > 10.5f || slope > 0.21f) continue;
+                    if (IsBlockedForMicroProp(terrain, terrainLayer, p, 2.0f)) continue;
+
+                    float rad = Mathf.Lerp(0.36f, 0.76f, Hash2D(gx + k * 7, gz, 137)) * (k == 0 ? 1.0f : 0.72f);
+                    float tall = rad * Mathf.Lerp(0.52f, 0.76f, Hash2D(gx + k * 7, gz, 139));
+                    float yaw = Hash2D(gx + k * 7, gz, 149) * MathF.Tau;
+                    var basis = new Basis(Vector3.Up, yaw) * Basis.FromScale(new Vector3(rad, tall, rad));
+                    sMm.SetInstanceTransform(sCount, new Transform3D(basis, new Vector3(p.X, h + tall * 0.30f, p.Y)));
+
+                    float tone = Hash2D(gx + k * 7, gz, 151);
+                    var col = ShrubPalette[(int)(tone * ShrubPalette.Length) % ShrubPalette.Length];
+                    float v = 0.80f + 0.20f * Hash2D(gx + k * 7, gz, 157);
+                    sMm.SetInstanceColor(sCount, new Color(col.R * v, col.G * v, col.B * v, tone));
+                    sCount++;
+                }
+            }
+        }
+
+        bMm.VisibleInstanceCount = bCount;
+        sMm.VisibleInstanceCount = sCount;
+        ActiveBoulderProxies = bCount;
+        ActiveShrubProxies = sCount;
     }
 
     private void SyncFortresses(BattleWorld world)
@@ -909,24 +1214,25 @@ public partial class LightingProxy3D : Node2D
             if (fort.IsCamp)
             {
                 AddPitchedHouseProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY, fort.KeepPos.Y),
-                    4.6f, 1.4f, 1.8f, 4.2f, 0.0f, _stoneWallMat, _roofVillageMat);
+                    4.6f, 1.4f, 1.8f, 4.2f, 0.0f, _stoneWallMat, _roofVillageMat, addChimney: false);
                 continue;
             }
 
-            // Stepped stone keep plinth
+            // Stepped stone keep plinth + central command banner pole
             AddBoxProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 0.55f, fort.KeepPos.Y),
-                new Vector3(5.6f, 1.1f, 5.6f), 0.0f, _stoneTrimMat);
-            AddBoxProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 1.25f, fort.KeepPos.Y),
-                new Vector3(3.8f, 0.45f, 3.8f), 0.0f, _stoneWallMat);
+                new Vector3(5.8f, 1.1f, 5.8f), 0.0f, _stoneTrimMat);
+            AddBoxProxy(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 1.32f, fort.KeepPos.Y),
+                new Vector3(3.8f, 0.52f, 3.8f), 0.0f, _stoneWallMat);
 
-            // Courtyard diorama houses with warm limestone walls & terracotta pitched roofs!
+            // Courtyard diorama houses with procedural limestone masonry & terracotta tile roofs!
             if (fort.Layout != null && !fort.Layout.IsEmpty && fort.Layout.Buildings != null)
             {
                 foreach (var b in fort.Layout.Buildings)
                 {
                     float by = terrain != null ? terrain.GetHeight(b.Pos) : keepBaseY;
                     AddPitchedHouseProxy(_fortressRoot, new Vector3(b.Pos.X, by, b.Pos.Y),
-                        b.Size.X, 2.3f, 2.1f, b.Size.Y, -b.Angle, _stoneWallMat, _roofTerracottaMat);
+                        b.Size.X, 2.3f, 2.1f, b.Size.Y, -b.Angle, _stoneWallMat, _roofTerracottaMat,
+                        addChimney: b.Size.X >= 3.8f);
                 }
             }
 
@@ -935,9 +1241,6 @@ public partial class LightingProxy3D : Node2D
             {
                 var r = fsys.Ramps[rId];
                 if (!r.Active) continue;
-                var mid = (r.StartPos + r.EndPos) * 0.5f;
-                float len = MathF.Max(2.0f, r.GetLength());
-                float ang = r.GetDir().Angle();
                 float h0 = terrain != null ? terrain.GetHeight(r.StartPos) : keepBaseY;
                 float h1 = h0 + (r.IsLadder ? 4.8f : 4.2f);
                 AddSlopedRampProxy(_fortressRoot, r.StartPos, r.EndPos, h0, h1, r.HalfWidth * 2.0f,
@@ -952,7 +1255,6 @@ public partial class LightingProxy3D : Node2D
 
                 if (seg.IsBreached)
                 {
-                    // Low breached stone rubble pile
                     AddBoxProxy(_fortressRoot, new Vector3(seg.Center.X, baseY + 0.55f, seg.Center.Y),
                         new Vector3(seg.HalfLength * 1.85f, 1.1f, seg.HalfThickness * 2.2f), -seg.Angle, _rubbleMat);
                     continue;
@@ -966,21 +1268,31 @@ public partial class LightingProxy3D : Node2D
                 }
                 else if (seg.Kind == FortressSystem.KindGate)
                 {
-                    float gateH = h + 1.4f;
-                    float wingW = MathF.Max(2.2f, seg.GateWingWidth);
+                    float gateH = h + 1.55f;
+                    float wingW = MathF.Max(2.35f, seg.GateWingWidth);
                     var tangent = Vector2.FromAngle(seg.Angle);
                     var leftP = seg.Center - tangent * (seg.HalfLength + wingW * 0.5f);
                     var rightP = seg.Center + tangent * (seg.HalfLength + wingW * 0.5f);
-                    float thick = seg.HalfThickness * 2.2f;
+                    float thick = seg.HalfThickness * 2.25f;
+
+                    // Gatehouse flanking stone bastions with flat walkable flagstone tops + outer stone crenellations
                     AddBoxProxy(_fortressRoot, new Vector3(leftP.X, baseY + gateH * 0.5f, leftP.Y),
                         new Vector3(wingW, gateH, thick), -seg.Angle, _stoneWallMat);
                     AddBoxProxy(_fortressRoot, new Vector3(rightP.X, baseY + gateH * 0.5f, rightP.Y),
                         new Vector3(wingW, gateH, thick), -seg.Angle, _stoneWallMat);
+                    var wingOut = seg.OutwardNormal * (thick * 0.5f - 0.32f);
+                    AddBoxProxy(_fortressRoot, new Vector3(leftP.X + wingOut.X, baseY + gateH + 0.52f, leftP.Y + wingOut.Y),
+                        new Vector3(wingW * 0.96f, 1.04f, 0.64f), -seg.Angle, _stoneTrimMat);
+                    AddBoxProxy(_fortressRoot, new Vector3(rightP.X + wingOut.X, baseY + gateH + 0.52f, rightP.Y + wingOut.Y),
+                        new Vector3(wingW * 0.96f, 1.04f, 0.64f), -seg.Angle, _stoneTrimMat);
 
-                    // Top walkway / lintel over the gate passage
+                    // Top walkway / lintel over the gate passage + outer battlement lip
                     float lintelH = 2.0f;
                     AddBoxProxy(_fortressRoot, new Vector3(seg.Center.X, baseY + h - lintelH * 0.5f, seg.Center.Y),
                         new Vector3(seg.HalfLength * 2.0f, lintelH, seg.HalfThickness * 2.0f), -seg.Angle, _stoneTrimMat);
+                    var outLip = seg.Center + seg.OutwardNormal * (seg.HalfThickness - 0.32f);
+                    AddBoxProxy(_fortressRoot, new Vector3(outLip.X, baseY + h + 0.45f, outLip.Y),
+                        new Vector3(seg.HalfLength * 1.95f, 0.9f, 0.62f), -seg.Angle, _stoneTrimMat);
 
                     if (!seg.IsGateOpen)
                     {
@@ -989,7 +1301,6 @@ public partial class LightingProxy3D : Node2D
                     }
                     else
                     {
-                        // Swung-open inward timber double gate doors!
                         var inward = -seg.OutwardNormal * (seg.HalfThickness * 0.85f);
                         var dL = seg.Center - tangent * (seg.HalfLength - 0.45f) + inward;
                         var dR = seg.Center + tangent * (seg.HalfLength - 0.45f) + inward;
@@ -1022,14 +1333,83 @@ public partial class LightingProxy3D : Node2D
             if (v.State == VillageState.Razed) continue;
             float hallY = terrain != null ? terrain.GetHeight(v.Center) : 0.0f;
             AddPitchedHouseProxy(_villageRoot, new Vector3(v.Center.X, hallY, v.Center.Y),
-                5.8f, 2.2f, 2.2f, 4.2f, 0.0f, _stoneWallMat, _roofTerracottaMat);
+                5.8f, 2.2f, 2.2f, 4.2f, 0.0f, _stoneWallMat, _roofTerracottaMat, addChimney: true);
 
             foreach (var h in v.Houses)
             {
                 var p = v.Center + h.Offset;
                 float hy = terrain != null ? terrain.GetHeight(p) : hallY;
                 AddPitchedHouseProxy(_villageRoot, new Vector3(p.X, hy, p.Y),
-                    h.Size.X, 1.55f, 1.55f, h.Size.Y, -h.Angle, _stoneWallMat, _roofVillageMat);
+                    h.Size.X, 1.55f, 1.55f, h.Size.Y, -h.Angle, _stoneWallMat, _roofVillageMat,
+                    addChimney: h.Size.X >= 3.9f);
+            }
+        }
+    }
+
+    private void SyncRoadsides(BattleWorld world, TerrainLayer terrainLayer)
+    {
+        if (terrainLayer == null) return;
+        if (terrainLayer.RoadsideLayoutVersion == _lastRoadsideVer) return;
+        _lastRoadsideVer = terrainLayer.RoadsideLayoutVersion;
+
+        foreach (Node ch in _roadsideRoot.GetChildren()) ch.QueueFree();
+
+        var terrain = world.Terrain;
+        foreach (var kv in terrainLayer.ChunkNodes)
+        {
+            var chunkNode = kv.Value;
+            if (chunkNode.Stops == null || chunkNode.Stops.Count == 0) continue;
+            var origin = chunkNode.Position / Pxm;
+            var chunkRect = new Rect2(origin, Vector2.One * TerrainField.ChunkSizeM);
+
+            foreach (var stop in chunkNode.Stops)
+            {
+                if (!chunkRect.HasPoint(stop.Center)) continue;
+                float cy = terrain != null ? terrain.GetHeight(stop.Center) : 0.0f;
+                float cosA = MathF.Cos(stop.Angle);
+                float sinA = MathF.Sin(stop.Angle);
+                Vector2 ToWorld(Vector2 local) => stop.Center + new Vector2(local.X * cosA - local.Y * sinA, local.X * sinA + local.Y * cosA);
+
+                if (stop.Village)
+                {
+                    // 4 miniature terracotta/clay cottages clustered around a stone village well
+                    (Vector2 Off, Vector2 Size, float Yaw, bool Terracotta)[] cottages =
+                    {
+                        (new(4.8f, -1.0f), new(6.4f, 4.1f), 1.48f, true),
+                        (new(-3.9f, -4.4f), new(4.4f, 4.2f), -0.16f, false),
+                        (new(0.2f, 5.1f), new(5.4f, 3.8f), 0.12f, false),
+                        (new(-5.7f, 2.9f), new(3.6f, 3.4f), -0.12f, false),
+                    };
+                    foreach (var c in cottages)
+                    {
+                        var wp = ToWorld(c.Off);
+                        float wy = terrain != null ? terrain.GetHeight(wp) : cy;
+                        AddPitchedHouseProxy(_roadsideRoot, new Vector3(wp.X, wy, wp.Y),
+                            c.Size.X, 1.55f, 1.55f, c.Size.Y, -(stop.Angle + c.Yaw),
+                            _stoneWallMat, c.Terracotta ? _roofTerracottaMat : _roofVillageMat,
+                            addChimney: c.Terracotta);
+                    }
+                    // Central circular stone well
+                    var wellRim = new CylinderMesh { TopRadius = 1.05f, BottomRadius = 1.15f, Height = 0.85f, RadialSegments = 10, Material = _stoneTrimMat };
+                    AddStructureMeshWithShadow(_roadsideRoot, wellRim, new Vector3(stop.Center.X, cy + 0.42f, stop.Center.Y), 0.0f);
+                    var wellWater = new CylinderMesh { TopRadius = 0.68f, BottomRadius = 0.68f, Height = 0.12f, RadialSegments = 10, Material = _waterWellMat };
+                    AddStructureMeshWithShadow(_roadsideRoot, wellWater, new Vector3(stop.Center.X, cy + 0.82f, stop.Center.Y), 0.0f);
+                }
+                else
+                {
+                    // Roadside waystation tavern + crimson banner post
+                    var wp = ToWorld(new Vector2(1.25f, 0.0f));
+                    float wy = terrain != null ? terrain.GetHeight(wp) : cy;
+                    AddPitchedHouseProxy(_roadsideRoot, new Vector3(wp.X, wy, wp.Y),
+                        6.0f, 1.85f, 1.75f, 5.0f, -stop.Angle, _stoneWallMat, _roofTerracottaMat, addChimney: true);
+
+                    var postP = ToWorld(new Vector2(-3.9f, -1.6f));
+                    float py = terrain != null ? terrain.GetHeight(postP) : cy;
+                    var pole = new CylinderMesh { TopRadius = 0.12f, BottomRadius = 0.16f, Height = 3.2f, RadialSegments = 6, Material = _timberMat };
+                    AddStructureMeshWithShadow(_roadsideRoot, pole, new Vector3(postP.X, py + 1.6f, postP.Y), 0.0f);
+                    AddBoxProxy(_roadsideRoot, new Vector3(postP.X + 0.65f, py + 2.65f, postP.Y),
+                        new Vector3(1.3f, 0.72f, 0.12f), -stop.Angle, _bannerMat);
+                }
             }
         }
     }
@@ -1043,28 +1423,70 @@ public partial class LightingProxy3D : Node2D
         _treeScratch.Clear();
         forestCanopy.CopyVisibleTrees(_treeScratch, MaxTreeProxies);
         var terrain = world.Terrain;
-        var mm = _treeBatch.Multimesh;
+        var broadMm = _treeBatch.Multimesh;
+        var pineMm = _pineBatch.Multimesh;
+        var trunkMm = _trunkBatch.Multimesh;
+
+        int broadCount = 0;
+        int pineCount = 0;
+        int trunkCount = 0;
         int n = Math.Min(_treeScratch.Count, MaxTreeProxies);
 
         for (int i = 0; i < n; i++)
         {
             var t = _treeScratch[i];
-            float h = terrain != null ? terrain.GetHeight(new Vector2(t.X, t.Y)) : 0.0f;
+            var p2 = new Vector2(t.X, t.Y);
+            float h = terrain != null ? terrain.GetHeight(p2) : 0.0f;
+            float slope = terrain != null ? terrain.GetGradient(p2).Length() : 0.0f;
             float r = MathF.Max(1.0f, t.Z);
             int style = (int)t.W;
             float toneSeed = ((style >> 10) & 255) / 255.0f;
             float rotY = ((style >> 3) & 127) * (MathF.Tau / 127.0f);
-            float crownH = r * Mathf.Lerp(0.76f, 0.96f, toneSeed);
-            float centerY = h + r * 0.92f;
-            var basis = new Basis(Vector3.Up, rotY) * Basis.FromScale(new Vector3(r * 0.90f, crownH, r * 0.90f));
-            mm.SetInstanceTransform(i, new Transform3D(basis, new Vector3(t.X, centerY, t.Y)));
 
-            var baseCol = TreePalette[(style & 7) % TreePalette.Length];
-            float shadeVar = 0.88f + 0.24f * toneSeed;
-            mm.SetInstanceColor(i, new Color(baseCol.R * shadeVar, baseCol.G * shadeVar, baseCol.B * shadeVar, toneSeed));
+            // Highland slopes & selected alpine pockets use tiered conical pine conifers; valleys use multi-lobe olive broadleafs!
+            bool isPine = (h > 9.2f || slope > 0.14f || ((style & 7) == 3 && toneSeed > 0.35f)) && pineCount < MaxPineProxies;
+
+            // Dark timber trunk anchored to ground beneath every tree
+            if (trunkCount < MaxTreeProxies)
+            {
+                float trunkH = r * (isPine ? 1.15f : 1.05f);
+                float trunkRad = Math.Clamp(r * 0.42f, 0.65f, 1.35f);
+                var tBasis = Basis.FromScale(new Vector3(trunkRad, trunkH, trunkRad));
+                trunkMm.SetInstanceTransform(trunkCount, new Transform3D(tBasis, new Vector3(t.X, h + trunkH * 0.45f, t.Y)));
+                trunkCount++;
+            }
+
+            if (isPine)
+            {
+                float crownH = r * Mathf.Lerp(1.25f, 1.65f, toneSeed);
+                float radXZ = r * Mathf.Lerp(0.76f, 0.92f, 1.0f - toneSeed);
+                var basis = new Basis(Vector3.Up, rotY) * Basis.FromScale(new Vector3(radXZ, crownH, radXZ));
+                pineMm.SetInstanceTransform(pineCount, new Transform3D(basis, new Vector3(t.X, h + r * 0.62f, t.Y)));
+
+                var baseCol = PinePalette[(style & 7) % PinePalette.Length];
+                float shadeVar = 0.88f + 0.24f * toneSeed;
+                pineMm.SetInstanceColor(pineCount, new Color(baseCol.R * shadeVar, baseCol.G * shadeVar, baseCol.B * shadeVar, toneSeed));
+                pineCount++;
+            }
+            else if (broadCount < MaxTreeProxies)
+            {
+                float crownH = r * Mathf.Lerp(0.78f, 1.02f, toneSeed);
+                float radXZ = r * Mathf.Lerp(0.84f, 0.98f, toneSeed);
+                var basis = new Basis(Vector3.Up, rotY) * Basis.FromScale(new Vector3(radXZ, crownH, radXZ));
+                broadMm.SetInstanceTransform(broadCount, new Transform3D(basis, new Vector3(t.X, h + r * 0.92f, t.Y)));
+
+                var baseCol = TreePalette[(style & 7) % TreePalette.Length];
+                float shadeVar = 0.88f + 0.24f * toneSeed;
+                broadMm.SetInstanceColor(broadCount, new Color(baseCol.R * shadeVar, baseCol.G * shadeVar, baseCol.B * shadeVar, toneSeed));
+                broadCount++;
+            }
         }
-        mm.VisibleInstanceCount = n;
-        ActiveTreeProxies = n;
+
+        broadMm.VisibleInstanceCount = broadCount;
+        pineMm.VisibleInstanceCount = pineCount;
+        trunkMm.VisibleInstanceCount = trunkCount;
+        ActiveTreeProxies = broadCount;
+        ActivePineProxies = pineCount;
     }
 
     private void SyncSoldiers(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM)
@@ -1099,13 +1521,13 @@ public partial class LightingProxy3D : Node2D
             float lift;
             if (mounted)
             {
-                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(1.55f, 1.40f, 1.05f));
-                lift = 1.25f;
+                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(1.35f, 1.25f, 0.95f));
+                lift = 0.80f;
             }
             else
             {
-                basis = Basis.FromScale(new Vector3(0.95f, 1.05f, 0.95f));
-                lift = 0.88f;
+                basis = Basis.FromScale(new Vector3(0.92f, 0.95f, 0.92f));
+                lift = 0.58f;
             }
             mm.SetInstanceTransform(count, new Transform3D(basis, new Vector3(sx, baseY + lift, sy)));
             count++;
@@ -1218,10 +1640,135 @@ public partial class LightingProxy3D : Node2D
         _compositeMat?.SetShaderParameter("fire_pools", _firePoolUniform);
     }
 
-    /// <summary>
-    /// Registers a colored 3D structure mesh on LayerStructures plus a zero-copy ShadowsOnly twin on LayerTerrain
-    /// so walls, battlements, towers &amp; pitched roofs cast razor-sharp 3D shadows onto terrain &amp; roads.
-    /// </summary>
+    // -------------------------------------------------------------------------
+    // Procedural Low-Poly Diorama Mesh Builders (guaranteed outward CW winding)
+    // -------------------------------------------------------------------------
+
+    private static void AddOutwardTri(SurfaceTool st, Vector3 a, Vector3 b, Vector3 c, Vector3 outwardRefCenter, bool flatNormal = false)
+    {
+        var n = (c - a).Cross(b - a);
+        var triCenter = (a + b + c) * (1.0f / 3.0f);
+        if (n.Dot(triCenter - outwardRefCenter) < 0.0f)
+        {
+            (b, c) = (c, b);
+            n = -n;
+        }
+        var fn = n.LengthSquared() > 1e-10f ? n.Normalized() : Vector3.Up;
+        if (flatNormal)
+        {
+            st.SetNormal(fn); st.AddVertex(a);
+            st.SetNormal(fn); st.AddVertex(b);
+            st.SetNormal(fn); st.AddVertex(c);
+        }
+        else
+        {
+            st.SetNormal((a - outwardRefCenter).Normalized()); st.AddVertex(a);
+            st.SetNormal((b - outwardRefCenter).Normalized()); st.AddVertex(b);
+            st.SetNormal((c - outwardRefCenter).Normalized()); st.AddVertex(c);
+        }
+    }
+
+    private static void AppendUVSphereLobe(SurfaceTool st, Vector3 center, Vector3 radii, int segs, int rings, float deformAmp = 0.0f, int seed = 0)
+    {
+        Vector3 Pt(int r, int s)
+        {
+            float phi = MathF.PI * r / rings;
+            float theta = MathF.Tau * s / segs;
+            float sp = MathF.Sin(phi);
+            var dir = new Vector3(sp * MathF.Cos(theta), MathF.Cos(phi), sp * MathF.Sin(theta));
+            float j = 1.0f;
+            if (deformAmp > 0.0f)
+            {
+                float h = Hash2D(s % segs + seed * 17, r + seed * 31, seed + 5);
+                j = 1.0f + (h - 0.5f) * 2.0f * deformAmp;
+            }
+            return center + new Vector3(dir.X * radii.X, dir.Y * radii.Y, dir.Z * radii.Z) * j;
+        }
+
+        for (int r = 0; r < rings; r++)
+        {
+            for (int s = 0; s < segs; s++)
+            {
+                var p00 = Pt(r, s);
+                var p10 = Pt(r, s + 1);
+                var p01 = Pt(r + 1, s);
+                var p11 = Pt(r + 1, s + 1);
+                if (r > 0) AddOutwardTri(st, p00, p10, p11, center);
+                if (r < rings - 1) AddOutwardTri(st, p00, p11, p01, center);
+            }
+        }
+    }
+
+    /// <summary>Organic 4-lobe miniature broadleaf crown (single draw call via MultiMesh).</summary>
+    private static ArrayMesh BuildBroadleafCrownMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(mat);
+        AppendUVSphereLobe(st, new Vector3(0.0f, 0.15f, 0.0f), new Vector3(0.76f, 0.74f, 0.76f), 7, 4, 0.06f, 1);
+        AppendUVSphereLobe(st, new Vector3(0.45f, -0.06f, 0.28f), new Vector3(0.58f, 0.54f, 0.58f), 6, 4, 0.07f, 2);
+        AppendUVSphereLobe(st, new Vector3(-0.44f, 0.02f, -0.26f), new Vector3(0.55f, 0.52f, 0.55f), 6, 4, 0.07f, 3);
+        AppendUVSphereLobe(st, new Vector3(-0.10f, 0.48f, 0.22f), new Vector3(0.46f, 0.44f, 0.46f), 6, 3, 0.05f, 4);
+        return st.Commit();
+    }
+
+    /// <summary>3-tier stacked faceted alpine pine/conifer crown.</summary>
+    private static ArrayMesh BuildPineCrownMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(mat);
+
+        const int segs = 7;
+        (float BaseY, float TopY, float BaseR, float Twist)[] tiers =
+        {
+            (-0.15f, 0.65f, 0.96f, 0.00f),
+            (0.28f,  1.06f, 0.76f, 0.38f),
+            (0.68f,  1.42f, 0.52f, 0.75f),
+        };
+        foreach (var tier in tiers)
+        {
+            var apex = new Vector3(0.0f, tier.TopY, 0.0f);
+            var baseCenter = new Vector3(0.0f, tier.BaseY, 0.0f);
+            var refCenter = new Vector3(0.0f, (tier.BaseY + tier.TopY) * 0.5f, 0.0f);
+            for (int i = 0; i < segs; i++)
+            {
+                float a0 = tier.Twist + MathF.Tau * i / segs;
+                float a1 = tier.Twist + MathF.Tau * (i + 1) / segs;
+                var b0 = new Vector3(MathF.Cos(a0) * tier.BaseR, tier.BaseY, MathF.Sin(a0) * tier.BaseR);
+                var b1 = new Vector3(MathF.Cos(a1) * tier.BaseR, tier.BaseY, MathF.Sin(a1) * tier.BaseR);
+                AddOutwardTri(st, b0, b1, apex, refCenter, flatNormal: true);
+                AddOutwardTri(st, baseCenter, b1, b0, refCenter, flatNormal: true);
+            }
+        }
+        return st.Commit();
+    }
+
+    /// <summary>Sculpted low-poly faceted sandstone rock boulder chunk.</summary>
+    private static ArrayMesh BuildBoulderMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(mat);
+        AppendUVSphereLobe(st, Vector3.Zero, new Vector3(1.0f, 0.85f, 0.92f), 6, 4, 0.24f, 11);
+        return st.Commit();
+    }
+
+    /// <summary>Compact dual-lobe low olive meadow shrub/grass tuft.</summary>
+    private static ArrayMesh BuildShrubMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles);
+        st.SetMaterial(mat);
+        AppendUVSphereLobe(st, new Vector3(-0.22f, 0.04f, -0.10f), new Vector3(0.76f, 0.56f, 0.72f), 6, 3, 0.12f, 21);
+        AppendUVSphereLobe(st, new Vector3(0.32f, -0.02f, 0.18f), new Vector3(0.58f, 0.44f, 0.56f), 5, 3, 0.12f, 22);
+        return st.Commit();
+    }
+
+    // -------------------------------------------------------------------------
+    // Architectural Structure Builders (LayerStructures + ShadowsOnly Twin)
+    // -------------------------------------------------------------------------
+
     private static void AddStructureMeshWithShadow(Node3D parent, Mesh mesh, Vector3 pos, float rotY)
     {
         var rot = new Vector3(0.0f, rotY, 0.0f);
@@ -1281,28 +1828,18 @@ public partial class LightingProxy3D : Node2D
             st.AddVertex(a); st.AddVertex(b); st.AddVertex(c);
         }
 
-        Q(sL, sR, eR, eL); // top slope
-        Q(eL, eR, bR, bL); // back wall
-        T(sL, eL, bL);     // side
-        T(sR, bR, eR);     // side
+        Q(sL, sR, eR, eL);
+        Q(eL, eR, bR, bL);
+        T(sL, eL, bL);
+        T(sR, bR, eR);
 
         AddStructureMeshWithShadow(parent, st.Commit(), Vector3.Zero, 0.0f);
     }
 
-    private void AddPitchedHouseProxy(Node3D parent, Vector3 baseCenter, float lengthX, float wallH, float ridgeH, float widthZ, float rotY,
-        Material wallMat, Material roofMat)
+    private void AddPitchedRoofCap(Node3D parent, Vector3 eaveCenter, float lengthX, float ridgeH, float widthZ, float rotY, Material roofMat)
     {
-        float hx = lengthX * 0.5f;
-        float hz = widthZ * 0.5f;
-        float topY = wallH + ridgeH;
-
-        // 1. Stone / timber lower walls
-        AddBoxProxy(parent, baseCenter + new Vector3(0.0f, wallH * 0.5f, 0.0f),
-            new Vector3(lengthX * 0.96f, wallH, widthZ * 0.96f), rotY, wallMat);
-
-        // 2. Dual-slope pitched terracotta/thatch roof with slight eaves overhang
-        float rx = hx + 0.18f;
-        float rz = hz + 0.18f;
+        float rx = lengthX * 0.5f;
+        float rz = widthZ * 0.5f;
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles);
         st.SetMaterial(roofMat);
@@ -1321,15 +1858,36 @@ public partial class LightingProxy3D : Node2D
             st.AddVertex(a); st.AddVertex(b); st.AddVertex(c);
         }
 
-        Vector3 e00 = new(-rx, wallH, -rz), e10 = new(rx, wallH, -rz), e11 = new(rx, wallH, rz), e01 = new(-rx, wallH, rz);
-        Vector3 r0 = new(-rx, topY, 0.0f), r1 = new(rx, topY, 0.0f);
+        Vector3 e00 = new(-rx, 0.0f, -rz), e10 = new(rx, 0.0f, -rz), e11 = new(rx, 0.0f, rz), e01 = new(-rx, 0.0f, rz);
+        Vector3 r0 = new(-rx, ridgeH, 0.0f), r1 = new(rx, ridgeH, 0.0f);
 
-        Quad(e00, e10, r1, r0); // North roof slope
-        Quad(r0, r1, e11, e01); // South roof slope
-        Tri(e10, e11, r1);      // East gable
-        Tri(e01, e00, r0);      // West gable
+        Quad(e00, e10, r1, r0);
+        Quad(r0, r1, e11, e01);
+        Tri(e10, e11, r1);
+        Tri(e01, e00, r0);
 
-        AddStructureMeshWithShadow(parent, st.Commit(), baseCenter, rotY);
+        AddStructureMeshWithShadow(parent, st.Commit(), eaveCenter, rotY);
+    }
+
+    private void AddPitchedHouseProxy(Node3D parent, Vector3 baseCenter, float lengthX, float wallH, float ridgeH, float widthZ, float rotY,
+        Material wallMat, Material roofMat, bool addChimney = true)
+    {
+        // 1. Slightly wider stone foundation footing + procedural masonry walls
+        AddBoxProxy(parent, baseCenter + new Vector3(0.0f, 0.22f, 0.0f),
+            new Vector3(lengthX * 1.02f, 0.44f, widthZ * 1.02f), rotY, _stoneTrimMat);
+        AddBoxProxy(parent, baseCenter + new Vector3(0.0f, wallH * 0.5f, 0.0f),
+            new Vector3(lengthX * 0.96f, wallH, widthZ * 0.96f), rotY, wallMat);
+
+        // 2. Dual-slope ribbed terracotta/clay tile roof with eaves overhang
+        AddPitchedRoofCap(parent, baseCenter + new Vector3(0.0f, wallH, 0.0f),
+            lengthX + 0.38f, ridgeH, widthZ + 0.38f, rotY, roofMat);
+
+        // 3. Miniature stone chimney accent on larger houses
+        if (addChimney)
+        {
+            var localOff = new Basis(Vector3.Up, rotY) * new Vector3(lengthX * 0.24f, wallH + ridgeH * 0.72f, -widthZ * 0.16f);
+            AddBoxProxy(parent, baseCenter + localOff, new Vector3(0.58f, 1.05f, 0.58f), rotY, _stoneTrimMat);
+        }
     }
 
     private void AddCrenellatedWallProxy(Node3D parent, FortressSystem.WallSegment seg, float baseY, float h)
@@ -1339,6 +1897,11 @@ public partial class LightingProxy3D : Node2D
 
         AddBoxProxy(parent, new Vector3(seg.Center.X, baseY + h * 0.5f, seg.Center.Y),
             new Vector3(fullLen, h, fullThick), -seg.Angle, _stoneWallMat);
+
+        // Inner low parapet safety curb along courtyard edge of the wall walkway
+        var inEdge = seg.Center - seg.OutwardNormal * (seg.HalfThickness - 0.24f);
+        AddBoxProxy(parent, new Vector3(inEdge.X, baseY + h + 0.24f, inEdge.Y),
+            new Vector3(fullLen, 0.48f, 0.46f), -seg.Angle, _stoneTrimMat);
 
         const float merlonPitch = 2.35f;
         const float merlonW = 1.15f;
@@ -1369,18 +1932,29 @@ public partial class LightingProxy3D : Node2D
         var cyl = new CylinderMesh
         {
             TopRadius = r,
-            BottomRadius = r * 1.05f,
+            BottomRadius = r * 1.07f,
             Height = th,
             RadialSegments = 14,
             Material = _stoneWallMat,
         };
         AddStructureMeshWithShadow(parent, cyl, new Vector3(baseCenter.X, baseCenter.Y + th * 0.5f, baseCenter.Z), 0.0f);
 
+        // Stone cornice ring near top of tower for authentic miniature relief
+        var cornice = new CylinderMesh
+        {
+            TopRadius = r * 1.06f,
+            BottomRadius = r * 1.02f,
+            Height = 0.48f,
+            RadialSegments = 14,
+            Material = _stoneTrimMat,
+        };
+        AddStructureMeshWithShadow(parent, cornice, new Vector3(baseCenter.X, baseCenter.Y + th - 0.18f, baseCenter.Z), 0.0f);
+
         var st = new SurfaceTool();
         st.Begin(Mesh.PrimitiveType.Triangles);
         st.SetMaterial(_stoneTrimMat);
         const int merlons = 8;
-        float rimR = MathF.Max(0.8f, r - 0.36f);
+        float rimR = MathF.Max(0.8f, r - 0.34f);
         float mW = MathF.Max(0.85f, r * 0.38f);
         const float mH = 1.05f;
         const float mD = 0.68f;

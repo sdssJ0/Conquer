@@ -35,7 +35,7 @@ public partial class Lighting3DAudit : SceneTree
         string p = Path.Combine(_outDir, name + ".png");
         if (img.SavePng(p) != Error.Ok) throw new InvalidOperationException("Failed to save: " + p);
         var l3 = _game.BattlefieldView.Lighting3D;
-        GD.Print($"CAPTURED {name} | enabled={_game.BattlefieldView.Lighting3DEnabled} trees={l3.ActiveTreeProxies} soldiers={l3.ActiveSoldierProxies} fires={l3.ActiveFireLights} syncMs={l3.LastSyncMs:F2}");
+        GD.Print($"CAPTURED {name} | enabled={_game.BattlefieldView.Lighting3DEnabled} trees={l3.ActiveTreeProxies} pines={l3.ActivePineProxies} boulders={l3.ActiveBoulderProxies} shrubs={l3.ActiveShrubProxies} soldiers={l3.ActiveSoldierProxies} fires={l3.ActiveFireLights} syncMs={l3.LastSyncMs:F2}");
     }
 
     private void SaveRawProxy(string name)

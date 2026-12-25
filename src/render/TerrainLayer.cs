@@ -53,6 +53,7 @@ public partial class TerrainLayer : Node2D
         public bool RoadReady;
         public List<RoadNetwork.Settlement> Stops = new();
         public int LodLevel;
+        private readonly List<Roadside> _roadsideNodes = new();
 
         public ChunkVisualNode()
         {
@@ -83,7 +84,7 @@ public partial class TerrainLayer : Node2D
             _terrainQuad.Setup(pSlot.TexA, pSlot.Mat, chunkSizePx);
         }
 
-        public void SetRoads(Image mask, bool fade, List<RoadNetwork.Settlement> nearby)
+        public void SetRoads(Image mask, bool fade, List<RoadNetwork.Settlement> nearby, bool hide2DRoadsides = false)
         {
             Stops = nearby ?? new List<RoadNetwork.Settlement>();
             var origin = Position / RenderConstants.PixelsPerMeter;
@@ -97,8 +98,10 @@ public partial class TerrainLayer : Node2D
                     Rotation = stop.Angle,
                     Village = stop.Village,
                     ZIndex = RenderConstants.ZStructure,
+                    Visible = !hide2DRoadsides,
                 };
                 AddChild(landmark);
+                _roadsideNodes.Add(landmark);
                 if (fade)
                 {
                     var m = landmark.Modulate; m.A = 0.0f; landmark.Modulate = m;
@@ -113,6 +116,12 @@ public partial class TerrainLayer : Node2D
             Slot.Mat.SetShaderParameter("road_opacity", fade ? 0.0f : 1.0f);
             if (fade)
                 CreateTween().TweenMethod(Callable.From<float>(FadeRoad), 0.0f, 1.0f, 0.55);
+        }
+
+        public void SetRoadsideVisible(bool visible)
+        {
+            for (int i = 0; i < _roadsideNodes.Count; i++)
+                if (GodotObject.IsInstanceValid(_roadsideNodes[i])) _roadsideNodes[i].Visible = visible;
         }
 
         private void FadeRoad(float t)
@@ -299,6 +308,8 @@ public partial class TerrainLayer : Node2D
     }
 
     public bool RoadsChanged { get; private set; }
+    public bool External3DShadows { get; private set; }
+    public int RoadsideLayoutVersion { get; private set; }
     public bool BackgroundStreaming;
     public bool FramePressure;
 
@@ -358,6 +369,22 @@ public partial class TerrainLayer : Node2D
     }
 
     public int GetVisibleChunkCount() => _isStreamMode ? VisibleChunkCount : 0;
+
+    public void SetExternal3DShadows(bool external)
+    {
+        if (External3DShadows == external) return;
+        External3DShadows = external;
+        foreach (var node in ChunkNodes.Values)
+            node.SetRoadsideVisible(!external);
+    }
+
+    public bool IsOnLoadedRoad(Vector2 p, float clearance)
+    {
+        if (ChunkNodes.Count == 0) return false;
+        const float csM = TerrainField.ChunkSizeM;
+        var key = new Vector2I((int)MathF.Floor(p.X / csM), (int)MathF.Floor(p.Y / csM));
+        return ChunkNodes.TryGetValue(key, out var node) && node.OnRoad(p, clearance);
+    }
 
     public void SetTerrainShaderParam(StringName paramName, Variant value)
     {
@@ -510,10 +537,11 @@ public partial class TerrainLayer : Node2D
         {
             var node = kv.Value;
             if (node.RoadReady || !window.HasPoint(kv.Key) || !stream.Tiles.TryGetValue(kv.Key, out var data)) continue;
-            node.SetRoads(data.Mask, true, data.Settlements);
+            node.SetRoads(data.Mask, true, data.Settlements, External3DShadows);
             if (data.Mask != null || data.Settlements.Count > 0)
             {
                 RoadsChanged = true;
+                RoadsideLayoutVersion++;
                 uploads++;
                 if (uploads >= MaxBakesPerFrame) break;
             }
@@ -657,7 +685,10 @@ public partial class TerrainLayer : Node2D
                 }
                 node.ApplyShaderChunk(coord, slot, CurrentLod);
                 if (!BackgroundStreaming)
-                    node.SetRoads(mask, false, StreamWorker.StopsFor(terrain, coord));
+                {
+                    node.SetRoads(mask, false, StreamWorker.StopsFor(terrain, coord), External3DShadows);
+                    RoadsideLayoutVersion++;
+                }
 
                 ChunkNodes[coord] = node;
                 LastFrameBakedCount++;
@@ -685,6 +716,7 @@ public partial class TerrainLayer : Node2D
         VisibleChunkCount = visCnt;
         if (BackgroundStreaming) { UpdateInk(visibleRect); ScheduleRoads(world, visibleRect); }
 
+        if (toRemove.Count > 0) RoadsideLayoutVersion++;
         foreach (var c in toRemove)
         {
             var node = ChunkNodes[c];
