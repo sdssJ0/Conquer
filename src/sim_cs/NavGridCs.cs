@@ -348,7 +348,16 @@ public sealed partial class NavGridCs
                     continue;
                 }
 
-                // Unfrozen deep river channels are strictly impassable -> forces tactical routing through shallow fords!
+                // Passable stone/timber bridge spanning over deep water: fast dry road crossing!
+                if (!tFlat && terrain.TrySampleBridge(wx, wy, out float bridgeDeckY))
+                {
+                    passable[idx] = 1;
+                    baseCost[idx] = 0.85f;
+                    if (bridgeDeckY > effHeight[idx]) effHeight[idx] = bridgeDeckY;
+                    continue;
+                }
+
+                // Unfrozen deep river channels are strictly impassable -> forces tactical routing through bridges & shallow fords!
                 if (!tFlat && wd > deepW && !terrain.RiverFrozen && (fFlags & FortressFieldCs.FlagNearFort) == 0)
                 {
                     passable[idx] = 0;

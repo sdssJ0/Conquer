@@ -45,6 +45,7 @@ varying vec3 v_world_pos;
 varying vec3 v_world_normal;
 varying float v_curv;
 varying float v_cavity_ao;
+varying vec2 v_river_info; // x = water_surface_y - world_y (>0 underwater), y = near_river_mask [0..1]
 
 float _hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
@@ -232,6 +233,7 @@ void vertex() {
 	v_world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 	v_curv = COLOR.g;
 	v_cavity_ao = COLOR.b;
+	v_river_info = UV2;
 }
 
 void fragment() {
@@ -353,38 +355,35 @@ void fragment() {
 		col = mix(col, vec3(0.90, 0.93, 0.96), snow_cov * 0.82 * (1.0 - road_core * 0.4));
 	}
 
-	// 6. Deeply Carved 3D Embankment & Real PBR Riverbed Pebbles Texture
-	float bank_steep = smoothstep(0.12, 0.45, 1.0 - max(wn.y, 0.0));
-	float bank_zone  = smoothstep(0.01, 0.14, water_norm) * (1.0 - smoothstep(0.18, 0.42, water_norm));
-	float wet_rim    = smoothstep(0.06, 0.18, water_norm) * (1.0 - smoothstep(0.24, 0.45, water_norm));
-	vec3 bank_earth  = mix(vec3(0.56, 0.47, 0.32), vec3(0.42, 0.35, 0.25), bank_steep) * (0.90 + 0.20 * n_fine);
-	col = mix(col, bank_earth, clamp(bank_zone * 0.92 + bank_steep * smoothstep(0.005, 0.08, water_norm) * 0.70, 0.0, 0.95));
-	col *= 1.0 - wet_rim * 0.26;
+	// 6. River V3 Riverbed Sandification + Capillary Wet Shore Band + Subtle Pebbles
+	float r_near = clamp(v_river_info.y, 0.0, 1.0);
+	if (r_near > 0.005 || water_norm > 0.01) {
+		float w_depth = v_river_info.x; // >0 underwater, <0 dry bank above waterline
+		float r_mask = max(r_near, smoothstep(0.01, 0.14, water_norm));
 
-	float bed_mask = smoothstep(0.10, 0.24, water_norm);
-	if (bed_mask > 0.005) {
-		float ford_mask = smoothstep(0.56, 0.86, special);
-		vec3 bed_col;
-		if (has_riverbed_tex) {
+		// 6A. 浅滩与河床沙砾化：从岸上 0.45m 平滑过渡到水下，显露暖沙砾底色 #B8A98C (0.479, 0.397, 0.262)
+		float bed_sand_mask = smoothstep(-0.45, 0.25, w_depth) * r_mask;
+		vec3 river_sand_col = vec3(0.479, 0.397, 0.262) * (0.91 + 0.18 * (n_fine * 0.6 + n_micro * 0.4));
+
+		// 细腻河卵石微理叠加在暖沙河床上（保持低饱和通透感，浅滩更暖亮）
+		float bed_mask = smoothstep(-0.08, 0.22, w_depth) * r_mask;
+		if (bed_mask > 0.005 && has_riverbed_tex) {
+			float ford_mask = smoothstep(0.56, 0.86, special);
 			vec2 bed_uv = wxz * 0.16;
 			vec3 p_albedo = texture(riverbed_pebbles_tex, bed_uv).rgb;
 			vec3 p_norm_ts = texture(riverbed_normal_tex, bed_uv).xyz * 2.0 - 1.0;
 			vec3 p_norm_w = normalize(vec3(p_norm_ts.x, p_norm_ts.z, p_norm_ts.y));
-			wn = normalize(mix(wn, normalize(wn + vec3(p_norm_w.x, 0.0, p_norm_w.z) * 0.55), bed_mask * 0.85));
-
-			float depth_dark = mix(0.84, 0.50, smoothstep(0.18, 0.85, water_norm));
-			bed_col = p_albedo * mix(depth_dark, 0.94, ford_mask * 0.65);
-			bed_col *= mix(vec3(1.0), vec3(0.86, 0.94, 0.96), smoothstep(0.22, 0.82, water_norm) * 0.45);
-		} else {
-			float stones_lg = _noise2(wxz * 0.95);
-			float stones_md = _noise2(wxz * 2.25 + vec2(4.7, -2.3));
-			float stone_pop = smoothstep(0.56, 0.78, stones_lg * 0.65 + stones_md * 0.35);
-			vec3 shallow_bed = mix(vec3(0.68, 0.60, 0.43), vec3(0.46, 0.43, 0.37), stone_pop * 0.70);
-			vec3 deep_bed    = mix(vec3(0.26, 0.31, 0.26), vec3(0.38, 0.40, 0.34), stone_pop * 0.65);
-			bed_col = mix(shallow_bed, deep_bed, smoothstep(0.18, 0.82, water_norm));
+			wn = normalize(mix(wn, normalize(wn + vec3(p_norm_w.x, 0.0, p_norm_w.z) * 0.42), bed_mask * 0.72));
+			vec3 pebble_sand = mix(river_sand_col, p_albedo * vec3(0.95, 0.90, 0.78), 0.42);
+			river_sand_col = mix(pebble_sand, river_sand_col * 1.08, ford_mask * 0.45);
 		}
-		col = mix(col, bed_col, bed_mask);
-		roughness = mix(roughness, 0.78, bed_mask);
+		col = mix(col, river_sand_col, bed_sand_mask * 0.76);
+
+		// 6B. 岸边毛细湿润带：仅覆盖水线上方 0 ~ 0.35m 窄带，用 pow(albedo, 1.55) 自然压暗无硬黑边
+		float wet_mask = smoothstep(-0.35, 0.05, w_depth) * r_mask;
+		vec3 wet_col = pow(max(col, vec3(0.001)), vec3(1.55));
+		col = mix(col, wet_col, wet_mask * 0.65);
+		roughness = mix(roughness, 0.38, wet_mask * 0.75);
 	}
 
 	col *= clamp(v_cavity_ao, 0.82, 1.06);

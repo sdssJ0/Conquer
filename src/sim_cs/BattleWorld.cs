@@ -316,6 +316,7 @@ public partial class BattleWorld : RefCounted
 
     private void SyncFixedTerrainToKernel()
     {
+        Kernel.SyncTerrainBridges(Terrain);
         if (_syncedTerrainVer == TerrainVersion) return;
         Kernel.SyncTerrainFixed(TerrainVersion, Terrain.IsFlat, Terrain.Origin, Terrain.CellSize,
             Terrain.Width, Terrain.Height, Terrain.HeightGrid, Terrain.WaterDepthGrid, Terrain.WaterFlowGrid);
@@ -324,6 +325,7 @@ public partial class BattleWorld : RefCounted
 
     private void SyncTerrainChunksToKernel(Vector2 navOrigin, int navW, int navH)
     {
+        Kernel.SyncTerrainBridges(Terrain);
         if (_syncedTerrainVer != TerrainVersion)
         {
             Kernel.SyncTerrainInfiniteHeader(TerrainVersion, Terrain.IsFlat);

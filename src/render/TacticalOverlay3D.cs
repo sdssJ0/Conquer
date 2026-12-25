@@ -66,8 +66,10 @@ public partial class TacticalOverlay3D : CanvasLayer
         {
             var cam = _cam3d.Camera;
             float h = _world.Terrain != null ? _world.Terrain.GetHeight(worldM) : 0.0f;
+            if (_world.Terrain != null && _world.Terrain.TryGetBridgeDeckHeight(worldM, out float by))
+                h = MathF.Max(h, by);
             if (_world.Fortresses != null && !_world.Fortresses.IsEmpty())
-                h = _world.Fortresses.GetEffectiveHeight(worldM, h);
+                h = MathF.Max(h, _world.Fortresses.GetEffectiveHeight(worldM, h));
             var p3 = new Vector3(worldM.X, h + yLift, worldM.Y);
             if (cam.IsPositionBehind(p3))
             {
@@ -93,10 +95,228 @@ public partial class TacticalOverlay3D : CanvasLayer
                     _selSet.Add(_selection.SelectedSquadIds[i]);
             }
 
+            DrawCommandGuidesAndBox(distScale);
             DrawBearingCrescents(distScale);
             DrawSquadAndGeneralBadges(font, distScale);
             DrawFortressCues(font, distScale);
             DrawWorldEventAndDisciplineCues(font, distScale);
+        }
+
+        private void DrawDashedPathProjected(IReadOnlyList<Vector2> worldPts, Color coreCol, float dashPx, float periodPx, float widthPx, float motionPx)
+        {
+            if (worldPts == null || worldPts.Count < 2) return;
+            var outlineCol = new Color(0.11f, 0.08f, 0.06f, coreCol.A * 0.85f);
+            float offset = Mathf.PosMod(-motionPx, periodPx);
+
+            // Subdivide long segments onto terrain so the dashed path drapes naturally over hills & bridges!
+            var screenPts = new List<Vector2>(worldPts.Count * 3);
+            for (int i = 0; i < worldPts.Count; i++)
+            {
+                if (i > 0)
+                {
+                    var a = worldPts[i - 1];
+                    var b = worldPts[i];
+                    float d = a.DistanceTo(b);
+                    int subs = Math.Clamp((int)(d / 5.5f), 1, 10);
+                    for (int s = 1; s < subs; s++)
+                    {
+                        var mid = a.Lerp(b, (float)s / subs);
+                        if (TryProject(mid, 0.28f, out var mp)) screenPts.Add(mp);
+                    }
+                }
+                if (TryProject(worldPts[i], 0.28f, out var sp)) screenPts.Add(sp);
+            }
+            if (screenPts.Count < 2) return;
+
+            var segs = new List<Vector2>(screenPts.Count * 8);
+            for (int i = 1; i < screenPts.Count; i++)
+            {
+                var from = screenPts[i - 1];
+                var delta = screenPts[i] - from;
+                float len = delta.Length();
+                if (len <= 0.5f) continue;
+                var dir = delta / len;
+                float along = -Mathf.PosMod(offset, periodPx);
+                while (along < len)
+                {
+                    float s0 = MathF.Max(0.0f, along);
+                    float s1 = MathF.Min(len, along + dashPx);
+                    if (s1 > s0 + 0.4f)
+                    {
+                        segs.Add(from + dir * s0);
+                        segs.Add(from + dir * s1);
+                    }
+                    along += periodPx;
+                }
+                offset = Mathf.PosMod(offset + len, periodPx);
+            }
+            if (segs.Count >= 2)
+            {
+                var arr = segs.ToArray();
+                DrawMultiline(arr, outlineCol, widthPx + 2.2f, true);
+                DrawMultiline(arr, coreCol, widthPx, true);
+            }
+        }
+
+        private void DrawChevronScreen(Vector2 tip, Vector2 dir, Color col, float sizePx, float widthPx)
+        {
+            var pts = new[]
+            {
+                tip - dir.Rotated(0.56f) * sizePx,
+                tip,
+                tip - dir.Rotated(-0.56f) * sizePx,
+            };
+            DrawPolyline(pts, new Color(0.10f, 0.08f, 0.06f, col.A * 0.85f), widthPx + 2.2f, true);
+            DrawPolyline(pts, col, widthPx, true);
+        }
+
+        private void DrawTargetMarkerProjected(Vector2 worldPos, float facing, Color col, bool attack, bool showFacing, float distScale)
+        {
+            if (!TryProject(worldPos, 0.28f, out var p)) return;
+            float pulse = 0.92f + 0.08f * MathF.Sin(_simTime * 5.2f);
+            float r = Math.Clamp(9.5f * distScale * pulse, 6.5f, 15.0f);
+            float w = Math.Clamp(2.2f * distScale, 1.8f, 3.0f);
+            var dark = new Color(0.10f, 0.08f, 0.06f, col.A * 0.85f);
+
+            if (attack)
+            {
+                var h1 = new Vector2(r * 0.72f, r * 0.72f);
+                var h2 = new Vector2(r * 0.72f, -r * 0.72f);
+                DrawLine(p - h1, p + h1, dark, w + 2.2f, true);
+                DrawLine(p - h2, p + h2, dark, w + 2.2f, true);
+                DrawLine(p - h1, p + h1, col, w, true);
+                DrawLine(p - h2, p + h2, col, w, true);
+            }
+            else
+            {
+                DrawArc(p, r, 0.0f, Mathf.Tau, 24, dark, w + 2.2f, true);
+                DrawArc(p, r, 0.0f, Mathf.Tau, 24, col, w, true);
+            }
+
+            if (showFacing || attack)
+            {
+                var fwdWorld = worldPos + Vector2.FromAngle(facing) * 3.8f;
+                if (TryProject(fwdWorld, 0.28f, out var fp))
+                {
+                    var sDir = fp - p;
+                    if (sDir.LengthSquared() > 2.0f)
+                    {
+                        var u = sDir.Normalized();
+                        DrawChevronScreen(p + u * (r + 9.0f * Math.Clamp(distScale, 0.8f, 1.25f)), u, col, 7.5f * Math.Clamp(distScale, 0.8f, 1.25f), w);
+                    }
+                }
+            }
+        }
+
+        private void DrawCommandGuidesAndBox(float distScale)
+        {
+            if (_selection == null) return;
+            float dash = Math.Clamp(9.5f * distScale, 6.5f, 13.0f);
+            float period = dash * 1.72f;
+            float lineW = Math.Clamp(2.2f * distScale, 1.8f, 3.0f);
+            float motion = _simTime * 26.0f;
+
+            // 1. Crisp 2D-style LMB Box-Selection Frame
+            if (_selection.IsBoxSelecting && _selection.SelectionRectWorld.Size.LengthSquared() > 0.05f)
+            {
+                var r = _selection.SelectionRectWorld;
+                var corners = new[]
+                {
+                    r.Position,
+                    new Vector2(r.End.X, r.Position.Y),
+                    r.End,
+                    new Vector2(r.Position.X, r.End.Y),
+                };
+                var scr = new Vector2[4];
+                bool allOk = true;
+                for (int i = 0; i < 4; i++)
+                    if (!TryProject(corners[i], 0.30f, out scr[i])) { allOk = false; break; }
+                if (allOk)
+                {
+                    var boxCol = _selection.IsSoldierBox ? new Color("#64DEFF", 0.95f) : new Color("#F6DF78", 0.95f);
+                    DrawColoredPolygon(scr, new Color(boxCol.R, boxCol.G, boxCol.B, 0.14f));
+                    var loop = new[] { scr[0], scr[1], scr[2], scr[3], scr[0] };
+                    DrawPolyline(loop, new Color(0.08f, 0.06f, 0.05f, 0.78f), 4.0f, true);
+                    DrawPolyline(loop, boxCol, 2.0f, true);
+                }
+            }
+
+            bool hasPreview = _selection.PreviewOrders != null && _selection.PreviewOrders.Count > 0;
+
+            // 2. Persistent Shrinking Multi-Waypoint Dashed Guides for Selected Squads (matches 2D CommandGuideRenderer!)
+            if (!hasPreview && _selection.SelectedSquadIds != null)
+            {
+                var pts = new List<Vector2>(16);
+                for (int i = 0; i < _selection.SelectedSquadIds.Count; i++)
+                {
+                    var sq = _world.GetSquad(_selection.SelectedSquadIds[i]);
+                    if (sq == null || !sq.SimActive || sq.Faction != FactionDefs.Player) continue;
+                    if (_world.GetSquadAliveCount(sq.Id) <= 0) continue;
+
+                    var origin = _world.GetSquadCentroid(sq.Id);
+                    pts.Clear();
+                    pts.Add(origin);
+
+                    bool isAttack = false;
+                    Color gCol = sq.Sprint
+                        ? new Color("#F25E33", 0.95f)
+                        : (sq.ForceMarch ? new Color("#E69C38", 0.94f) : new Color("#EAD082", 0.92f));
+                    float endFacing = sq.FinalFacing;
+
+                    if (sq.AttackId >= 0)
+                    {
+                        var tgt = _world.GetSquad(sq.AttackId);
+                        if (tgt != null && tgt.SimActive)
+                        {
+                            pts.Add(_world.GetSquadCentroid(tgt.Id));
+                            isAttack = true;
+                            gCol = new Color("#E84538", 0.95f);
+                            endFacing = (pts[pts.Count - 1] - origin).Angle();
+                        }
+                    }
+                    else if (sq.SiegeTargetWallId >= 0 && _world.Fortresses != null && sq.SiegeTargetWallId < _world.Fortresses.WallSegments.Count)
+                    {
+                        pts.Add(_world.Fortresses.WallSegments[sq.SiegeTargetWallId].Center);
+                        isAttack = true;
+                        gCol = new Color("#EC642C", 0.95f);
+                        endFacing = (pts[pts.Count - 1] - origin).Angle();
+                    }
+                    else if (sq.PathWaypoints != null && sq.PathWaypoints.Length > 0 && sq.PathIndex < sq.PathWaypoints.Length)
+                    {
+                        // Follow exact remaining NavGrid waypoints (around cliffs, over bridges & fords!)
+                        for (int wi = sq.PathIndex; wi < sq.PathWaypoints.Length; wi++)
+                        {
+                            if (pts[pts.Count - 1].DistanceSquaredTo(sq.PathWaypoints[wi]) > 0.36f)
+                                pts.Add(sq.PathWaypoints[wi]);
+                        }
+                    }
+
+                    if (pts.Count >= 2 && origin.DistanceSquaredTo(pts[pts.Count - 1]) > 2.0f * 2.0f)
+                    {
+                        DrawDashedPathProjected(pts, gCol, dash, period, lineW, motion);
+                        DrawTargetMarkerProjected(pts[pts.Count - 1], endFacing, gCol, isAttack, true, distScale);
+                    }
+                }
+            }
+
+            // 3. Active RMB Drag Preview Dashed Guides & Target Markers (paired with 3D ground formation ghosts)
+            if (hasPreview)
+            {
+                foreach (var item in _selection.PreviewOrders)
+                {
+                    bool isAtk = item.GuideEnemyId >= 0 || item.GuideSiege;
+                    var col = !item.PreviewValid
+                        ? new Color("#F04438", 0.96f)
+                        : (isAtk ? new Color("#EA4235", 0.96f)
+                            : (item.Mode == "detach" ? new Color("#5CD8FF", 0.96f) : new Color("#F2DA7A", 0.96f)));
+
+                    if (float.IsFinite(item.GuideOrigin.X) && item.GuideOrigin.DistanceSquaredTo(item.TargetPos) > 1.2f)
+                    {
+                        DrawDashedPathProjected(new[] { item.GuideOrigin, item.TargetPos }, col, dash, period, lineW, motion * 1.25f);
+                    }
+                    DrawTargetMarkerProjected(item.TargetPos, item.TargetFacing, col, isAtk, item.PreviewValid, distScale);
+                }
+            }
         }
 
         private void DrawBearingCrescents(float distScale)

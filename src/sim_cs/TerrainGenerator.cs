@@ -49,6 +49,20 @@ public static class TerrainGenerator
                 Normal = new Vector2(-info.Tangent.Y, info.Tangent.X),
             });
         }
+        // Central stone arch bridge between north & south shallow fords
+        {
+            var bInfo = SampleRiverAtY(terrain.RiverCenterline, terrain.RiverHalfWidths, 0.0f);
+            terrain.AddBridge(new TerrainField.BridgeDef
+            {
+                Center = bInfo.Point,
+                HalfLength = bInfo.HalfWidth + 5.2f,
+                HalfWidth = 4.4f,
+                Axis = new Vector2(-bInfo.Tangent.Y, bInfo.Tangent.X),
+                Normal = bInfo.Tangent,
+                DeckHeight = 0.25f,
+                IsStone = true,
+            });
+        }
 
         HillDef[] hills =
         {
@@ -136,6 +150,20 @@ public static class TerrainGenerator
                 HalfWidth = info.HalfWidth,
                 Tangent = info.Tangent,
                 Normal = new Vector2(-info.Tangent.Y, info.Tangent.X),
+            });
+        }
+        // Grand stone arch bridge directly on the central approach highway to the west castle gate!
+        {
+            var bInfo = SampleRiverAtY(terrain.RiverCenterline, terrain.RiverHalfWidths, 0.0f);
+            terrain.AddBridge(new TerrainField.BridgeDef
+            {
+                Center = bInfo.Point,
+                HalfLength = bInfo.HalfWidth + 5.2f,
+                HalfWidth = 4.6f,
+                Axis = new Vector2(-bInfo.Tangent.Y, bInfo.Tangent.X),
+                Normal = bInfo.Tangent,
+                DeckHeight = 0.28f,
+                IsStone = true,
             });
         }
 
@@ -523,17 +551,30 @@ public static class TerrainGenerator
         terrain.RiverCenterline = centerline.ToArray();
         terrain.RiverHalfWidths = halfWidths.ToArray();
 
-        // Two tactical shallow fords (central highway ford + northern flanking ford)
-        foreach (float fy in new[] { -24.0f, 4.0f })
+        // Two flanking shallow fords (north & south) + 1 grand central stone arch bridge on the gorge highway!
+        foreach (float fy in new[] { -24.0f, 22.0f })
         {
             var info = SampleRiverAtY(terrain.RiverCenterline, terrain.RiverHalfWidths, fy);
             terrain.Fords.Add(new TerrainField.FordDef
             {
                 Center = info.Point,
-                HalfLength = 9.0f,
+                HalfLength = 8.5f,
                 HalfWidth = info.HalfWidth,
                 Tangent = info.Tangent,
                 Normal = new Vector2(-info.Tangent.Y, info.Tangent.X),
+            });
+        }
+        {
+            var bInfo = SampleRiverAtY(terrain.RiverCenterline, terrain.RiverHalfWidths, 2.0f);
+            terrain.AddBridge(new TerrainField.BridgeDef
+            {
+                Center = bInfo.Point,
+                HalfLength = bInfo.HalfWidth + 5.6f,
+                HalfWidth = 4.6f,
+                Axis = new Vector2(-bInfo.Tangent.Y, bInfo.Tangent.X),
+                Normal = bInfo.Tangent,
+                DeckHeight = 2.45f,
+                IsStone = true,
             });
         }
 

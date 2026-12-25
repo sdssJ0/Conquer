@@ -220,7 +220,8 @@ public static class StaminaSystem
                         bool onWall = hasFortresses && fortresses.IsOnWallTop(px, py);
                         if (!onWall)
                         {
-                            float wd = riverFrozen ? 0.0f : terrain.GetWaterDepth(px, py);
+                            bool onBridge = terrain.TrySampleBridge(px, py, out _);
+                            float wd = (riverFrozen || onBridge) ? 0.0f : terrain.GetWaterDepth(px, py);
                             if (wd > 0.05f)
                             {
                                 if (moving)

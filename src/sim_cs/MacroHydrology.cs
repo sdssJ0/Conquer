@@ -43,6 +43,7 @@ public partial class MacroHydrology : RefCounted
         public readonly Dictionary<Vector2I, float[]> ChunkFlatBuckets = new();
         public readonly List<Vector2> ConfluencePoints = new();
         public readonly List<Vector2> FordCenters = new();
+        public readonly List<TerrainField.BridgeDef> Bridges = new();
         public int LastAccessStamp;
     }
 
@@ -513,6 +514,52 @@ public partial class MacroHydrology : RefCounted
                 vFord[i] = ft;
                 if (ft > 0.001f)
                     hws[i] *= 1.0f + FordWidenRatio * ft;
+            }
+
+            // Place Stone/Timber Bridges midway between sparse fords (every ~120-140m) so NO long river stretch
+            // is ever uncrossable! Keeps tactical chokepoints while letting armies maneuver smoothly.
+            const float bridgeSpacing = 128.0f;
+            const float bridgeMinFromFord = 44.0f;
+            const float bridgeMinFromBridge = 92.0f;
+            if (totalLen >= 105.0f)
+            {
+                float bCursor = 56.0f + ((uint)GD.Hash(new Vector2I(coord.X * 19 + (int)totalLen, coord.Y * 31 + SeedValue)) % 36u);
+                for (float ba = bCursor; ba < totalLen - 42.0f; ba += bridgeSpacing)
+                {
+                    var bp = InterpChainPos(pts, arcLen, ba);
+                    // Avoid origin spawn safe camp
+                    if (bp.LengthSquared() < 42.0f * 42.0f) continue;
+                    bool tooClose = false;
+                    foreach (var fc in basin.FordCenters)
+                        if (bp.DistanceSquaredTo(fc) < bridgeMinFromFord * bridgeMinFromFord) { tooClose = true; break; }
+                    if (tooClose) continue;
+                    foreach (var eb in basin.Bridges)
+                        if (bp.DistanceSquaredTo(eb.Center) < bridgeMinFromBridge * bridgeMinFromBridge) { tooClose = true; break; }
+                    if (tooClose) continue;
+
+                    // Interpolate river tangent, half-width, and surface height at arc length ba
+                    int segI = 0;
+                    while (segI < m - 2 && arcLen[segI + 1] < ba) segI++;
+                    float segSpan = MathF.Max(0.001f, arcLen[segI + 1] - arcLen[segI]);
+                    float st = Math.Clamp((ba - arcLen[segI]) / segSpan, 0.0f, 1.0f);
+                    float hw = Mathf.Lerp(hws[segI], hws[segI + 1], st);
+                    if (hw < 2.6f) continue;
+                    float surf = Mathf.Lerp(surfs[segI], surfs[segI + 1], st);
+                    var tan = (pts[segI + 1] - pts[segI]);
+                    tan = tan.LengthSquared() > 0.0001f ? tan.Normalized() : Vector2.Down;
+                    var crossAxis = new Vector2(-tan.Y, tan.X);
+
+                    basin.Bridges.Add(new TerrainField.BridgeDef
+                    {
+                        Center = bp,
+                        HalfLength = hw + 5.8f,
+                        HalfWidth = hw >= 4.2f ? 4.4f : 3.6f,
+                        Axis = crossAxis,
+                        Normal = tan,
+                        DeckHeight = surf + 0.56f,
+                        IsStone = hw >= 4.0f,
+                    });
+                }
             }
 
             var bendBias = BuildThalwegBias(pts, arcLen, basin.ConfluencePoints);

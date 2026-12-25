@@ -69,11 +69,53 @@ public sealed class TerrainFieldCs
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long ChunkKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
 
+    public struct BridgeData
+    {
+        public float CenterX, CenterY;
+        public float HalfLength, HalfWidth;
+        public float AxisX, AxisY;
+        public float NormX, NormY;
+        public float DeckHeight;
+        public float ArchHeight;
+    }
+
+    public BridgeData[] Bridges = Array.Empty<BridgeData>();
+    public int SyncedBridgeVersion = -1;
+
+    public void SetBridges(int version, BridgeData[] bridges)
+    {
+        SyncedBridgeVersion = version;
+        Bridges = bridges ?? Array.Empty<BridgeData>();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TrySampleBridge(float x, float y, out float deckY)
+    {
+        var arr = Bridges;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            ref readonly var b = ref arr[i];
+            float dx = x - b.CenterX;
+            float dy = y - b.CenterY;
+            float along = dx * b.AxisX + dy * b.AxisY;
+            if (MathF.Abs(along) > b.HalfLength) continue;
+            float across = dx * b.NormX + dy * b.NormY;
+            if (MathF.Abs(across) > b.HalfWidth) continue;
+            float u = along / MathF.Max(1.0f, b.HalfLength);
+            deckY = b.DeckHeight + b.ArchHeight * MathF.Max(0.0f, 1.0f - u * u);
+            return true;
+        }
+        deckY = 0.0f;
+        return false;
+    }
+
     public void Clear()
     {
         IsFlat = true;
         IsInfiniteStream = false;
         SyncedVersion = -1;
+        SyncedBridgeVersion = -1;
+        Bridges = Array.Empty<BridgeData>();
         ClearChunks();
     }
 
@@ -410,7 +452,9 @@ public sealed class TerrainFieldCs
     public bool IsPassable(float x, float y)
     {
         if (IsFlat) return true;
-        // Deep rivers block passage unless frozen in winter -> armies must contest shallow fords & crossings!
+        // Bridges span safely across deep rivers!
+        if (TrySampleBridge(x, y, out _)) return true;
+        // Deep rivers block passage unless frozen in winter -> armies must contest bridges & shallow fords!
         if (!RiverFrozen && GetWaterDepth(x, y) > DeepWaterDepth) return false;
         return !IsCliffLine(x, y, CliffLineHalfWidth);
     }

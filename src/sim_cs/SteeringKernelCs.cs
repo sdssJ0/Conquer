@@ -922,9 +922,10 @@ public sealed class SteeringKernelCs
                             }
                             terrainMult *= slopeFactor;
                         }
-                        float wd = terrain.GetWaterDepth(sPx, sPy);
-                        float roadMult = 1.0f;
-                        if (terrain.IsInfiniteStream && (wd <= 0.05f || terrain.RiverFrozen) && !myOnWall && newEngagedId < 0 && !isRouting &&
+                        bool onBridge = terrain.TrySampleBridge(sPx, sPy, out _);
+                        float wd = onBridge ? 0.0f : terrain.GetWaterDepth(sPx, sPy);
+                        float roadMult = onBridge ? 1.18f : 1.0f;
+                        if (!onBridge && terrain.IsInfiniteStream && (wd <= 0.05f || terrain.RiverFrozen) && !myOnWall && newEngagedId < 0 && !isRouting &&
                             (myFlags & (FortressFieldCs.FlagOnLadder | FortressFieldCs.FlagOnRubble | FortressFieldCs.FlagOnInnerRamp)) == 0)
                         {
                             roadMult = terrain.RoadSpeed(sPx, sPy);
@@ -935,8 +936,8 @@ public sealed class SteeringKernelCs
                                 if (adx * adx + ady * ady <= 14.0f * 14.0f)
                                     roadMult = 1.20f;
                             }
-                            terrainMult *= roadMult;
                         }
+                        if (roadMult > 1.001f) terrainMult *= roadMult;
                         // Seasonal snow/rain drag (softer on paved roads so roads stay valuable in winter).
                         if (terrain.EnvSpeedMult < 0.999f)
                             terrainMult *= roadMult > 1.01f ? (0.5f + 0.5f * terrain.EnvSpeedMult) : terrain.EnvSpeedMult;

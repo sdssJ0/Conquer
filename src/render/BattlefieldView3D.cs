@@ -65,6 +65,7 @@ public partial class BattlefieldView3D : Node3D
     private float _currentSeasonSnow;
 
     private Node3D _fortressRoot;
+    private Node3D _bridgeRoot;
     private Node3D _villageRoot;
     private Node3D _roadsideRoot;
 
@@ -109,6 +110,8 @@ public partial class BattlefieldView3D : Node3D
     private int _lastLandformVer = -1;
     private int _lastStructureVer = -1;
     private int _lastFortCount = -1;
+    private int _lastBridgeVer = -1;
+    private TerrainField _lastBridgeTerrainRef;
     private int _lastVillageVer = -1;
     private int _lastRoadsideVer = -1;
     private int _lastTreeVer = -1;
@@ -121,6 +124,7 @@ public partial class BattlefieldView3D : Node3D
     private Vector3[] _norms = Array.Empty<Vector3>();
     private float[] _heights = Array.Empty<float>();
     private Color[] _colors = Array.Empty<Color>();
+    private Vector2[] _uv2 = Array.Empty<Vector2>();
     private int[] _indices = Array.Empty<int>();
     private byte[] _maskBytes = Array.Empty<byte>();
     private Image _maskImg;
@@ -172,14 +176,15 @@ public partial class BattlefieldView3D : Node3D
     private readonly HashSet<int> _selectedSquadSet = new();
     private readonly HashSet<int> _selectedSoldierSet = new();
 
-    // Zero-GC 3D ground blood & hoofprint decal ring pools
+    // Zero-GC 3D ground blood & horseshoe/boot track decal ring pools (exact 2D shader ports!)
     private int _bloodCursor;
     private int _bloodCount;
     private int _hoofCursor;
     private int _hoofCount;
-    private readonly Dictionary<int, (Vector2 LastPos, float TrailAccum, int StationaryCount)> _hoofTrackers = new();
+    private readonly Dictionary<int, (Vector2 LastPos, float TrailAccum, int StationaryCount, Queue<int> Slots)> _hoofTrackers = new();
     private TerrainField _lastDecalTerrainRef;
-    private StandardMaterial3D _decalMat;
+    private ShaderMaterial _bloodDecalMat;
+    private ShaderMaterial _trackDecalMat;
 
     private static readonly Color[] UnitColors = FactionDefs.BuildUnitColorPalette(
         RenderConstants.ColorMoraleShakenTint, RenderConstants.ColorMoraleRoutTint);
@@ -278,10 +283,10 @@ public partial class BattlefieldView3D : Node3D
 
         _waterMat = new ShaderMaterial
         {
-            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/water_25d_optical.gdshader"),
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/river_translucent_v3.gdshader"),
         };
         _waterMat.SetShaderParameter("water_normal_a", _waterNormalTexA);
-        _waterMat.SetShaderParameter("water_normal_b", _waterNormalTexB);
+        _waterMat.SetShaderParameter("use_normal_map", true);
 
         _canopyMat = new ShaderMaterial { Shader = canopyShader };
         _canopyMat.SetShaderParameter("facet_strength", 0.76f);
@@ -413,6 +418,8 @@ public partial class BattlefieldView3D : Node3D
 
         _fortressRoot = new Node3D { Name = "Fortresses25D" };
         AddChild(_fortressRoot);
+        _bridgeRoot = new Node3D { Name = "Bridges25D" };
+        AddChild(_bridgeRoot);
         _villageRoot = new Node3D { Name = "Villages25D" };
         AddChild(_villageRoot);
         _roadsideRoot = new Node3D { Name = "Roadsides25D" };
@@ -448,18 +455,14 @@ public partial class BattlefieldView3D : Node3D
         var dotMesh = BuildPreviewGhostMesh(_previewMat);
         _previewDotBatch = CreateBatch("PreviewDots25D", dotMesh, MaxMarkerProxies, true, castShadow: false);
 
-        _decalMat = new StandardMaterial3D
-        {
-            VertexColorUseAsAlbedo = true,
-            Roughness = 0.88f,
-            Metallic = 0.0f,
-            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
-        };
-        var bloodDisc = new CylinderMesh { TopRadius = 0.50f, BottomRadius = 0.50f, Height = 0.02f, RadialSegments = 10, Rings = 1, Material = _decalMat };
-        _bloodBatch = CreateBatch("BloodDecals25D", bloodDisc, MaxBloodDecals, true, castShadow: false);
-        var hoofDisc = new CylinderMesh { TopRadius = 0.14f, BottomRadius = 0.14f, Height = 0.015f, RadialSegments = 6, Rings = 1, Material = _decalMat };
-        _hoofBatch = CreateBatch("HoofDecals25D", hoofDisc, MaxHoofDecals, true, castShadow: false);
+        // 2D-grade 3D Ground Blood Splatter/River Plumes & U-shaped Horseshoe/Boot Track decal pools!
+        _bloodDecalMat = new ShaderMaterial { Shader = ResourceLoader.Load<Shader>("res://assets/shaders/decal_blood_3d.gdshader") };
+        var bloodPlane = new PlaneMesh { Size = new Vector2(2.0f, 2.0f), Material = _bloodDecalMat };
+        _bloodBatch = CreateBatch("BloodDecals25D", bloodPlane, MaxBloodDecals, true, castShadow: false, useCustomData: true);
+
+        _trackDecalMat = new ShaderMaterial { Shader = ResourceLoader.Load<Shader>("res://assets/shaders/decal_track_3d.gdshader") };
+        var trackPlane = new PlaneMesh { Size = new Vector2(2.0f, 2.0f), Material = _trackDecalMat };
+        _hoofBatch = CreateBatch("HoofDecals25D", trackPlane, MaxHoofDecals, true, castShadow: false, useCustomData: true);
 
         _overlayLinesIm = new ImmediateMesh();
         _overlayLinesMat = new StandardMaterial3D
@@ -505,12 +508,13 @@ public partial class BattlefieldView3D : Node3D
         if (_worldEnv != null) _worldEnv.Environment = active ? _envResource : null;
     }
 
-    private MultiMeshInstance3D CreateBatch(string name, Mesh mesh, int capacity, bool useColors, bool castShadow = true)
+    private MultiMeshInstance3D CreateBatch(string name, Mesh mesh, int capacity, bool useColors, bool castShadow = true, bool useCustomData = false)
     {
         var mm = new MultiMesh
         {
             TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
             UseColors = useColors,
+            UseCustomData = useCustomData,
             Mesh = mesh,
             InstanceCount = capacity,
             VisibleInstanceCount = 0,
@@ -610,19 +614,17 @@ public partial class BattlefieldView3D : Node3D
         _rockMat?.SetShaderParameter("season_snow", st.Snow);
         _currentSeasonSnow = st.Snow;
 
-        // Pure physical transparent clear-blue water tint & sky reflection (no fake emission!)
+        // River V3: low-saturation ancient-scroll translucent celadon palette + smooth day/night sky haze adaptation
         if (_waterMat != null)
         {
-            var skyRef = new Color(0.55f, 0.76f, 0.92f)
-                .Lerp(new Color(0.92f, 0.66f, 0.44f), lowSun * 0.65f)
-                .Lerp(new Color(0.14f, 0.24f, 0.42f), night);
+            var hazeCol = new Color(0.74f, 0.73f, 0.68f)
+                .Lerp(new Color(0.84f, 0.66f, 0.50f), lowSun * 0.55f)
+                .Lerp(new Color(0.20f, 0.27f, 0.36f), night);
             if (weather == WorldClock.Weather.Rain || weather == WorldClock.Weather.Fog)
-                skyRef = skyRef.Lerp(new Color(0.50f, 0.58f, 0.64f), 0.45f);
-            var shallowCol = new Color(0.36f * st.WaterTint.R, 0.70f * st.WaterTint.G, 0.84f * st.WaterTint.B);
-            var deepCol = new Color(0.08f * st.WaterTint.R, 0.34f * st.WaterTint.G, 0.52f * st.WaterTint.B);
-            _waterMat.SetShaderParameter("sky_reflect_col", new Vector3(skyRef.R, skyRef.G, skyRef.B));
-            _waterMat.SetShaderParameter("shallow_tint", new Vector3(shallowCol.R, shallowCol.G, shallowCol.B));
-            _waterMat.SetShaderParameter("deep_tint", new Vector3(deepCol.R, deepCol.G, deepCol.B));
+                hazeCol = hazeCol.Lerp(new Color(0.62f, 0.65f, 0.64f), 0.45f);
+            float dayScale = Math.Clamp(1.0f - night * 0.80f - lowSun * 0.12f, 0.16f, 1.05f);
+            _waterMat.SetShaderParameter("sky_haze_color", new Vector3(hazeCol.R, hazeCol.G, hazeCol.B));
+            _waterMat.SetShaderParameter("day_light_scale", dayScale);
             _waterMat.SetShaderParameter("season_snow", st.Snow);
         }
 
@@ -649,6 +651,7 @@ public partial class BattlefieldView3D : Node3D
         if (!Active || world == null) return;
         ulong t0 = Time.GetTicksUsec();
 
+        RenderingServer.GlobalShaderParameterSet("sim_time", world.SimTime);
         _terrainMat?.SetShaderParameter("water_time", clockSec);
         _waterMat?.SetShaderParameter("water_time", clockSec);
         _canopyMat?.SetShaderParameter("wind_time", clockSec);
@@ -679,6 +682,7 @@ public partial class BattlefieldView3D : Node3D
         SyncTerrainAndRocks(world, terrainLayer, cameraCenterM, viewHalfSizeM);
         SyncRoadMaskTexture(world, terrainLayer, cameraCenterM);
         SyncFortresses(world);
+        SyncBridges(world);
         SyncVillages(world);
         SyncRoadsides(world, terrainLayer);
         SyncTrees(world, forestCanopy);
@@ -739,23 +743,37 @@ public partial class BattlefieldView3D : Node3D
         fwd = right.Cross(up).Normalized();
 
         float rBase = fatal
-            ? (0.78f + DecalHash01(_bloodCursor, 3, 41) * 0.56f)
-            : (0.32f + DecalHash01(_bloodCursor, 7, 41) * 0.24f);
-        if (inWater) rBase *= 1.35f;
-        float elong = 0.82f + DecalHash01(_bloodCursor, 11, 41) * 0.42f;
-        var basis = new Basis(right * (rBase * elong), up, fwd * rBase);
-        float y = inWater ? (terrain.GetWaterSurfaceHeight(posM) - 0.54f) : (h + 0.042f);
+            ? (0.95f + DecalHash01(_bloodCursor, 3, 41) * 0.55f)
+            : (0.48f + DecalHash01(_bloodCursor, 7, 41) * 0.30f);
+        if (inWater) rBase *= 1.45f;
+        float elong = inWater ? 1.35f : (0.92f + DecalHash01(_bloodCursor, 11, 41) * 0.32f);
+        if (inWater)
+        {
+            var flow = terrain.GetWaterFlow(posM);
+            if (flow.LengthSquared() > 0.001f)
+            {
+                fwd = new Vector3(flow.X, 0.0f, flow.Y).Normalized();
+                right = Vector3.Up.Cross(fwd).Normalized();
+                up = Vector3.Up;
+            }
+        }
+        var basis = new Basis(fwd * (rBase * elong), up, right * rBase);
+        float y = inWater ? (terrain.GetWaterSurfaceHeight(posM) - 0.24f) : (h + 0.045f);
+        if (inWater && terrain.FieldMode == TerrainField.Mode.FixedGrid)
+            y = h - 0.74f;
 
-        var col = inWater
-            ? new Color(0.58f, 0.12f, 0.12f, fatal ? 0.36f : 0.22f)
-            : (fatal ? new Color(0.38f, 0.05f, 0.05f, 0.78f) : new Color(0.46f, 0.08f, 0.07f, 0.56f));
+        float seed = DecalHash01(_bloodCursor, (int)(posM.X * 13.0f), 719);
+        float life = inWater ? (8.5f + seed * 4.5f) : (fatal ? (22.0f + seed * 10.0f) : (14.0f + seed * 6.0f));
+        float intensity = fatal ? 1.0f : 0.72f;
+        float dNorm = Math.Clamp(wd / 1.8f, 0.0f, 1.0f);
 
         int slot = _bloodCursor;
         _bloodCursor = (_bloodCursor + 1) % MaxBloodDecals;
         _bloodCount = Math.Min(MaxBloodDecals, _bloodCount + 1);
         var mm = _bloodBatch.Multimesh;
         mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(posM.X, y, posM.Y)));
-        mm.SetInstanceColor(slot, col);
+        mm.SetInstanceColor(slot, new Color(1.0f, 1.0f, dNorm, inWater ? 1.0f : 0.0f));
+        mm.SetInstanceCustomData(slot, new Color(world.SimTime, life, seed, intensity));
         mm.VisibleInstanceCount = _bloodCount;
     }
 
@@ -771,12 +789,14 @@ public partial class BattlefieldView3D : Node3D
         var k = world.Kernel;
         var mm = _hoofBatch.Multimesh;
         bool hasForts = world.Fortresses != null && !world.Fortresses.IsEmpty();
+        float simTime = world.SimTime;
+        const int maxActiveTrailSlots = 12; // ~26-34m persistent trail behind each moving unit, then smoothly retires from tail!
 
         foreach (var sq in world.Squads)
         {
             if (!sq.SimActive || sq.IdleSleep || sq.SoldierIds.Count == 0) continue;
             bool isCav = sq.UnitType == UnitDefs.Cavalry;
-            int stride = isCav ? 2 : 6;
+            int stride = isCav ? 2 : 5;
             for (int si = 0; si < sq.SoldierIds.Count; si += stride)
             {
                 int sid = sq.SoldierIds[si];
@@ -788,20 +808,22 @@ public partial class BattlefieldView3D : Node3D
                 if (terrain.GetWaterDepth(pos) > TerrainField.ShallowWaterMin && !terrain.RiverFrozen) continue;
                 if (hasForts && world.Fortresses.IsOnWallTop(pos)) continue;
 
-                float minStep = isCav ? 2.1f : 3.4f;
+                float minStep = isCav ? 2.2f : 2.9f;
+                Queue<int> qSlots;
                 if (_hoofTrackers.TryGetValue(sid, out var tr))
                 {
                     float moved = pos.DistanceTo(tr.LastPos);
                     if (moved < minStep) continue;
-                    // Cap overlapping footprints when circling in place so trails stay clean without clutter!
-                    bool circling = tr.TrailAccum > 30.0f && pos.DistanceSquaredTo(sq.AnchorPos) < 16.0f;
+                    bool circling = tr.TrailAccum > 26.0f && pos.DistanceSquaredTo(sq.AnchorPos) < 16.0f;
                     int statCount = circling ? tr.StationaryCount + 1 : 0;
                     if (statCount > 6) continue;
-                    _hoofTrackers[sid] = (pos, MathF.Min(tr.TrailAccum + moved, 60.0f), statCount);
+                    qSlots = tr.Slots;
+                    _hoofTrackers[sid] = (pos, MathF.Min(tr.TrailAccum + moved, 60.0f), statCount, qSlots);
                 }
                 else
                 {
-                    _hoofTrackers[sid] = (pos, 0.0f, 0);
+                    qSlots = new Queue<int>(maxActiveTrailSlots + 2);
+                    _hoofTrackers[sid] = (pos, 0.0f, 0, qSlots);
                 }
 
                 float h = terrain.GetHeight(pos);
@@ -814,19 +836,33 @@ public partial class BattlefieldView3D : Node3D
                 else right = right.Normalized();
                 fwd = right.Cross(up).Normalized();
 
-                // Pair of distinct hoofprints for cavalry, light single boot print for infantry
-                float sx = isCav ? 1.05f : 0.80f;
-                float sz = isCav ? 1.55f : 1.15f;
-                var basis = new Basis(right * sx, up, fwd * sz);
+                bool isCharge = isCav && (k.ChargeLevelArr[sid] >= 0.45f || sq.Sprint);
+                float kind = isCav ? (isCharge ? 2.0f : 0.0f) : 1.0f;
+                float lenX = isCav ? 1.15f : 0.95f;
+                float widZ = isCav ? 0.62f : 0.52f;
+                // Plane UV +X maps along local +X = forward motion vector so horseshoe toes point forward!
+                var basis = new Basis(fwd * lenX, up, right * widZ);
                 var col = _currentSeasonSnow > 0.35f
-                    ? new Color(0.54f, 0.58f, 0.64f, 0.42f)
-                    : new Color(0.24f, 0.19f, 0.12f, isCav ? 0.38f : 0.24f);
+                    ? new Color(0.56f, 0.60f, 0.66f, 1.0f)
+                    : new Color(0.28f, 0.22f, 0.15f, 1.0f);
 
                 int slot = _hoofCursor;
                 _hoofCursor = (_hoofCursor + 1) % MaxHoofDecals;
                 _hoofCount = Math.Min(MaxHoofDecals, _hoofCount + 1);
-                mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(pos.X, h + 0.032f, pos.Y)));
+                float seed = DecalHash01(sid, slot, 577);
+                mm.SetInstanceTransform(slot, new Transform3D(basis, new Vector3(pos.X, h + 0.036f, pos.Y)));
                 mm.SetInstanceColor(slot, col);
+                // retire_time = -1.0 means stay persistent until pushed off the tail of this soldier's trail!
+                mm.SetInstanceCustomData(slot, new Color(-1.0f, 4.5f, kind, seed));
+
+                qSlots.Enqueue(slot);
+                while (qSlots.Count > maxActiveTrailSlots)
+                {
+                    int oldSlot = qSlots.Dequeue();
+                    var prevCustom = mm.GetInstanceCustomData(oldSlot);
+                    if (prevCustom.R < 0.0f)
+                        mm.SetInstanceCustomData(oldSlot, new Color(simTime, 4.5f, prevCustom.B, prevCustom.A));
+                }
             }
         }
         mm.VisibleInstanceCount = _hoofCount;
@@ -885,6 +921,7 @@ public partial class BattlefieldView3D : Node3D
         _norms = new Vector3[vCount];
         _heights = new float[vCount];
         _colors = new Color[vCount];
+        _uv2 = new Vector2[vCount];
         _indices = new int[qCount * 6];
         _maskBytes = new byte[vCount * 4];
         _maskImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rgba8);
@@ -978,27 +1015,33 @@ public partial class BattlefieldView3D : Node3D
                 bool nearWater = waterDepth > 0.005f || riverGeo.X < 3.2f;
                 if (nearWater) anyWater = true;
 
-                // True carved riverbed height + separated water surface elevation:
-                //   - InfiniteStream: WorldGen already carved h = surfH - waterDepth; add slight optical clarity depth
-                //   - FixedGrid (Siege/River Valley): visually carve the U-channel riverbed below bank level (-0.14m water)
-                // Deep sculpted 3D river embankment (~1.12m crisp bank wall above waterline!)
-                // so the back-lit bank shades dramatically dark AND casts a real hardware 3D shadow
-                // across the transparent water & submerged PBR pebble riverbed!
+                // River V3 Asymmetric Bed Profile:
+                //   Shallow fords: ~0.30..0.56m vertical water depth -> warm #B8A98C sand bed clearly visible (passable!)
+                //   Deep channels: ~1.85..2.55m vertical water depth -> smooth Beer-Lambert sink to calm celadon-slate #435A5B!
+                //   Gentle sandbar slope on inner bank vs steeper cutbank on outer bend!
                 float bedCarve = 0.0f;
                 float surfY;
                 if (isFixedGrid)
                 {
                     if (waterDepth > 0.005f)
-                        bedCarve = 1.38f + waterDepth * 1.15f;
-                    else if (riverGeo.X < 2.6f)
-                        bedCarve = (1.0f - SmoothStep(0.0f, 2.6f, riverGeo.X)) * 1.32f;
-                    surfY = h - 1.10f;
+                    {
+                        float subDepth = isFord
+                            ? Math.Clamp(0.24f + waterDepth * 0.55f, 0.26f, 0.54f)
+                            : Math.Clamp(0.52f + waterDepth * 1.15f, 0.80f, 2.55f);
+                        bedCarve = 0.78f + subDepth;
+                    }
+                    else if (riverGeo.X < 2.8f)
+                    {
+                        bedCarve = (1.0f - SmoothStep(0.0f, 2.8f, riverGeo.X)) * 0.78f;
+                    }
+                    surfY = h - 0.78f;
                 }
                 else
                 {
-                    float bankIncise = (riverGeo.X < 2.8f) ? (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, riverGeo.X))) * 0.82f : 0.0f;
-                    bedCarve = bankIncise + (waterDepth > 0.005f ? waterDepth * 0.35f : 0.0f);
-                    surfY = terrain.GetWaterSurfaceHeight(p) - 0.58f;
+                    float bankIncise = (riverGeo.X < 2.6f) ? (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, riverGeo.X))) * 0.42f : 0.0f;
+                    float subExtra = waterDepth > 0.005f ? (isFord ? 0.06f : waterDepth * 0.42f) : 0.0f;
+                    bedCarve = bankIncise + subExtra;
+                    surfY = terrain.GetWaterSurfaceHeight(p) - 0.28f;
                 }
 
                 _waterSurfY[vi] = surfY;
@@ -1038,6 +1081,9 @@ public partial class BattlefieldView3D : Node3D
                 _verts[vi] = new Vector3(wx, baseMeshY, wz);
                 _norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
                 _colors[vi] = new Color(rockMask, 0.5f, 0.96f, 1.0f);
+                // UV2 passes exact physical water_depth (surfY - baseMeshY) & smooth river proximity mask to River V3 terrain shader!
+                float nearRiverMask = waterDepth > 0.005f ? 1.0f : (1.0f - SmoothStep(1.2f, 4.2f, MathF.Max(0.0f, riverGeo.X)));
+                _uv2[vi] = new Vector2(surfY - baseMeshY, nearRiverMask);
 
                 _maskBytes[mOff++] = ToByte(rockMask);
                 _maskBytes[mOff++] = ToByte(roadMask);
@@ -1124,6 +1170,7 @@ public partial class BattlefieldView3D : Node3D
         arrays[(int)Mesh.ArrayType.Vertex] = _verts;
         arrays[(int)Mesh.ArrayType.Normal] = _norms;
         arrays[(int)Mesh.ArrayType.Color] = _colors;
+        arrays[(int)Mesh.ArrayType.TexUV2] = _uv2;
         arrays[(int)Mesh.ArrayType.Index] = _indices;
 
         var freshTerrainMesh = new ArrayMesh();
@@ -1464,9 +1511,11 @@ public partial class BattlefieldView3D : Node3D
             }
         }
 
-        // Real 3D riverbank boulders & submerged riverbed cobble rocks (visible right through clear 3D water!)
+        // River V3 Sculpted Half-Submerged Low-Poly Faceted River Boulders (along banks & bends; skips fords & bridges!):
+        // Because these sit in the opaque pass, river_translucent_v3.gdshader automatically wraps them in
+        // Beer-Lambert submerged celadon fade + warm #DFDACB contact foam right at the waterline!
         bool isFixedMap = terrain.FieldMode == TerrainField.Mode.FixedGrid;
-        const float rCell = 5.4f;
+        const float rCell = 5.6f;
         int rx0 = (int)MathF.Floor((centerM.X - halfSpanM) / rCell);
         int rx1 = (int)MathF.Ceiling((centerM.X + halfSpanM) / rCell);
         int rz0 = (int)MathF.Floor((centerM.Y - halfSpanM) / rCell);
@@ -1475,29 +1524,36 @@ public partial class BattlefieldView3D : Node3D
         {
             for (int gx = rx0; gx <= rx1 && bCount < MaxBoulderProxies; gx++)
             {
-                if (Hash2D(gx, gz, 311) > 0.44f) continue;
+                if (Hash2D(gx, gz, 311) > 0.46f) continue;
                 var p = new Vector2(
                     (gx + 0.5f) * rCell + (Hash2D(gx, gz, 313) - 0.5f) * (rCell * 0.80f),
                     (gz + 0.5f) * rCell + (Hash2D(gx, gz, 317) - 0.5f) * (rCell * 0.80f));
                 float wd = terrain.GetWaterDepth(p);
                 float rDist = terrain.GetRiverGeometry(p).X;
-                bool isBankOrBed = wd > 0.04f || (rDist >= -0.2f && rDist <= 1.8f);
-                if (!isBankOrBed) continue;
+                if (terrain.TryGetBridgeDeckHeight(p, out _)) continue;
+                bool isFordHere = wd > TerrainField.ShallowWaterMin && !terrain.IsDeepWater(p);
+                bool isBankOrEdge = (wd > 0.04f && !isFordHere && wd < 1.25f) || (rDist >= -0.2f && rDist <= 1.6f);
+                if (!isBankOrEdge) continue;
 
                 float h = terrain.GetHeight(p);
+                float surfYHere = isFixedMap ? (h - 0.78f) : (terrain.GetWaterSurfaceHeight(p) - 0.28f);
                 float bedY = isFixedMap
-                    ? h - (wd > 0.005f ? (1.38f + wd * 1.15f) : (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, rDist))) * 1.32f)
-                    : h - ((rDist < 2.8f ? (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, rDist))) * 0.82f : 0.0f) + wd * 0.35f);
+                    ? h - (wd > 0.005f ? (0.78f + Math.Clamp(0.52f + wd * 1.15f, 0.80f, 2.55f)) : (1.0f - SmoothStep(0.0f, 2.8f, MathF.Max(0.0f, rDist))) * 0.78f)
+                    : h - ((rDist < 2.6f ? (1.0f - SmoothStep(0.0f, 2.6f, MathF.Max(0.0f, rDist))) * 0.42f : 0.0f) + wd * 0.42f);
 
-                float rScale = Mathf.Lerp(0.32f, 0.82f, Hash2D(gx, gz, 331)) * (wd > 0.45f ? 0.85f : 1.0f);
-                float sx = rScale * Mathf.Lerp(0.95f, 1.45f, Hash2D(gx, gz, 337));
-                float sz = rScale * Mathf.Lerp(0.85f, 1.35f, Hash2D(gx, gz, 347));
-                float sy = rScale * Mathf.Lerp(0.36f, 0.62f, Hash2D(gx, gz, 349));
+                bool halfSubmerged = Hash2D(gx, gz, 323) < 0.58f;
+                float rScale = halfSubmerged
+                    ? Mathf.Lerp(0.72f, 1.38f, Hash2D(gx, gz, 331))
+                    : Mathf.Lerp(0.38f, 0.84f, Hash2D(gx, gz, 331));
+                float sx = rScale * Mathf.Lerp(0.92f, 1.48f, Hash2D(gx, gz, 337));
+                float sz = rScale * Mathf.Lerp(0.85f, 1.36f, Hash2D(gx, gz, 347));
+                float sy = rScale * (halfSubmerged ? Mathf.Lerp(0.68f, 1.05f, Hash2D(gx, gz, 349)) : Mathf.Lerp(0.36f, 0.60f, Hash2D(gx, gz, 349)));
+                float placeY = halfSubmerged ? (surfYHere - sy * 0.14f) : (bedY + sy * 0.28f);
                 var basis = new Basis(Vector3.Up, Hash2D(gx, gz, 353) * MathF.Tau) * Basis.FromScale(new Vector3(sx, sy, sz));
-                bMm.SetInstanceTransform(bCount, new Transform3D(basis, new Vector3(p.X, bedY + sy * 0.28f, p.Y)));
-                float wetShade = wd > 0.04f ? 0.62f : 0.78f;
-                float tint = Mathf.Lerp(0.84f, 1.08f, Hash2D(gx, gz, 359)) * wetShade;
-                bMm.SetInstanceColor(bCount, new Color(tint * 0.92f, tint * 0.95f, tint * 0.88f, 1.0f));
+                bMm.SetInstanceTransform(bCount, new Transform3D(basis, new Vector3(p.X, placeY, p.Y)));
+                float wetShade = wd > 0.04f ? 0.72f : 0.84f;
+                float tint = Mathf.Lerp(0.86f, 1.06f, Hash2D(gx, gz, 359)) * wetShade;
+                bMm.SetInstanceColor(bCount, new Color(tint * 0.94f, tint * 0.93f, tint * 0.84f, 1.0f));
                 bCount++;
             }
         }
@@ -1645,6 +1701,99 @@ public partial class BattlefieldView3D : Node3D
                 else
                 {
                     AddCrenellatedWall(_fortressRoot, seg, baseY, h);
+                }
+            }
+        }
+    }
+
+    private void SyncBridges(BattleWorld world)
+    {
+        var terrain = world.Terrain;
+        if (terrain == null || _bridgeRoot == null) return;
+        if (terrain == _lastBridgeTerrainRef && terrain.BridgeVersion == _lastBridgeVer) return;
+
+        _lastBridgeTerrainRef = terrain;
+        _lastBridgeVer = terrain.BridgeVersion;
+        foreach (Node ch in _bridgeRoot.GetChildren()) ch.QueueFree();
+
+        var bridges = terrain.Bridges;
+        ReadOnlySpan<float> pierFracs = stackalloc float[] { -0.88f, -0.36f, 0.36f, 0.88f };
+        for (int bi = 0; bi < bridges.Count; bi++)
+        {
+            var b = bridges[bi];
+            float rotY = -MathF.Atan2(b.Axis.Y, b.Axis.X);
+            float fullLen = b.HalfLength * 2.0f;
+            float fullW = b.HalfWidth * 2.0f;
+            float archH = b.IsStone ? 0.58f : 0.24f;
+            Material deckMat = b.IsStone ? _stoneWallMat : _timberMat;
+            Material trimMat = b.IsStone ? _stoneTrimMat : _trunkMat;
+
+            // Arched 7-segment roadway deck + side parapets / timber guardrails
+            const int segs = 7;
+            float segLen = fullLen / segs;
+            for (int s = 0; s < segs; s++)
+            {
+                float u = ((s + 0.5f) / segs) * 2.0f - 1.0f;
+                float along = u * b.HalfLength;
+                float archY = b.DeckHeight + archH * MathF.Max(0.0f, 1.0f - u * u);
+                var segCenter = b.Center + b.Axis * along;
+
+                float slabThick = b.IsStone ? 0.56f : 0.30f;
+                AddBox(_bridgeRoot, new Vector3(segCenter.X, archY - slabThick * 0.5f, segCenter.Y),
+                    new Vector3(segLen + 0.14f, slabThick, fullW), rotY, deckMat);
+
+                float railH = b.IsStone ? 0.72f : 0.52f;
+                float railThick = b.IsStone ? 0.46f : 0.22f;
+                float sideOff = b.HalfWidth - railThick * 0.5f;
+                var sideL = segCenter - b.Normal * sideOff;
+                var sideR = segCenter + b.Normal * sideOff;
+                AddBox(_bridgeRoot, new Vector3(sideL.X, archY + railH * 0.5f, sideL.Y),
+                    new Vector3(segLen + 0.08f, railH, railThick), rotY, trimMat);
+                AddBox(_bridgeRoot, new Vector3(sideR.X, archY + railH * 0.5f, sideR.Y),
+                    new Vector3(segLen + 0.08f, railH, railThick), rotY, trimMat);
+            }
+
+            // Gentle sloped earth/stone approach ramps at both bridge ends so roadway melts seamlessly into banks
+            for (int endSign = -1; endSign <= 1; endSign += 2)
+            {
+                var pInner = b.Center + b.Axis * (endSign * (b.HalfLength - 0.2f));
+                var pOuter = b.Center + b.Axis * (endSign * (b.HalfLength + 2.2f));
+                float groundY = terrain.GetHeight(pOuter);
+                AddSlopedRamp(_bridgeRoot, pOuter, pInner, MathF.Min(groundY - 0.12f, b.DeckHeight - 0.32f), b.DeckHeight, fullW, deckMat);
+            }
+
+            // Solid bank abutments + submerged stone piers / timber pilings extending deep into the riverbed
+            // (sitting in the opaque pass -> River V3 DEPTH_TEXTURE automatically wraps piers in subtle foam & depth fade!)
+            for (int pi = 0; pi < pierFracs.Length; pi++)
+            {
+                float pf = pierFracs[pi];
+                float along = pf * b.HalfLength;
+                float archY = b.DeckHeight + archH * MathF.Max(0.0f, 1.0f - pf * pf);
+                var pPos = b.Center + b.Axis * along;
+                bool isEnd = MathF.Abs(pf) > 0.7f;
+                float pierH = 3.8f;
+                if (b.IsStone)
+                {
+                    float px = isEnd ? 2.2f : 1.35f;
+                    float pz = isEnd ? (fullW + 0.65f) : (fullW + 0.90f);
+                    AddBox(_bridgeRoot, new Vector3(pPos.X, archY - 0.42f - pierH * 0.5f, pPos.Y),
+                        new Vector3(px, pierH, pz), rotY, _stoneTrimMat);
+                    if (isEnd)
+                    {
+                        float bOff = b.HalfWidth + 0.15f;
+                        var bL = pPos - b.Normal * bOff;
+                        var bR = pPos + b.Normal * bOff;
+                        AddBox(_bridgeRoot, new Vector3(bL.X, archY + 0.55f, bL.Y), new Vector3(0.85f, 1.15f, 0.85f), rotY, _stoneTrimMat);
+                        AddBox(_bridgeRoot, new Vector3(bR.X, archY + 0.55f, bR.Y), new Vector3(0.85f, 1.15f, 0.85f), rotY, _stoneTrimMat);
+                    }
+                }
+                else
+                {
+                    float pOff = b.HalfWidth - 0.55f;
+                    var pL = pPos - b.Normal * pOff;
+                    var pR = pPos + b.Normal * pOff;
+                    AddBox(_bridgeRoot, new Vector3(pL.X, archY - 0.20f - pierH * 0.5f, pL.Y), new Vector3(0.45f, pierH, 0.45f), rotY, _trunkMat);
+                    AddBox(_bridgeRoot, new Vector3(pR.X, archY - 0.20f - pierH * 0.5f, pR.Y), new Vector3(0.45f, pierH, 0.45f), rotY, _trunkMat);
                 }
             }
         }
@@ -1840,10 +1989,19 @@ public partial class BattlefieldView3D : Node3D
             float baseY = terrain != null ? terrain.GetHeight(sp) : 0.0f;
             float effY = baseY;
             bool onFortressElev = false;
+            if (terrain != null && terrain.TryGetBridgeDeckHeight(sp, out float bridgeDeckY) && bridgeDeckY > effY)
+            {
+                effY = bridgeDeckY;
+                onFortressElev = true;
+            }
             if (hasForts)
             {
-                effY = forts.SampleEffectiveHeightAndFlags(sp, baseY, faction);
-                onFortressElev = MathF.Abs(effY - baseY) >= 0.05f;
+                float fEff = forts.SampleEffectiveHeightAndFlags(sp, baseY, faction);
+                if (fEff > effY)
+                {
+                    effY = fEff;
+                    onFortressElev = MathF.Abs(fEff - baseY) >= 0.05f;
+                }
             }
             if (terrain != null && !terrain.IsFlat && !onFortressElev)
             {
@@ -1957,168 +2115,41 @@ public partial class BattlefieldView3D : Node3D
         var mm = _previewDotBatch.Multimesh;
         var terrain = world.Terrain;
         // Scale ribbon thickness gently with zoom so guide lines stay crisp & unmistakable at every distance!
-        float zoomScale = Math.Clamp(MathF.Max(viewHalfSizeM.X, viewHalfSizeM.Y) / 72.0f, 0.72f, 2.25f);
-        float ribbonHalfW = 0.24f * zoomScale;
-        float outlineHalfW = 0.42f * zoomScale;
-
+        // Guide lines, waypoints, chevrons & box-select frame are now rendered razor-sharp in TacticalOverlay3D
+        // (matching 2D CommandGuideRenderer dashed-ink aesthetic!); here we keep ONLY terrain-draped 3D formation ghosts!
         _overlayLinesIm.ClearSurfaces();
-        bool hasGeo = false;
-        void BeginTrisIfNeeded()
-        {
-            if (hasGeo) return;
-            _overlayLinesIm.SurfaceBegin(Mesh.PrimitiveType.Triangles);
-            hasGeo = true;
-        }
-        float SampleOverlayY(Vector2 p)
-        {
-            float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
-            return h + 0.36f;
-        }
-        void AddTri(Vector3 a, Vector3 b, Vector3 c, Color col)
-        {
-            BeginTrisIfNeeded();
-            _overlayLinesIm.SurfaceSetColor(col);
-            _overlayLinesIm.SurfaceAddVertex(a);
-            _overlayLinesIm.SurfaceAddVertex(b);
-            _overlayLinesIm.SurfaceAddVertex(c);
-        }
-        void AddRibbonQuad(Vector2 p0, Vector2 p1, Vector2 perp, float halfW, Color col, float yLift = 0.0f)
-        {
-            var a0 = p0 - perp * halfW; var b0 = p0 + perp * halfW;
-            var a1 = p1 - perp * halfW; var b1 = p1 + perp * halfW;
-            var va0 = new Vector3(a0.X, SampleOverlayY(a0) + yLift, a0.Y);
-            var vb0 = new Vector3(b0.X, SampleOverlayY(b0) + yLift, b0.Y);
-            var va1 = new Vector3(a1.X, SampleOverlayY(a1) + yLift, a1.Y);
-            var vb1 = new Vector3(b1.X, SampleOverlayY(b1) + yLift, b1.Y);
-            AddTri(va0, vb0, vb1, col);
-            AddTri(va0, vb1, va1, col);
-        }
-        void AddGuideRibbon(Vector2 a, Vector2 b, Color coreCol, bool addArrowhead, int steps = 10)
-        {
-            var diff = b - a;
-            float dist = diff.Length();
-            if (dist < 0.8f) return;
-            var dir = diff / dist;
-            var perp = new Vector2(-dir.Y, dir.X);
-            var darkBorder = new Color(0.06f, 0.05f, 0.04f, coreCol.A * 0.72f);
+        _overlayLinesMesh.Visible = false;
 
-            float headLen = addArrowhead ? MathF.Min(dist * 0.40f, 1.85f * zoomScale) : 0.0f;
-            var shaftEnd = b - dir * (headLen * 0.75f);
-
-            for (int i = 0; i < steps; i++)
-            {
-                var p0 = a.Lerp(shaftEnd, (float)i / steps);
-                var p1 = a.Lerp(shaftEnd, (float)(i + 1) / steps);
-                AddRibbonQuad(p0, p1, perp, outlineHalfW, darkBorder, -0.02f);
-                AddRibbonQuad(p0, p1, perp, ribbonHalfW, coreCol, 0.02f);
-            }
-
-            if (addArrowhead && headLen > 0.3f)
-            {
-                var tip = b;
-                var baseC = b - dir * headLen;
-                float wingW = headLen * 0.62f;
-                var lOut = baseC - perp * (wingW + 0.25f * zoomScale);
-                var rOut = baseC + perp * (wingW + 0.25f * zoomScale);
-                var tipOut = tip + dir * (0.28f * zoomScale);
-                AddTri(new Vector3(lOut.X, SampleOverlayY(lOut) - 0.01f, lOut.Y),
-                       new Vector3(rOut.X, SampleOverlayY(rOut) - 0.01f, rOut.Y),
-                       new Vector3(tipOut.X, SampleOverlayY(tipOut) - 0.01f, tipOut.Y), darkBorder);
-
-                var lIn = baseC - perp * wingW;
-                var rIn = baseC + perp * wingW;
-                AddTri(new Vector3(lIn.X, SampleOverlayY(lIn) + 0.04f, lIn.Y),
-                       new Vector3(rIn.X, SampleOverlayY(rIn) + 0.04f, rIn.Y),
-                       new Vector3(tip.X, SampleOverlayY(tip) + 0.04f, tip.Y), coreCol);
-            }
-        }
-
-        // 1. LMB Box-Selection Ribbon Frame + Soft Fill
-        if (interaction != null && interaction.IsBoxSelecting && interaction.SelectionRectWorld.Size.LengthSquared() > 0.05f)
-        {
-            var r = interaction.SelectionRectWorld;
-            var cBox = interaction.IsSoldierBox ? new Color(0.42f, 0.88f, 1.0f, 0.98f) : new Color(1.0f, 0.88f, 0.34f, 0.98f);
-            var tl = r.Position;
-            var tr = new Vector2(r.End.X, r.Position.Y);
-            var br = r.End;
-            var bl = new Vector2(r.Position.X, r.End.Y);
-            AddGuideRibbon(tl, tr, cBox, false, 6);
-            AddGuideRibbon(tr, br, cBox, false, 6);
-            AddGuideRibbon(br, bl, cBox, false, 6);
-            AddGuideRibbon(bl, tl, cBox, false, 6);
-        }
-
-        // 2. Persistent Shrinking Guide Ribbons for Selected Squads' Active Orders (disappears on arrival!)
         bool hasPreview = interaction?.PreviewOrders != null && interaction.PreviewOrders.Count > 0;
-        if (!hasPreview && interaction?.SelectedSquadIds != null)
-        {
-            foreach (int sqId in interaction.SelectedSquadIds)
-            {
-                var sq = world.GetSquad(sqId);
-                if (sq == null || !sq.SimActive || sq.Faction != FactionDefs.Player) continue;
-                var origin = world.GetSquadCentroid(sq.Id);
-                Vector2 dest = Vector2.Inf;
-                Color gCol = new(1.0f, 0.86f, 0.32f, 0.88f);
-                if (sq.AttackId >= 0)
-                {
-                    var tgt = world.GetSquad(sq.AttackId);
-                    if (tgt != null && tgt.SimActive)
-                    {
-                        dest = world.GetSquadCentroid(tgt.Id);
-                        gCol = new Color(1.0f, 0.32f, 0.24f, 0.92f);
-                    }
-                }
-                else if (sq.SiegeTargetWallId >= 0 && world.Fortresses != null && sq.SiegeTargetWallId < world.Fortresses.WallSegments.Count)
-                {
-                    dest = world.Fortresses.WallSegments[sq.SiegeTargetWallId].Center;
-                    gCol = new Color(1.0f, 0.42f, 0.20f, 0.92f);
-                }
-                else if ((sq.OrderKind == OrderKind.Move || sq.OrderKind == OrderKind.Patrol) && sq.PathWaypoints != null && sq.PathWaypoints.Length > 0)
-                {
-                    dest = sq.PathWaypoints[sq.PathWaypoints.Length - 1];
-                }
-                if (float.IsFinite(dest.X) && origin.DistanceSquaredTo(dest) > 2.2f * 2.2f)
-                    AddGuideRibbon(origin, dest, gCol, true, 10);
-            }
-        }
-
-        // 3. Active RMB Preview Order Ribbons + High-Contrast Glowing Formation Destination Ghosts!
         if (!hasPreview)
         {
             mm.VisibleInstanceCount = 0;
-            if (hasGeo) _overlayLinesIm.SurfaceEnd();
-            _overlayLinesMesh.Visible = hasGeo;
             return;
         }
 
+        float zoomScale = Math.Clamp(MathF.Max(viewHalfSizeM.X, viewHalfSizeM.Y) / 72.0f, 0.72f, 2.25f);
+        float SampleOverlayY(Vector2 p)
+        {
+            float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
+            if (terrain != null && terrain.TryGetBridgeDeckHeight(p, out float by)) h = MathF.Max(h, by);
+            return h + 0.26f;
+        }
+
         int count = 0;
-        float ghostScale = Math.Clamp(zoomScale * 0.88f, 0.85f, 1.45f);
+        float ghostScale = Math.Clamp(zoomScale * 0.86f, 0.80f, 1.40f);
         var ghostBasis = Basis.FromScale(new Vector3(ghostScale, 1.0f, ghostScale));
         foreach (var item in interaction.PreviewOrders)
         {
             var col = !item.PreviewValid
-                ? new Color(1.0f, 0.30f, 0.24f, 0.98f)
-                : (item.Mode == "detach" ? new Color(0.36f, 0.84f, 1.0f, 0.98f) : new Color(1.0f, 0.88f, 0.32f, 0.98f));
-            var guideCol = (item.GuideEnemyId >= 0 || item.GuideSiege)
-                ? new Color(1.0f, 0.30f, 0.22f, 0.98f)
-                : col;
-
-            if (float.IsFinite(item.GuideOrigin.X) && item.GuideOrigin.DistanceSquaredTo(item.TargetPos) > 1.0f)
-                AddGuideRibbon(item.GuideOrigin, item.TargetPos, guideCol, true, 10);
-
-            // Bold facing direction arrow at destination center so formation orientation reads at a glance
-            if (item.PreviewValid && float.IsFinite(item.TargetFacing))
-            {
-                var fDir = Vector2.FromAngle(item.TargetFacing);
-                AddGuideRibbon(item.TargetPos - fDir * 0.5f, item.TargetPos + fDir * (3.0f * zoomScale), col, true, 2);
-            }
+                ? new Color(1.0f, 0.30f, 0.24f, 0.96f)
+                : (item.Mode == "detach" ? new Color(0.36f, 0.84f, 1.0f, 0.96f) : new Color(0.95f, 0.86f, 0.48f, 0.94f));
 
             if (item.WorldSlots != null && item.WorldSlots.Length > 0)
             {
                 for (int i = 0; i < item.WorldSlots.Length && count < MaxMarkerProxies; i++)
                 {
                     var p = item.WorldSlots[i];
-                    mm.SetInstanceTransform(count, new Transform3D(ghostBasis, new Vector3(p.X, SampleOverlayY(p) - 0.10f, p.Y)));
+                    mm.SetInstanceTransform(count, new Transform3D(ghostBasis, new Vector3(p.X, SampleOverlayY(p), p.Y)));
                     mm.SetInstanceColor(count, col);
                     count++;
                 }
@@ -2130,15 +2161,13 @@ public partial class BattlefieldView3D : Node3D
                 {
                     var l = item.LocalSlots[i];
                     var p = item.TargetPos + new Vector2(l.X * c - l.Y * s, l.X * s + l.Y * c);
-                    mm.SetInstanceTransform(count, new Transform3D(ghostBasis, new Vector3(p.X, SampleOverlayY(p) - 0.10f, p.Y)));
+                    mm.SetInstanceTransform(count, new Transform3D(ghostBasis, new Vector3(p.X, SampleOverlayY(p), p.Y)));
                     mm.SetInstanceColor(count, col);
                     count++;
                 }
             }
         }
         mm.VisibleInstanceCount = count;
-        if (hasGeo) _overlayLinesIm.SurfaceEnd();
-        _overlayLinesMesh.Visible = hasGeo;
     }
 
     private void SyncFireLights(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM, float clockSec)

@@ -151,6 +151,32 @@ public partial class SimKernel : RefCounted
         _terrain.SetInfiniteMode(version, isFlat);
     }
 
+    public void SyncTerrainBridges(TerrainField terrain)
+    {
+        if (terrain == null) return;
+        if (_terrain.SyncedBridgeVersion == terrain.BridgeVersion) return;
+        var list = terrain.Bridges;
+        var arr = list.Count > 0 ? new TerrainFieldCs.BridgeData[list.Count] : Array.Empty<TerrainFieldCs.BridgeData>();
+        for (int i = 0; i < list.Count; i++)
+        {
+            var b = list[i];
+            arr[i] = new TerrainFieldCs.BridgeData
+            {
+                CenterX = b.Center.X,
+                CenterY = b.Center.Y,
+                HalfLength = b.HalfLength,
+                HalfWidth = b.HalfWidth,
+                AxisX = b.Axis.X,
+                AxisY = b.Axis.Y,
+                NormX = b.Normal.X,
+                NormY = b.Normal.Y,
+                DeckHeight = b.DeckHeight,
+                ArchHeight = b.IsStone ? 0.58f : 0.24f,
+            };
+        }
+        _terrain.SetBridges(terrain.BridgeVersion, arr);
+    }
+
     public bool HasTerrainChunk(int cx, int cy) => _terrain.HasChunk(cx, cy);
 
     public void RetainTerrainChunks(int[] coordinates) => _terrain.RetainChunks(coordinates);
@@ -176,7 +202,7 @@ public partial class SimKernel : RefCounted
         Rect2 allBounds,
         int fortCount,
         float[] fortFloats, // 12 floats per fort: cx,cy,ohw,ohh, bMinX,bMinY,bMaxX,bMaxY, cMinX,cMinY,cMaxX,cMaxY
-        int[] fortInts,     // 8 ints per fort: id, owner, isCamp, hasClear, wStart, wCnt, rStart, rCnt
+        int[] fortInts,     // 8 or 10 ints per fort: id, owner, isCamp, hasClear, wStart, wCnt, rStart, rCnt [, pStart, pCnt]
         int wallCount,
         float[] wallFloats, // 15 floats per wall
         int[] wallInts,     // 5 ints per wall: id, fortId, faction, kind, isBreached
@@ -184,7 +210,9 @@ public partial class SimKernel : RefCounted
         float[] rampFloats, // 14 floats per ramp
         int[] rampInts,     // 4 ints per ramp: id, fortId, isLadder, active
         int[] fortWallIds,
-        int[] fortRampIds)
+        int[] fortRampIds,
+        float[] polyX = null,
+        float[] polyY = null)
     {
         _fortresses.SyncedVersion = version;
         _fortresses.HasAllBounds = hasAllBounds;
@@ -193,11 +221,12 @@ public partial class SimKernel : RefCounted
         _fortresses.AllMaxX = allBounds.End.X;
         _fortresses.AllMaxY = allBounds.End.Y;
 
+        int fortIntStride = fortCount > 0 && fortInts.Length >= fortCount * 10 ? 10 : 8;
         var forts = new FortressFieldCs.FortressData[fortCount];
         for (int i = 0; i < fortCount; i++)
         {
             int fi = i * 12;
-            int ii = i * 8;
+            int ii = i * fortIntStride;
             forts[i] = new FortressFieldCs.FortressData
             {
                 Id = fortInts[ii],
@@ -208,6 +237,8 @@ public partial class SimKernel : RefCounted
                 WallCount = fortInts[ii + 5],
                 RampStart = fortInts[ii + 6],
                 RampCount = fortInts[ii + 7],
+                PolyStart = fortIntStride >= 10 ? fortInts[ii + 8] : 0,
+                PolyCount = fortIntStride >= 10 ? fortInts[ii + 9] : 0,
                 Cx = fortFloats[fi],
                 Cy = fortFloats[fi + 1],
                 OuterHw = fortFloats[fi + 2],
@@ -287,6 +318,8 @@ public partial class SimKernel : RefCounted
         _fortresses.Ramps = ramps;
         _fortresses.FortWallIds = fortWallIds;
         _fortresses.FortRampIds = fortRampIds;
+        _fortresses.PolyX = polyX ?? Array.Empty<float>();
+        _fortresses.PolyY = polyY ?? Array.Empty<float>();
     }
 
     public void SyncNavGrid(
@@ -646,7 +679,8 @@ public partial class SimKernel : RefCounted
                 EnemyWithinRanged = inSquadBytes[bi + 5],
                 UseFlowMarch = inSquadBytes[bi + 6],
                 RallyMarch = inSquadBytes[bi + 7],
-                HasLongGoal = inSquadBytes[bi + 8],
+                HasLongGoal = (byte)(inSquadBytes[bi + 8] & 1),
+                OnRoad = (byte)((inSquadBytes[bi + 8] & 2) != 0 ? 1 : 0),
             };
         }
 

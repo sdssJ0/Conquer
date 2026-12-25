@@ -48,6 +48,17 @@ public partial class TerrainField : RefCounted
         public Vector2 Normal;
     }
 
+    public sealed class BridgeDef
+    {
+        public Vector2 Center;
+        public float HalfLength; // Span across river (bank to bank)
+        public float HalfWidth;  // Roadway half-width
+        public Vector2 Axis;     // Unit vector across the river
+        public Vector2 Normal;   // Unit vector along the river
+        public float DeckHeight; // Base deck elevation (plus subtle arch at center)
+        public bool IsStone;
+    }
+
     public sealed class TerrainChunk
     {
         public Vector2I ChunkCoord;
@@ -182,6 +193,9 @@ public partial class TerrainField : RefCounted
     public Vector2[] RiverCenterline = Array.Empty<Vector2>();
     public float[] RiverHalfWidths = Array.Empty<float>();
     public readonly List<FordDef> Fords = new();
+    public readonly List<BridgeDef> Bridges = new();
+    public int BridgeVersion { get; private set; }
+    private readonly HashSet<Vector2I> _bridgeBasinsSynced = new();
 
     public Dictionary<Vector2I, Image> RoadMasks = new();
     public int RoadRevision;
@@ -255,6 +269,9 @@ public partial class TerrainField : RefCounted
     {
         RoadMasks.Clear();
         RoadRevision++;
+        Bridges.Clear();
+        _bridgeBasinsSynced.Clear();
+        BridgeVersion++;
         FieldMode = Mode.InfiniteStream;
         WorldGen = worldGen;
         MacroPlanner = macroPlanner;
@@ -295,6 +312,19 @@ public partial class TerrainField : RefCounted
         ulong t0 = Time.GetTicksUsec();
         var chunk = new TerrainChunk(coord);
         WorldGen?.FillChunk(chunk, MacroPlanner);
+        if (WorldGen?.Hydrology != null)
+        {
+            var bc = MacroHydrology.WorldToBasinCoord(chunk.Origin + Vector2.One * (ChunkSizeM * 0.5f));
+            if (_bridgeBasinsSynced.Add(bc))
+            {
+                var basin = WorldGen.Hydrology.GetOrBuildBasin(bc);
+                if (basin != null && basin.Bridges.Count > 0)
+                {
+                    Bridges.AddRange(basin.Bridges);
+                    BridgeVersion++;
+                }
+            }
+        }
         chunk.GenTimeMs = (Time.GetTicksUsec() - t0) / 1000.0f;
         chunk.LastAccessStamp = _accessClock;
         LastChunkGenMs = chunk.GenTimeMs;
@@ -619,7 +649,34 @@ public partial class TerrainField : RefCounted
         float d = GetWaterDepth(pos);
         return d > ShallowWaterMin && (RiverFrozen || d <= DeepWaterDepth);
     }
-    public bool IsPassable(Vector2 pos) => IsFlat || (!IsDeepWater(pos) && !IsCliff(pos));
+    public void AddBridge(BridgeDef bridge)
+    {
+        if (bridge == null) return;
+        Bridges.Add(bridge);
+        BridgeVersion++;
+    }
+
+    public bool TryGetBridgeDeckHeight(Vector2 pos, out float deckY)
+    {
+        for (int i = 0; i < Bridges.Count; i++)
+        {
+            var b = Bridges[i];
+            float dx = pos.X - b.Center.X;
+            float dy = pos.Y - b.Center.Y;
+            float along = dx * b.Axis.X + dy * b.Axis.Y;
+            if (MathF.Abs(along) > b.HalfLength) continue;
+            float across = dx * b.Normal.X + dy * b.Normal.Y;
+            if (MathF.Abs(across) > b.HalfWidth) continue;
+            float u = along / MathF.Max(1.0f, b.HalfLength);
+            float arch = (b.IsStone ? 0.58f : 0.24f) * MathF.Max(0.0f, 1.0f - u * u);
+            deckY = b.DeckHeight + arch;
+            return true;
+        }
+        deckY = 0.0f;
+        return false;
+    }
+
+    public bool IsPassable(Vector2 pos) => IsFlat || TryGetBridgeDeckHeight(pos, out _) || (!IsDeepWater(pos) && !IsCliff(pos));
 
     public Vector2 GetImpassableNormal(Vector2 pos)
     {
