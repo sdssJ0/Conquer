@@ -17,10 +17,12 @@ void vertex() {
 
 void fragment() {
 	vec4 src = texture(TEXTURE, UV);
-	if (src.a <= 0.005) {
+	if (src.a <= 0.015) {
 		discard;
 	}
-	vec3 col = src.rgb;
+	// TransparentBg + ClearColor + MSAA/Linear produces premultiplied RGB; un-premultiply cleanly
+	// before applying FoW tint so tree-canopy silhouettes have zero white or dark halo fringe!
+	vec3 col = clamp(src.rgb / max(src.a, 0.015), vec3(0.0), vec3(1.0));
 	float alpha = src.a;
 
 	if (apply_fog_tint && fog_rect.z > 0.0) {

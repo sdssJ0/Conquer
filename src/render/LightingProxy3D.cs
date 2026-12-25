@@ -56,6 +56,7 @@ public partial class LightingProxy3D : Node2D
 
     private WorldEnvironment _worldEnv;
     private Godot.Environment _envResource;
+    private Godot.Environment _overlayEnv;
     private Camera3D _terrainCam;
     private Camera3D _structuresCam;
     private Camera3D _canopyCam;
@@ -187,8 +188,8 @@ public partial class LightingProxy3D : Node2D
         _rubbleMat = MakeStoneShaderMat(stoneShader, new Color(0.49f, 0.45f, 0.39f), new Color(0.28f, 0.25f, 0.21f), 1.15f, 0.55f, 0.35f, false);
         _boulderMat = MakeStoneShaderMat(stoneShader, new Color(0.53f, 0.42f, 0.28f), new Color(0.35f, 0.28f, 0.19f), 0.70f, 0.0f, 0.0f, true);
 
-        _roofTerracottaMat = MakeRoofShaderMat(roofShader, new Color(0.75f, 0.36f, 0.22f), new Color(0.86f, 0.66f, 0.48f), new Color(0.45f, 0.20f, 0.12f), 2.15f, 1.45f);
-        _roofVillageMat = MakeRoofShaderMat(roofShader, new Color(0.69f, 0.47f, 0.28f), new Color(0.82f, 0.68f, 0.48f), new Color(0.44f, 0.29f, 0.16f), 1.85f, 1.25f);
+        _roofTerracottaMat = MakeRoofShaderMat(roofShader, new Color(0.58f, 0.24f, 0.13f), new Color(0.70f, 0.48f, 0.32f), new Color(0.36f, 0.14f, 0.08f), 2.15f, 1.45f);
+        _roofVillageMat = MakeRoofShaderMat(roofShader, new Color(0.54f, 0.35f, 0.19f), new Color(0.68f, 0.54f, 0.36f), new Color(0.34f, 0.21f, 0.11f), 1.85f, 1.25f);
 
         _terrainMat = new ShaderMaterial
         {
@@ -289,13 +290,30 @@ public partial class LightingProxy3D : Node2D
         _worldEnv = new WorldEnvironment { Name = "ProxyEnv", Environment = _envResource };
         _terrainViewport.AddChild(_worldEnv);
 
+        // Dedicated transparent-camera Environment for Structures & Canopies:
+        // BGMode.ClearColor (0,0,0,0) + SsaoEnabled = false eliminates 100% of white background bleed
+        // and SSAO far-plane depth-jump halos around roof & tree-canopy silhouettes!
+        _overlayEnv = new Godot.Environment
+        {
+            BackgroundMode = Godot.Environment.BGMode.ClearColor,
+            BackgroundColor = new Color(0.0f, 0.0f, 0.0f, 0.0f),
+            AmbientLightSource = Godot.Environment.AmbientSource.Color,
+            AmbientLightColor = new Color(0.40f, 0.54f, 0.78f),
+            AmbientLightEnergy = 0.28f,
+            TonemapMode = Godot.Environment.ToneMapper.Agx,
+            TonemapExposure = 1.0f,
+            SsaoEnabled = false,
+        };
+
         _terrainCam = MakeOrthoCam("ProxyTerrainCam", LayerTerrain);
         _terrainViewport.AddChild(_terrainCam);
 
         _structuresCam = MakeOrthoCam("ProxyStructuresCam", LayerStructures);
+        _structuresCam.Environment = _overlayEnv;
         _structuresViewport.AddChild(_structuresCam);
 
         _canopyCam = MakeOrthoCam("ProxyCanopyCam", LayerTrees);
+        _canopyCam.Environment = _overlayEnv;
         _canopyViewport.AddChild(_canopyCam);
 
         // Key Sun / Moon Light (Layers across all 3 camera cull masks so Structures & Trees receive sunlight!)
@@ -390,11 +408,11 @@ public partial class LightingProxy3D : Node2D
             shrubMesh, MaxShrubProxies, useColors: true,
             visualLayers: LayerStructures, shadowLayers: LayerTerrain);
 
-        // Compact tabletop-proportioned soldier & cavalry ShadowsOnly capsules (grounded by day, dramatic at dusk!)
+        // Compact tabletop-proportioned soldier & cavalry ShadowsOnly capsules (tight by day, stretched at dusk!)
         var soldierCapsule = new CapsuleMesh
         {
-            Radius = 0.34f,
-            Height = 1.28f,
+            Radius = 0.30f,
+            Height = 1.08f,
             RadialSegments = 6,
             Rings = 2,
             Material = _matteWhiteMat,
@@ -449,12 +467,14 @@ public partial class LightingProxy3D : Node2D
         AddChild(_compositeSprite);
 
         // 2D Composite Layer 2 (Z = 13): 3D masonry fortresses, villages, roadsides, boulders & shrubs (below units)
+        // PremultAlpha matches TransparentBg + ClearColor + MSAA/Linear output -> zero white or dark edge fringe!
         _structuresSprite = new Sprite2D
         {
             Name = "DioramaStructuresSprite",
             ZIndex = RenderConstants.ZStructure + 3, // 13: units on walls (Z=30) stand cleanly on top!
             Centered = true,
             TextureFilter = TextureFilterEnum.Linear,
+            Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha },
             Visible = Enabled,
         };
         AddChild(_structuresSprite);
@@ -618,13 +638,13 @@ public partial class LightingProxy3D : Node2D
         float night = st.NightFactor;
         var ld = st.LightDir;
 
-        // True solar elevation arc: steep midday sun (~55-59° -> compact crisp daytime shadows!),
-        // dipping gracefully to ~22-29° at Dawn/Dusk for dramatic golden-hour shadows, and ~44° moonlight.
+        // True solar elevation arc: high midday sun (~68-75° -> short, tight overhead daytime shadows!),
+        // dipping dramatically to ~20-28° at Dawn/Dusk (5x-7x longer golden shadows!), and ~48° moonlight.
         float t = Mathf.PosMod(timeOfDay, 1.0f);
         float dayU = Math.Clamp((t - 0.22f) / 0.56f, 0.0f, 1.0f);
         float sunArc = MathF.Sin(dayU * MathF.PI);
-        float dayElevDeg = Mathf.Lerp(18.0f, 59.0f, MathF.Pow(sunArc, 0.82f));
-        float elevDeg = Mathf.Lerp(dayElevDeg, 44.0f, night);
+        float dayElevDeg = Mathf.Lerp(15.0f, 75.0f, MathF.Pow(sunArc, 1.15f));
+        float elevDeg = Mathf.Lerp(dayElevDeg, 48.0f, night);
         float elevRad = elevDeg * (MathF.PI / 180.0f);
 
         var horiz = new Vector2(ld.X, ld.Y);
@@ -665,7 +685,7 @@ public partial class LightingProxy3D : Node2D
         _sunLight.LightColor = sunCol;
         _sunLight.LightEnergy = sunEnergy;
         _sunLight.ShadowBlur = Mathf.Lerp(1.25f, 2.45f, weatherSoften);
-        _sunLight.ShadowOpacity = Mathf.Lerp(0.95f, 0.54f, weatherSoften);
+        _sunLight.ShadowOpacity = Mathf.Lerp(0.95f, 0.54f, weatherSoften) * Mathf.Lerp(1.0f, 0.78f, night);
 
         // 2. Shadowless warm ochre bounce light for sculpted leeward rock facets
         var bounceCol = new Color(0.96f, 0.70f, 0.42f);
@@ -673,13 +693,18 @@ public partial class LightingProxy3D : Node2D
         _bounceLight.LightColor = bounceCol;
         _bounceLight.LightEnergy = bounceEnergy;
 
-        // 3. Deep cool cobalt ambient skylight (keeps shadows crisp & richly shaded under AgX!)
+        // 3. Deep cool cobalt ambient skylight (synced to both terrain and transparent overlay environments)
         var dayAmb = new Color(0.40f, 0.54f, 0.78f);
         var nightAmb = new Color(0.20f, 0.30f, 0.50f);
         var ambCol = dayAmb.Lerp(nightAmb, night);
         float ambEnergy = Mathf.Lerp(0.28f, 0.52f, weatherSoften) * Mathf.Lerp(1.0f, 0.70f, night);
         _envResource.AmbientLightColor = ambCol;
         _envResource.AmbientLightEnergy = ambEnergy;
+        if (_overlayEnv != null)
+        {
+            _overlayEnv.AmbientLightColor = ambCol;
+            _overlayEnv.AmbientLightEnergy = ambEnergy;
+        }
 
         // 4. Calibrate neutral_rgb under AgX tonemapping so flat sunlit meadow maps cleanly to ~1.0
         const float flatAlbedo = 0.88f;
@@ -1521,13 +1546,13 @@ public partial class LightingProxy3D : Node2D
             float lift;
             if (mounted)
             {
-                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(1.35f, 1.25f, 0.95f));
-                lift = 0.80f;
+                basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(1.30f, 1.18f, 0.92f));
+                lift = 0.68f;
             }
             else
             {
-                basis = Basis.FromScale(new Vector3(0.92f, 0.95f, 0.92f));
-                lift = 0.58f;
+                basis = Basis.FromScale(new Vector3(0.90f, 0.90f, 0.90f));
+                lift = 0.48f;
             }
             mm.SetInstanceTransform(count, new Transform3D(basis, new Vector3(sx, baseY + lift, sy)));
             count++;
