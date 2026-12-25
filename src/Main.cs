@@ -49,7 +49,10 @@ public partial class Main : Node2D
 
     public BattleWorld World { get; private set; }
     public BattlefieldView BattlefieldView { get; private set; }
+    public BattlefieldView3D BattlefieldView3D { get; private set; }
     public CameraController Camera { get; private set; }
+    public CameraController3D Camera3D { get; private set; }
+    public bool Is25DMode { get; private set; } = true;
     public CommandController CommandController { get; private set; }
     public HudOverlay Hud { get; private set; }
     public FortressPanel FortressPanel { get; private set; }
@@ -77,6 +80,8 @@ public partial class Main : Node2D
     private Vector2 _lastFortressScanCenter = Vector2.Inf;
     private float _lastFortressScanRadius;
     private int _terrainDebugView;
+    private int _lastAtmoVer3D = -1;
+    private BattleWorld _lastAtmoWorld3D;
 
     public override void _Ready()
     {
@@ -88,11 +93,17 @@ public partial class Main : Node2D
         AddChild(Camera);
         Camera.Zoom = new Vector2(0.70f, 0.70f);
 
+        Camera3D = new CameraController3D { Name = "CameraController3D", Terrain = World.Terrain };
+        AddChild(Camera3D);
+
         BattlefieldView = new BattlefieldView { Name = "BattlefieldView" };
         AddChild(BattlefieldView);
         BattlefieldView.TerrainLayer.BackgroundStreaming = true;
         BattlefieldView.Setup(World);
         SetInkWater(InkWaterEnabled);
+
+        BattlefieldView3D = new BattlefieldView3D { Name = "BattlefieldView3D" };
+        AddChild(BattlefieldView3D);
 
         CommandController = new CommandController
         {
@@ -133,7 +144,7 @@ public partial class Main : Node2D
         Hud.CycleWeatherRequested += OnCycleWeather;
         Hud.ToggleLighting3DRequested += OnToggleLighting3D;
         Hud.SetLighting3DButtonState(BattlefieldView.Lighting3DEnabled);
-        Hud.MinimapFocusRequested += pos => Camera.FocusOnMeters(pos);
+        Hud.MinimapFocusRequested += pos => FocusActiveCamera(pos);
         Hud.MinimapMoveRequested += OnMinimapMoveRequested;
         Hud.EventDialogOpened += OnEventDialogOpened;
         Hud.EventDialogClosed += OnEventDialogClosed;
@@ -189,9 +200,50 @@ public partial class Main : Node2D
         MenuOverlay.QuitRequested += OnQuitGame;
 
         SelectInitialSquad();
+        Set25DMode(true);
         var ist = CommandController.BuildInteractionState();
-        BattlefieldView.Sync(World, ist, ist, Camera.GetCenterMeters(), Camera.GetViewHalfExtentsMeters(), Camera.Zoom.X, false);
+        BattlefieldView.Sync(World, ist, ist, GetActiveCameraCenterM(), GetActiveViewHalfM(), GetActiveCameraZoom(), false);
         OpenMainMenu();
+    }
+
+    public Vector2 GetActiveCameraCenterM() =>
+        Is25DMode && Camera3D != null ? Camera3D.GetCenterMeters() : Camera.GetCenterMeters();
+
+    public Vector2 GetActiveViewHalfM() =>
+        Is25DMode && Camera3D != null ? Camera3D.GetViewHalfExtentsMeters() : Camera.GetViewHalfExtentsMeters();
+
+    public float GetActiveCameraZoom() =>
+        Is25DMode && Camera3D != null ? Camera3D.GetEquivalentZoom2D() : Camera.Zoom.X;
+
+    public void FocusActiveCamera(Vector2 targetM)
+    {
+        Camera?.FocusOnMeters(targetM);
+        Camera3D?.FocusOnMeters(targetM);
+    }
+
+    public void Set25DMode(bool enabled)
+    {
+        Is25DMode = enabled;
+        if (Camera3D != null)
+        {
+            Camera3D.Terrain = World?.Terrain;
+            Camera3D.SetActive(enabled);
+        }
+        if (BattlefieldView3D != null)
+            BattlefieldView3D.SetActive(enabled);
+        if (BattlefieldView != null)
+        {
+            BattlefieldView.Visible = !enabled;
+            BattlefieldView.SetLighting3DEnabled(!enabled);
+        }
+        if (Camera != null)
+            Camera.Enabled = !enabled;
+        if (CommandController != null)
+            CommandController.CustomMouseWorldMetersProvider = enabled && Camera3D != null
+                ? () => Camera3D.GetMouseWorldMeters()
+                : null;
+        _lastAtmoVer3D = -1;
+        Hud?.SetLighting3DButtonState(enabled || (BattlefieldView?.Lighting3DEnabled ?? false));
     }
 
     private void SelectInitialSquad()
@@ -246,6 +298,16 @@ public partial class Main : Node2D
             else if (kev.Keycode == Key.F10 && Hud.Visible)
             {
                 OnToggleLighting3D();
+                GetViewport().SetInputAsHandled();
+            }
+            else if (kev.Keycode == Key.F11 && Hud.Visible)
+            {
+                var curCenter = GetActiveCameraCenterM();
+                Set25DMode(!Is25DMode);
+                FocusActiveCamera(curCenter);
+                Hud.ShowRosterNotice(World, Is25DMode
+                    ? "已切换至真 2.5D 立体战场（Q/E 或 Alt+中键旋转镜头）[F11]"
+                    : "已切换回 2D 正俯视战场 [F11]");
                 GetViewport().SetInputAsHandled();
             }
             else if (kev.Keycode == Key.F8)
@@ -347,9 +409,11 @@ public partial class Main : Node2D
             }
         }
 
-        var camCenterM = Camera.GetCenterMeters();
-        var viewHalfM = Camera.GetViewHalfExtentsMeters();
-        AudioEngine?.UpdateListener(World, camCenterM, Camera.Zoom.X, TimeScale > 0.0f && !MenuOverlay.IsOpen, dt);
+        if (Camera3D != null) Camera3D.Terrain = World.Terrain;
+        var camCenterM = GetActiveCameraCenterM();
+        var viewHalfM = GetActiveViewHalfM();
+        float activeZoom = GetActiveCameraZoom();
+        AudioEngine?.UpdateListener(World, camCenterM, activeZoom, TimeScale > 0.0f && !MenuOverlay.IsOpen, dt);
 
         if (World.IsInfiniteWorld) World.UpdateEncounterCamera(camCenterM, true);
         if (World.IsInfiniteWorld && World.MacroPlanner != null)
@@ -367,7 +431,17 @@ public partial class Main : Node2D
         CommandController.PruneInvalidSelections();
         float renderSimTime = World.SimTime + MathF.Min(_accumulator, BattleWorld.FixedDt);
         var ist = CommandController.BuildInteractionState();
-        BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfM, Camera.Zoom.X, TimeScale <= 0.0f, true, renderSimTime);
+        BattlefieldView.Sync(World, ist, ist, camCenterM, viewHalfM, activeZoom, TimeScale <= 0.0f, true, renderSimTime);
+        if (Is25DMode && BattlefieldView3D != null)
+        {
+            if (World.EnvClock != null && (World != _lastAtmoWorld3D || World.EnvClock.Version != _lastAtmoVer3D))
+            {
+                _lastAtmoWorld3D = World;
+                _lastAtmoVer3D = World.EnvClock.Version;
+                BattlefieldView3D.SyncAtmosphere(World.EnvClock.SampleVisualState(), (WorldClock.Weather)World.EnvClock.WeatherState, World.EnvClock.TimeOfDay);
+            }
+            BattlefieldView3D.Sync(World, BattlefieldView.TerrainLayer, BattlefieldView.ForestCanopy, BattlefieldView.FogOfWarLayer, ist, camCenterM, viewHalfM, renderSimTime);
+        }
         float rMs = BattlefieldView.LastRenderSyncMs;
         _avgRenderSyncMs = _avgRenderSyncMs <= 0.0f ? rMs : Mathf.Lerp(_avgRenderSyncMs, rMs, 0.15f);
 
@@ -426,6 +500,14 @@ public partial class Main : Node2D
 
     private void OnToggleLighting3D()
     {
+        if (Is25DMode)
+        {
+            var curCenter = GetActiveCameraCenterM();
+            Set25DMode(false);
+            FocusActiveCamera(curCenter);
+            Hud?.ShowRosterNotice(World, "已切换回 2D 俯视战场（按 F11 可重新开启 2.5D 立体战场）");
+            return;
+        }
         if (BattlefieldView == null) return;
         bool next = !BattlefieldView.Lighting3DEnabled;
         BattlefieldView.SetLighting3DEnabled(next);
@@ -493,6 +575,7 @@ public partial class Main : Node2D
         CommandController.InputBlocked = true;
         CommandController.CancelPointerGestures();
         Camera.InputBlocked = true;
+        if (Camera3D != null) Camera3D.InputBlocked = true;
         Hud.Visible = false;
         if (FortressPanel != null) FortressPanel.Visible = false;
         if (SandboxPanel != null) SandboxPanel.Visible = false;
@@ -637,6 +720,7 @@ public partial class Main : Node2D
             CommandController.InputBlocked = true;
             CommandController.CancelPointerGestures();
             Camera.InputBlocked = true;
+            if (Camera3D != null) Camera3D.InputBlocked = true;
             MenuOverlay.ShowPauseMenu(CurrentMapMode);
         }
     }
@@ -649,6 +733,7 @@ public partial class Main : Node2D
         Hud.Visible = true;
         CommandController.InputBlocked = false;
         Camera.InputBlocked = false;
+        if (Camera3D != null) Camera3D.InputBlocked = false;
         TimeScale = 1.0f;
         _lastNonzeroSpeed = 1.0f;
     }
@@ -659,6 +744,7 @@ public partial class Main : Node2D
         Hud.Visible = true;
         CommandController.InputBlocked = false;
         Camera.InputBlocked = false;
+        if (Camera3D != null) Camera3D.InputBlocked = false;
         TimeScale = _speedBeforeMenu;
     }
 
@@ -669,6 +755,7 @@ public partial class Main : Node2D
         Hud.Visible = true;
         CommandController.InputBlocked = false;
         Camera.InputBlocked = false;
+        if (Camera3D != null) Camera3D.InputBlocked = false;
         TimeScale = 1.0f;
         _lastNonzeroSpeed = 1.0f;
     }
@@ -681,6 +768,7 @@ public partial class Main : Node2D
         Hud.Visible = true;
         CommandController.InputBlocked = false;
         Camera.InputBlocked = false;
+        if (Camera3D != null) Camera3D.InputBlocked = false;
         TimeScale = 1.0f;
         _lastNonzeroSpeed = 1.0f;
     }
@@ -712,18 +800,18 @@ public partial class Main : Node2D
         int cnt = 0;
         foreach (var sq in World.Squads)
             if (sq.Faction == 0 && World.GetSquadAliveCount(sq.Id) > 0) { sumPos += sq.AnchorPos; cnt++; }
-        if (cnt > 0) Camera.FocusOnMeters(sumPos / cnt);
+        if (cnt > 0) FocusActiveCamera(sumPos / cnt);
     }
 
     private void OnFocusEnemyFort()
     {
-        var info = World.GetNearestEnemyFortressInfo(Camera.GetCenterMeters());
-        if (info.Found && info.Discovered) Camera.FocusOnMeters(info.Pos);
+        var info = World.GetNearestEnemyFortressInfo(GetActiveCameraCenterM());
+        if (info.Found && info.Discovered) FocusActiveCamera(info.Pos);
     }
 
     private void OnSelectNearestFortress()
     {
-        int fid = CommandController.ActionSelectNearestFriendlyFortress(Camera.GetCenterMeters());
+        int fid = CommandController.ActionSelectNearestFriendlyFortress(GetActiveCameraCenterM());
         if (fid != -1 && FortressPanel != null) FortressPanel.UpdatePanel(World, CommandController, true);
     }
 
@@ -746,6 +834,13 @@ public partial class Main : Node2D
         Camera.Zoom = CurrentMapMode == (int)MapMode.SandboxLab ? new Vector2(0.56f, 0.56f)
             : CurrentMapMode == (int)MapMode.FlatSandbox ? new Vector2(0.78f, 0.78f)
             : new Vector2(0.70f, 0.70f);
+        if (Camera3D != null)
+        {
+            Camera3D.Terrain = World.Terrain;
+            Camera3D.FocusOnMeters(Vector2.Zero);
+            Camera3D.SetDistanceImmediate(94.0f);
+            Camera3D.SetYawImmediate(0.0f);
+        }
         SandboxPanel?.UpdatePanel(World, true);
     }
 

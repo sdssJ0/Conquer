@@ -40,6 +40,7 @@ public partial class CommandController : Node
 
     public BattleWorld World;
     public Node2D Renderer;
+    public Func<Vector2> CustomMouseWorldMetersProvider;
     public bool InputBlocked;
 
     public SelectionMode Mode = SelectionMode.Squad;
@@ -234,7 +235,9 @@ public partial class CommandController : Node
     }
 
     public Vector2 GetMouseWorldMeters() =>
-        Renderer != null ? Renderer.GetGlobalMousePosition() / Pxm : Vector2.Zero;
+        CustomMouseWorldMetersProvider != null
+            ? CustomMouseWorldMetersProvider()
+            : (Renderer != null ? Renderer.GetGlobalMousePosition() / Pxm : Vector2.Zero);
 
     public Squad GetHoveredPlayerSquad()
     {

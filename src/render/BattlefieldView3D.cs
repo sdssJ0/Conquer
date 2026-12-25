@@ -1,0 +1,1832 @@
+using System;
+using System.Collections.Generic;
+using Conquerer.Data;
+using Conquerer.Sim;
+using Godot;
+
+namespace Conquerer.Render;
+
+/// <summary>
+/// Stage 1 True 2.5D Single-Viewport Miniature Wargame Battlefield Renderer.
+/// Renders everything natively in ONE shared Forward+ World3D with ZERO 2D/3D SubViewport lag:
+///   - Velvety olive meadow terrain + dirt roads + animated optical 3D rivers + Fog of War
+///   - Monumental ~7.8m world-locked jittered-hex sculpted sandstone monolith mountains
+///   - Procedural masonry limestone fortresses, crenellated towers, terracotta-roof houses, villages &amp; roadsides
+///   - Round sculpted broadleaf canopies, 3-tier alpine pines, dark trunks &amp; gentle wind sway
+///   - Cliff-foot sandstone boulders &amp; clustered meadow shrubs
+///   - 4 distinct low-poly 3D miniature wargame soldier figurines (Infantry / Archer / Cavalry+General / Spearman)
+///   - 3D selection rings, RMB formation preview dots, and 3D parabolic flying arrows
+/// </summary>
+public partial class BattlefieldView3D : Node3D
+{
+    private const float TerrainMarginM = 84.0f;
+    private const float TerrainStepM = 2.0f;
+    private const float TerrainRebuildShiftM = 18.0f;
+    private const int MaxTreeProxies = 4096;
+    private const int MaxPineProxies = 2048;
+    private const int MaxBoulderProxies = 768;
+    private const int MaxShrubProxies = 1024;
+    private const int MaxSoldierProxies = 10000;
+    private const int MaxArrowProxies = 1024;
+    private const int MaxMarkerProxies = 4096;
+    private const int FireLightPoolSize = 12;
+
+    public bool Active { get; private set; } = true;
+    public float LastSyncMs { get; private set; }
+    public int ActiveTreeCount { get; private set; }
+    public int ActivePineCount { get; private set; }
+    public int ActiveBoulderCount { get; private set; }
+    public int ActiveShrubCount { get; private set; }
+    public int ActiveSoldierCount { get; private set; }
+    public int ActiveFireCount { get; private set; }
+
+    private WorldEnvironment _worldEnv;
+    private Godot.Environment _envResource;
+    private ProceduralSkyMaterial _skyMat;
+    private DirectionalLight3D _sunLight;
+    private DirectionalLight3D _bounceLight;
+    private readonly OmniLight3D[] _fireLights = new OmniLight3D[FireLightPoolSize];
+
+    private MeshInstance3D _terrainMesh;
+    private ArrayMesh _terrainArrayMesh;
+    private ShaderMaterial _terrainMat;
+    private MeshInstance3D _rockMesh;
+    private ArrayMesh _rockArrayMesh;
+    private ShaderMaterial _rockMat;
+
+    private Node3D _fortressRoot;
+    private Node3D _villageRoot;
+    private Node3D _roadsideRoot;
+
+    private MultiMeshInstance3D _treeBatch;
+    private MultiMeshInstance3D _pineBatch;
+    private MultiMeshInstance3D _trunkBatch;
+    private MultiMeshInstance3D _boulderBatch;
+    private MultiMeshInstance3D _shrubBatch;
+
+    private readonly MultiMeshInstance3D[] _unitBatches = new MultiMeshInstance3D[4];
+    private MultiMeshInstance3D _arrowBatch;
+    private MultiMeshInstance3D _selectRingBatch;
+    private MultiMeshInstance3D _previewDotBatch;
+
+    private ShaderMaterial _stoneWallMat;
+    private ShaderMaterial _stoneTrimMat;
+    private ShaderMaterial _rubbleMat;
+    private ShaderMaterial _boulderMat;
+    private ShaderMaterial _roofTerracottaMat;
+    private ShaderMaterial _roofVillageMat;
+    private ShaderMaterial _canopyMat;
+    private ShaderMaterial _pineCanopyMat;
+    private ShaderMaterial _shrubMat;
+    private StandardMaterial3D _timberMat;
+    private StandardMaterial3D _trunkMat;
+    private StandardMaterial3D _bannerMat;
+    private StandardMaterial3D _waterWellMat;
+    private StandardMaterial3D _unitPawnMat;
+    private StandardMaterial3D _arrowMat;
+    private StandardMaterial3D _ringMat;
+    private StandardMaterial3D _previewMat;
+
+    private Vector3 _lastSunDir = Vector3.Zero;
+    private Vector2 _lastTerrainCenter = new(float.NaN, float.NaN);
+    private float _lastTerrainHalfSpan = -1.0f;
+    private TerrainField _lastTerrainRef;
+    private int _lastLandformVer = -1;
+    private int _lastStructureVer = -1;
+    private int _lastFortCount = -1;
+    private int _lastVillageVer = -1;
+    private int _lastRoadsideVer = -1;
+    private int _lastTreeVer = -1;
+    private Vector4 _lastFogRect;
+    private bool _lastFogEnabled;
+
+    // Zero-GC reusable terrain buffers
+    private int _bufGridN;
+    private Vector3[] _verts = Array.Empty<Vector3>();
+    private Vector3[] _norms = Array.Empty<Vector3>();
+    private float[] _heights = Array.Empty<float>();
+    private Color[] _colors = Array.Empty<Color>();
+    private int[] _indices = Array.Empty<int>();
+    private byte[] _maskBytes = Array.Empty<byte>();
+    private Image _maskImg;
+    private ImageTexture _maskTex;
+    private ImageTexture _flatMaskTex;
+
+    // Zero-GC reusable macro-slab rock outcrop buffers
+    private int _hexBufCols, _hexBufRows;
+    private Vector3[] _hexVerts = Array.Empty<Vector3>();
+    private float[] _hexRawH = Array.Empty<float>();
+    private float[] _hexRock = Array.Empty<float>();
+    private float[] _hexCurv = Array.Empty<float>();
+    private float[] _hexAo = Array.Empty<float>();
+    private readonly List<Vector3> _rockTriVerts = new(8192);
+    private readonly List<Vector3> _rockTriNorms = new(8192);
+    private readonly List<Color> _rockTriCols = new(8192);
+
+    private readonly List<Rect2> _fortFlatBounds = new(16);
+    private readonly List<Vector2> _villageCenters = new(16);
+    private readonly List<Vector4> _treeScratch = new(1024);
+    private readonly List<(Vector3 Pos, Color Col, float Energy, float Range, float Priority)> _fireScratch = new(32);
+    private readonly HashSet<int> _selectedSquadSet = new();
+    private readonly HashSet<int> _selectedSoldierSet = new();
+
+    private static readonly Color[] UnitColors = FactionDefs.BuildUnitColorPalette(
+        RenderConstants.ColorMoraleShakenTint, RenderConstants.ColorMoraleRoutTint);
+
+    private static readonly Color[] TreePalette =
+    {
+        new(0.28f, 0.41f, 0.11f),
+        new(0.23f, 0.36f, 0.09f),
+        new(0.35f, 0.47f, 0.13f),
+        new(0.21f, 0.33f, 0.09f),
+        new(0.26f, 0.38f, 0.10f),
+    };
+
+    private static readonly Color[] PinePalette =
+    {
+        new(0.14f, 0.27f, 0.11f),
+        new(0.17f, 0.31f, 0.12f),
+        new(0.12f, 0.23f, 0.10f),
+    };
+
+    private static readonly Color[] ShrubPalette =
+    {
+        new(0.30f, 0.42f, 0.12f),
+        new(0.37f, 0.46f, 0.14f),
+        new(0.25f, 0.37f, 0.10f),
+    };
+
+    public BattlefieldView3D()
+    {
+        Name = "BattlefieldView3D";
+
+        _timberMat = MakeMatte(new Color(0.45f, 0.30f, 0.18f), 0.90f);
+        _trunkMat = MakeMatte(new Color(0.34f, 0.23f, 0.14f), 0.94f);
+        _bannerMat = MakeMatte(new Color(0.76f, 0.25f, 0.17f), 0.86f);
+        _waterWellMat = MakeMatte(new Color(0.24f, 0.44f, 0.48f), 0.65f);
+        _unitPawnMat = new StandardMaterial3D
+        {
+            VertexColorUseAsAlbedo = true,
+            Roughness = 0.72f,
+            Metallic = 0.08f,
+        };
+        _arrowMat = new StandardMaterial3D
+        {
+            VertexColorUseAsAlbedo = true,
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+        };
+        _ringMat = new StandardMaterial3D
+        {
+            VertexColorUseAsAlbedo = true,
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            NoDepthTest = false,
+        };
+        _previewMat = new StandardMaterial3D
+        {
+            VertexColorUseAsAlbedo = true,
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+        };
+
+        var stoneShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_stone_diorama.gdshader");
+        var roofShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_roof_diorama.gdshader");
+        var canopyShader = ResourceLoader.Load<Shader>("res://assets/shaders/proxy_canopy_diorama.gdshader");
+
+        _stoneWallMat = MakeStoneShaderMat(stoneShader, new Color(0.67f, 0.63f, 0.55f), new Color(0.40f, 0.37f, 0.31f), 0.78f, 0.48f, 0.24f, false);
+        _stoneTrimMat = MakeStoneShaderMat(stoneShader, new Color(0.56f, 0.52f, 0.45f), new Color(0.33f, 0.30f, 0.25f), 0.90f, 0.52f, 0.28f, false);
+        _rubbleMat = MakeStoneShaderMat(stoneShader, new Color(0.49f, 0.45f, 0.39f), new Color(0.28f, 0.25f, 0.21f), 1.15f, 0.55f, 0.35f, false);
+        _boulderMat = MakeStoneShaderMat(stoneShader, new Color(0.62f, 0.52f, 0.37f), new Color(0.40f, 0.33f, 0.23f), 0.70f, 0.0f, 0.0f, true);
+
+        _roofTerracottaMat = MakeRoofShaderMat(roofShader, new Color(0.62f, 0.26f, 0.14f), new Color(0.74f, 0.52f, 0.35f), new Color(0.38f, 0.15f, 0.08f), 2.15f, 1.45f);
+        _roofVillageMat = MakeRoofShaderMat(roofShader, new Color(0.58f, 0.38f, 0.21f), new Color(0.72f, 0.57f, 0.38f), new Color(0.36f, 0.22f, 0.12f), 1.85f, 1.25f);
+
+        _terrainMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/terrain_25d_diorama.gdshader"),
+        };
+        var flatImg = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 128 });
+        _flatMaskTex = ImageTexture.CreateFromImage(flatImg);
+        _terrainMat.SetShaderParameter("surface_mask_tex", _flatMaskTex);
+
+        _rockMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/rock_25d_monolith.gdshader"),
+        };
+
+        _canopyMat = new ShaderMaterial { Shader = canopyShader };
+        _canopyMat.SetShaderParameter("facet_strength", 0.76f);
+        _canopyMat.SetShaderParameter("wind_strength", 0.10f);
+        _canopyMat.SetShaderParameter("is_conifer", 0.0f);
+
+        _pineCanopyMat = new ShaderMaterial { Shader = canopyShader };
+        _pineCanopyMat.SetShaderParameter("facet_strength", 0.84f);
+        _pineCanopyMat.SetShaderParameter("wind_strength", 0.07f);
+        _pineCanopyMat.SetShaderParameter("is_conifer", 1.0f);
+
+        _shrubMat = new ShaderMaterial { Shader = canopyShader };
+        _shrubMat.SetShaderParameter("facet_strength", 0.72f);
+        _shrubMat.SetShaderParameter("wind_strength", 0.03f);
+        _shrubMat.SetShaderParameter("is_conifer", 0.0f);
+
+        // Sky + AgX + crisp tight SSAO + subtle atmospheric depth haze
+        _skyMat = new ProceduralSkyMaterial
+        {
+            SkyTopColor = new Color(0.38f, 0.56f, 0.82f),
+            SkyHorizonColor = new Color(0.76f, 0.81f, 0.82f),
+            GroundBottomColor = new Color(0.34f, 0.38f, 0.24f),
+            GroundHorizonColor = new Color(0.66f, 0.70f, 0.62f),
+        };
+        _envResource = new Godot.Environment
+        {
+            BackgroundMode = Godot.Environment.BGMode.Sky,
+            Sky = new Sky { SkyMaterial = _skyMat },
+            AmbientLightSource = Godot.Environment.AmbientSource.Color,
+            AmbientLightColor = new Color(0.44f, 0.58f, 0.80f),
+            AmbientLightEnergy = 0.38f,
+            TonemapMode = Godot.Environment.ToneMapper.Agx,
+            TonemapExposure = 1.0f,
+            SsaoEnabled = true,
+            SsaoRadius = 1.25f,
+            SsaoIntensity = 1.25f,
+            SsaoPower = 1.65f,
+            SsaoDetail = 0.65f,
+            SsaoHorizon = 0.07f,
+            SsaoSharpness = 0.86f,
+            FogEnabled = true,
+            FogMode = Godot.Environment.FogModeEnum.Depth,
+            FogLightColor = new Color(0.76f, 0.80f, 0.76f),
+            FogLightEnergy = 0.85f,
+            FogDepthBegin = 185.0f,
+            FogDepthEnd = 460.0f,
+            FogDepthCurve = 1.15f,
+        };
+        _worldEnv = new WorldEnvironment { Name = "WorldEnv25D", Environment = _envResource };
+        AddChild(_worldEnv);
+
+        // PSSM 4-split perspective directional sunlight: razor-sharp close to camera + wide valley reach!
+        _sunLight = new DirectionalLight3D
+        {
+            Name = "SunLight25D",
+            LightColor = new Color(1.0f, 0.92f, 0.78f),
+            LightEnergy = 1.85f,
+            ShadowEnabled = true,
+            DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel4Splits,
+            DirectionalShadowMaxDistance = 360.0f,
+            DirectionalShadowSplit1 = 0.12f,
+            DirectionalShadowSplit2 = 0.28f,
+            DirectionalShadowSplit3 = 0.56f,
+            DirectionalShadowBlendSplits = true,
+            ShadowBias = 0.03f,
+            ShadowNormalBias = 0.85f,
+            ShadowBlur = 1.20f,
+            ShadowOpacity = 0.92f,
+        };
+        AddChild(_sunLight);
+
+        // Warm ochre shadowless bounce fill for sculpted leeward cliff faces
+        _bounceLight = new DirectionalLight3D
+        {
+            Name = "BounceLight25D",
+            LightColor = new Color(0.96f, 0.72f, 0.46f),
+            LightEnergy = 0.24f,
+            ShadowEnabled = false,
+        };
+        AddChild(_bounceLight);
+
+        for (int i = 0; i < FireLightPoolSize; i++)
+        {
+            var omni = new OmniLight3D
+            {
+                Name = $"Fire25D_{i}",
+                Visible = false,
+                LightColor = new Color(1.0f, 0.50f, 0.16f),
+                LightEnergy = 4.2f,
+                OmniRange = 28.0f,
+                OmniAttenuation = 1.15f,
+                ShadowEnabled = false,
+            };
+            AddChild(omni);
+            _fireLights[i] = omni;
+        }
+
+        _terrainArrayMesh = new ArrayMesh();
+        _terrainMesh = new MeshInstance3D
+        {
+            Name = "Terrain25DMesh",
+            Mesh = _terrainArrayMesh,
+            MaterialOverride = _terrainMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+        };
+        AddChild(_terrainMesh);
+
+        _rockArrayMesh = new ArrayMesh();
+        _rockMesh = new MeshInstance3D
+        {
+            Name = "MonolithRock25DMesh",
+            Mesh = _rockArrayMesh,
+            MaterialOverride = _rockMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
+            Visible = false,
+        };
+        AddChild(_rockMesh);
+
+        _fortressRoot = new Node3D { Name = "Fortresses25D" };
+        AddChild(_fortressRoot);
+        _villageRoot = new Node3D { Name = "Villages25D" };
+        AddChild(_villageRoot);
+        _roadsideRoot = new Node3D { Name = "Roadsides25D" };
+        AddChild(_roadsideRoot);
+
+        // Foliage & micro-prop MultiMeshes (single scene -> no shadow twins needed!)
+        _treeBatch = CreateBatch("BroadleafTrees25D", BuildBroadleafCrownMesh(_canopyMat), MaxTreeProxies, true);
+        _pineBatch = CreateBatch("AlpinePines25D", BuildPineCrownMesh(_pineCanopyMat), MaxPineProxies, true);
+        _trunkBatch = CreateBatch("TreeTrunks25D", new CylinderMesh { TopRadius = 0.13f, BottomRadius = 0.22f, Height = 1.0f, RadialSegments = 6, Material = _trunkMat }, MaxTreeProxies, false);
+        _boulderBatch = CreateBatch("Boulders25D", BuildBoulderMesh(_boulderMat), MaxBoulderProxies, true);
+        _shrubBatch = CreateBatch("Shrubs25D", BuildShrubMesh(_shrubMat), MaxShrubProxies, true);
+
+        // 4 distinct miniature wargame 3D unit figurines!
+        Mesh[] unitMeshes =
+        {
+            BuildInfantryPawnMesh(_unitPawnMat),
+            BuildArcherPawnMesh(_unitPawnMat),
+            BuildCavalryPawnMesh(_unitPawnMat),
+            BuildSpearmanPawnMesh(_unitPawnMat),
+        };
+        int[] unitCaps = { MaxSoldierProxies, MaxSoldierProxies, MaxSoldierProxies / 2, MaxSoldierProxies };
+        string[] unitNames = { "Units25D_Infantry", "Units25D_Archer", "Units25D_Cavalry", "Units25D_Spearman" };
+        for (int u = 0; u < 4; u++)
+            _unitBatches[u] = CreateBatch(unitNames[u], unitMeshes[u], unitCaps[u], true);
+
+        // 3D Parabolic arrows, golden selection rings & formation preview dots
+        var arrowMesh = new BoxMesh { Size = new Vector3(1.05f, 0.09f, 0.09f), Material = _arrowMat };
+        _arrowBatch = CreateBatch("Arrows25D", arrowMesh, MaxArrowProxies, true, castShadow: false);
+
+        var ringMesh = BuildRingMesh(_ringMat, 0.58f, 0.44f, 12);
+        _selectRingBatch = CreateBatch("SelectionRings25D", ringMesh, MaxMarkerProxies, true, castShadow: false);
+
+        var dotMesh = new CylinderMesh { TopRadius = 0.36f, BottomRadius = 0.36f, Height = 0.08f, RadialSegments = 8, Material = _previewMat };
+        _previewDotBatch = CreateBatch("PreviewDots25D", dotMesh, MaxMarkerProxies, true, castShadow: false);
+    }
+
+    public override void _Ready()
+    {
+        var vp = GetViewport();
+        if (vp != null) vp.Msaa3D = Viewport.Msaa.Msaa2X;
+    }
+
+    public void SetActive(bool active)
+    {
+        Active = active;
+        Visible = active;
+        if (_worldEnv != null) _worldEnv.Environment = active ? _envResource : null;
+    }
+
+    private MultiMeshInstance3D CreateBatch(string name, Mesh mesh, int capacity, bool useColors, bool castShadow = true)
+    {
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = useColors,
+            Mesh = mesh,
+            InstanceCount = capacity,
+            VisibleInstanceCount = 0,
+        };
+        var batch = new MultiMeshInstance3D
+        {
+            Name = name,
+            Multimesh = mm,
+            CastShadow = castShadow
+                ? GeometryInstance3D.ShadowCastingSetting.On
+                : GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+        AddChild(batch);
+        return batch;
+    }
+
+    public void SyncAtmosphere(WorldClock.VisualState st, WorldClock.Weather weather, float timeOfDay)
+    {
+        if (_sunLight == null || _bounceLight == null || _envResource == null) return;
+
+        float night = st.NightFactor;
+        var ld = st.LightDir;
+
+        // Tilted 2.5D solar elevation: 46–54° crisp sculptural daytime sun (short soldier shadows + bold cliff relief!),
+        // dipping to 18–25° golden dusk/dawn, and 44° cool silver moonlight.
+        float t = Mathf.PosMod(timeOfDay, 1.0f);
+        float dayU = Math.Clamp((t - 0.22f) / 0.56f, 0.0f, 1.0f);
+        float sunArc = MathF.Sin(dayU * MathF.PI);
+        float dayElevDeg = Mathf.Lerp(17.0f, 54.0f, MathF.Pow(sunArc, 0.85f));
+        float elevDeg = Mathf.Lerp(dayElevDeg, 44.0f, night);
+        float elevRad = elevDeg * (MathF.PI / 180.0f);
+
+        var horiz = new Vector2(ld.X, ld.Y);
+        if (horiz.LengthSquared() < 1e-4f) horiz = new Vector2(-0.55f, -0.83f);
+        horiz = horiz.Normalized();
+        float cosE = MathF.Cos(elevRad);
+        float sinE = MathF.Sin(elevRad);
+        var toLight = new Vector3(horiz.X * cosE, sinE, horiz.Y * cosE).Normalized();
+        var toBounce = new Vector3(-horiz.X * 0.9135f, 0.4067f, -horiz.Y * 0.9135f).Normalized();
+
+        if (_lastSunDir == Vector3.Zero || toLight.AngleTo(_lastSunDir) >= 0.012f)
+        {
+            _lastSunDir = toLight;
+            _sunLight.LookAtFromPosition(toLight * 180.0f, Vector3.Zero, Vector3.Up);
+            _bounceLight.LookAtFromPosition(toBounce * 180.0f, Vector3.Zero, Vector3.Up);
+        }
+
+        float weatherSoften = weather switch
+        {
+            WorldClock.Weather.Rain => 0.60f,
+            WorldClock.Weather.Fog => 0.82f,
+            _ => 0.0f,
+        };
+
+        float lowSun = 1.0f - SmoothStep(20.0f, 40.0f, dayElevDeg);
+        var daySunCol = new Color(1.0f, 0.93f, 0.80f).Lerp(new Color(1.0f, 0.70f, 0.40f), lowSun * 0.85f);
+        var moonCol = new Color(0.58f, 0.74f, 1.0f);
+        _sunLight.LightColor = daySunCol.Lerp(moonCol, night);
+        _sunLight.LightEnergy = Mathf.Lerp(1.88f, 0.56f, night) * Mathf.Lerp(1.0f, 0.36f, weatherSoften);
+        _sunLight.ShadowBlur = Mathf.Lerp(1.15f, 2.35f, weatherSoften);
+        _sunLight.ShadowOpacity = Mathf.Lerp(0.92f, 0.50f, weatherSoften) * Mathf.Lerp(1.0f, 0.76f, night);
+
+        _bounceLight.LightColor = new Color(0.96f, 0.72f, 0.45f);
+        _bounceLight.LightEnergy = 0.24f * (1.0f - night) * (1.0f - 0.50f * weatherSoften);
+
+        var dayAmb = new Color(0.44f, 0.58f, 0.80f);
+        var nightAmb = new Color(0.16f, 0.24f, 0.42f);
+        _envResource.AmbientLightColor = dayAmb.Lerp(nightAmb, night);
+        _envResource.AmbientLightEnergy = Mathf.Lerp(0.36f, 0.54f, weatherSoften) * Mathf.Lerp(1.0f, 0.58f, night);
+
+        // Sky & depth fog follow time of day and weather cleanly!
+        var dayFog = new Color(0.76f, 0.80f, 0.76f).Lerp(new Color(0.84f, 0.68f, 0.52f), lowSun * 0.65f);
+        var nightFog = new Color(0.11f, 0.16f, 0.26f);
+        var fogCol = dayFog.Lerp(nightFog, night);
+        if (weather == WorldClock.Weather.Fog) fogCol = fogCol.Lerp(new Color(0.76f, 0.79f, 0.80f), 0.55f);
+        else if (weather == WorldClock.Weather.Rain) fogCol = fogCol.Lerp(new Color(0.46f, 0.52f, 0.60f), 0.45f);
+
+        _envResource.FogLightColor = fogCol;
+        _envResource.FogDepthBegin = weather == WorldClock.Weather.Fog ? 75.0f : 185.0f;
+        _envResource.FogDepthEnd = weather == WorldClock.Weather.Fog ? 210.0f : 480.0f;
+        _skyMat.SkyHorizonColor = fogCol;
+        _skyMat.SkyTopColor = new Color(0.36f, 0.55f, 0.82f).Lerp(new Color(0.06f, 0.10f, 0.20f), night);
+
+        // Rich velvety olive-green diorama meadow modulated subtly by season (Spring/Summer/Autumn/Winter)
+        var wetCol = new Color(0.27f, 0.38f, 0.13f).Lerp(new Color(0.44f, 0.38f, 0.19f), st.Autumn * 0.72f);
+        var midCol = new Color(0.36f, 0.45f, 0.16f).Lerp(new Color(0.52f, 0.43f, 0.21f), st.Autumn * 0.72f);
+        var warmCol = new Color(0.47f, 0.50f, 0.21f).Lerp(new Color(0.58f, 0.45f, 0.22f), st.Autumn * 0.72f);
+        _terrainMat?.SetShaderParameter("col_meadow_wet", new Vector3(wetCol.R, wetCol.G, wetCol.B));
+        _terrainMat?.SetShaderParameter("col_meadow_mid", new Vector3(midCol.R, midCol.G, midCol.B));
+        _terrainMat?.SetShaderParameter("col_meadow_warm", new Vector3(warmCol.R, warmCol.G, warmCol.B));
+        _terrainMat?.SetShaderParameter("water_season_tint", new Vector3(st.WaterTint.R, st.WaterTint.G, st.WaterTint.B));
+        _terrainMat?.SetShaderParameter("season_snow", st.Snow);
+        _rockMat?.SetShaderParameter("season_snow", st.Snow);
+
+        var sTint = new Vector3(st.TreeTint.R, st.TreeTint.G, st.TreeTint.B);
+        foreach (var mat in new[] { _canopyMat, _pineCanopyMat, _shrubMat })
+        {
+            if (mat == null) continue;
+            mat.SetShaderParameter("season_tint", sTint);
+            mat.SetShaderParameter("season_autumn", st.Autumn);
+            mat.SetShaderParameter("season_snow", st.TreeSnow);
+        }
+    }
+
+    public void Sync(
+        BattleWorld world,
+        TerrainLayer terrainLayer,
+        ForestCanopyLayer forestCanopy,
+        FogOfWarLayer fogLayer,
+        InteractionState interactionState,
+        Vector2 cameraCenterM,
+        Vector2 viewHalfSizeM,
+        float clockSec)
+    {
+        if (!Active || world == null) return;
+        ulong t0 = Time.GetTicksUsec();
+
+        _terrainMat?.SetShaderParameter("water_time", clockSec);
+        _canopyMat?.SetShaderParameter("wind_time", clockSec);
+        _pineCanopyMat?.SetShaderParameter("wind_time", clockSec);
+        _shrubMat?.SetShaderParameter("wind_time", clockSec);
+
+        if (fogLayer != null)
+        {
+            var fogRect = fogLayer.CanopyCoverage();
+            bool fogOn = world.FogOfWarEnabled;
+            if (fogRect != _lastFogRect || fogOn != _lastFogEnabled)
+            {
+                _lastFogRect = fogRect;
+                _lastFogEnabled = fogOn;
+                var fogTex = fogLayer.CanopyTexture();
+                _terrainMat?.SetShaderParameter("fog_rect", fogRect);
+                _terrainMat?.SetShaderParameter("fog_texture", fogTex);
+                _terrainMat?.SetShaderParameter("fog_enabled", fogOn);
+                _rockMat?.SetShaderParameter("fog_rect", fogRect);
+                _rockMat?.SetShaderParameter("fog_texture", fogTex);
+                _rockMat?.SetShaderParameter("fog_enabled", fogOn);
+            }
+        }
+
+        SyncTerrainAndRocks(world, terrainLayer, cameraCenterM, viewHalfSizeM);
+        SyncFortresses(world);
+        SyncVillages(world);
+        SyncRoadsides(world, terrainLayer);
+        SyncTrees(world, forestCanopy);
+        SyncSoldiers(world, interactionState, cameraCenterM, viewHalfSizeM);
+        SyncArrows(world, cameraCenterM, viewHalfSizeM, clockSec);
+        SyncPreviewMarkers(world, interactionState);
+        SyncFireLights(world, cameraCenterM, viewHalfSizeM, clockSec);
+
+        LastSyncMs = (Time.GetTicksUsec() - t0) * 0.001f;
+    }
+
+    private void EnsureTerrainBuffers(int gridN)
+    {
+        if (_bufGridN == gridN) return;
+        _bufGridN = gridN;
+        int vCount = gridN * gridN;
+        int qCount = (gridN - 1) * (gridN - 1);
+        _verts = new Vector3[vCount];
+        _norms = new Vector3[vCount];
+        _heights = new float[vCount];
+        _colors = new Color[vCount];
+        _indices = new int[qCount * 6];
+        _maskBytes = new byte[vCount * 4];
+        _maskImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rgba8);
+        _maskTex = ImageTexture.CreateFromImage(_maskImg);
+    }
+
+    private void SyncTerrainAndRocks(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM, Vector2 halfSizeM)
+    {
+        var terrain = world.Terrain;
+        if (terrain == null) return;
+
+        float neededHalf = MathF.Min(215.0f, MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM);
+        bool terrainChanged = terrain != _lastTerrainRef || world.LandformVersion != _lastLandformVer
+            || world.StructureVersion != _lastStructureVer || (terrainLayer != null && terrainLayer.RoadsChanged);
+        bool movedFar = float.IsNaN(_lastTerrainCenter.X)
+            || centerM.DistanceSquaredTo(_lastTerrainCenter) > TerrainRebuildShiftM * TerrainRebuildShiftM
+            || MathF.Abs(neededHalf - _lastTerrainHalfSpan) > 26.0f;
+
+        if (!terrainChanged && !movedFar) return;
+
+        _lastTerrainRef = terrain;
+        _lastLandformVer = world.LandformVersion;
+        _lastTerrainCenter = centerM;
+        _lastTerrainHalfSpan = neededHalf;
+
+        if (terrain.IsFlat)
+        {
+            float s = MathF.Max(neededHalf * 2.6f, 520.0f);
+            _terrainMesh.Mesh = new PlaneMesh { Size = new Vector2(s, s), SubdivideWidth = 1, SubdivideDepth = 1 };
+            _terrainMesh.Position = new Vector3(centerM.X, 0.0f, centerM.Y);
+            _terrainMat?.SetShaderParameter("surface_mask_tex", _flatMaskTex);
+            _terrainMat?.SetShaderParameter("window_origin_xz", centerM - Vector2.One * (s * 0.5f));
+            _terrainMat?.SetShaderParameter("window_size_xz", Vector2.One * s);
+            _rockMesh.Visible = false;
+            _boulderBatch.Multimesh.VisibleInstanceCount = 0;
+            _shrubBatch.Multimesh.VisibleInstanceCount = 0;
+            ActiveBoulderCount = 0;
+            ActiveShrubCount = 0;
+            return;
+        }
+
+        _fortFlatBounds.Clear();
+        _villageCenters.Clear();
+        if (world.Fortresses != null)
+            foreach (var f in world.Fortresses.Fortresses) _fortFlatBounds.Add(f.Bounds.Grow(4.0f));
+        if (world.Villages != null)
+            foreach (var v in world.Villages.Villages) _villageCenters.Add(v.Center);
+
+        float step = neededHalf > 165.0f ? 3.0f : TerrainStepM;
+        int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / step);
+        int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / step);
+        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 176);
+        int rows = cols;
+        EnsureTerrainBuffers(cols);
+
+        int vi = 0;
+        int mOff = 0;
+        for (int rz = 0; rz < rows; rz++)
+        {
+            int gz = baseGz + rz;
+            float wz = gz * step;
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int gx = baseGx + cx;
+                float wx = gx * step;
+                var p = new Vector2(wx, wz);
+
+                float h = terrain.GetHeight(p);
+                var g = terrain.GetGradient(p);
+                float slope = g.Length();
+
+                float waterDepth = terrain.GetWaterDepth(p);
+                var riverGeo = terrain.GetRiverGeometry(p);
+                float waterNorm = waterDepth > 0.005f
+                    ? Math.Clamp(0.18f + waterDepth * 0.45f, 0.18f, 1.0f)
+                    : Math.Clamp((1.8f - riverGeo.X) * 0.08f, 0.0f, 0.14f);
+
+                bool isFord = waterDepth > TerrainField.ShallowWaterMin && !terrain.IsDeepWater(p);
+                bool inCourt = false;
+                if (world.Fortresses != null)
+                {
+                    var forts = world.Fortresses.Fortresses;
+                    for (int fi = 0; fi < forts.Count; fi++)
+                    {
+                        var fort = forts[fi];
+                        if (!fort.IsCamp && fort.Bounds.HasPoint(p) && fort.ContainsInterior(p))
+                        {
+                            inCourt = true;
+                            break;
+                        }
+                    }
+                }
+
+                float roadMask = 0.0f;
+                if (terrainLayer != null && waterDepth < 0.05f && !inCourt)
+                {
+                    if (terrainLayer.IsOnLoadedRoad(p, 0.25f)) roadMask = 1.0f;
+                    else if (terrainLayer.IsOnLoadedRoad(p, 1.35f)) roadMask = 0.45f;
+                }
+
+                float rockMask = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
+                // Slightly recess the smooth underlying terrain ONLY deep inside solid rock outcrops
+                // so coarse 6.6m monolith chords on sharp convex ridges never get poked through by smooth patches.
+                float baseMeshY = h - 0.45f * SmoothStep(0.36f, 0.64f, rockMask);
+
+                _heights[vi] = baseMeshY;
+                _verts[vi] = new Vector3(wx, baseMeshY, wz);
+                _norms[vi] = new Vector3(-g.X, 1.0f, -g.Y).Normalized();
+                _colors[vi] = new Color(rockMask, 0.5f, 0.96f, 1.0f);
+
+                _maskBytes[mOff++] = ToByte(rockMask);
+                _maskBytes[mOff++] = ToByte(roadMask);
+                _maskBytes[mOff++] = ToByte(waterNorm);
+                _maskBytes[mOff++] = ToByte(inCourt ? 0.0f : (isFord ? 1.0f : 0.5f));
+                vi++;
+            }
+        }
+
+        _maskImg.SetData(cols, rows, false, Image.Format.Rgba8, _maskBytes);
+        _maskTex.Update(_maskImg);
+        _terrainMat.SetShaderParameter("surface_mask_tex", _maskTex);
+        _terrainMat.SetShaderParameter("window_origin_xz", new Vector2(baseGx * step, baseGz * step));
+        _terrainMat.SetShaderParameter("window_size_xz", new Vector2((cols - 1) * step, (rows - 1) * step));
+
+        // Cavity AO pass
+        for (int rz = 0; rz < rows; rz++)
+        {
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int idx = rz * cols + cx;
+                float hC = _heights[idx];
+                float hL = _heights[rz * cols + Math.Max(0, cx - 1)];
+                float hR = _heights[rz * cols + Math.Min(cols - 1, cx + 1)];
+                float hU = _heights[Math.Max(0, rz - 1) * cols + cx];
+                float hD = _heights[Math.Min(rows - 1, rz + 1) * cols + cx];
+                float lap = hC - 0.25f * (hL + hR + hU + hD);
+                float ao = Math.Clamp(0.96f + lap * 0.14f, 0.80f, 1.05f);
+                _colors[idx] = new Color(_colors[idx].R, 0.5f, ao, 1.0f);
+            }
+        }
+
+        int ii = 0;
+        for (int rz = 0; rz < rows - 1; rz++)
+        {
+            int row0 = rz * cols;
+            int row1 = (rz + 1) * cols;
+            for (int cx = 0; cx < cols - 1; cx++)
+            {
+                int i00 = row0 + cx, i10 = i00 + 1, i01 = row1 + cx, i11 = i01 + 1;
+                bool flip = MathF.Abs(_heights[i10] - _heights[i01]) < MathF.Abs(_heights[i00] - _heights[i11]);
+                if (!flip)
+                {
+                    _indices[ii++] = i00; _indices[ii++] = i10; _indices[ii++] = i11;
+                    _indices[ii++] = i00; _indices[ii++] = i11; _indices[ii++] = i01;
+                }
+                else
+                {
+                    _indices[ii++] = i00; _indices[ii++] = i10; _indices[ii++] = i01;
+                    _indices[ii++] = i10; _indices[ii++] = i11; _indices[ii++] = i01;
+                }
+            }
+        }
+
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = _verts;
+        arrays[(int)Mesh.ArrayType.Normal] = _norms;
+        arrays[(int)Mesh.ArrayType.Color] = _colors;
+        arrays[(int)Mesh.ArrayType.Index] = _indices;
+
+        _terrainArrayMesh.ClearSurfaces();
+        _terrainArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        _terrainMesh.Mesh = _terrainArrayMesh;
+        _terrainMesh.Position = Vector3.Zero;
+
+        // Monumental ~7.8m sculpted macro-slab 3D rock monoliths emerging smoothly from olive grass!
+        SyncMonolithRockMesh(terrain, terrainLayer, centerM, neededHalf);
+        SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 165.0f));
+    }
+
+    private float EvalRockMaskAt(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float h, float slope)
+    {
+        float edgeWarp = MathF.Sin(p.X * 0.068f + p.Y * 0.042f) * 0.055f + MathF.Cos(p.X * 0.039f - p.Y * 0.082f) * 0.045f;
+        float slopeRock = SmoothStep(0.20f, 0.44f, slope + edgeWarp) * SmoothStep(4.5f, 8.8f, h);
+        float peakRock = SmoothStep(12.5f, 18.0f, h + edgeWarp * 12.0f) * 0.92f;
+        float rockMask = MathF.Max(slopeRock, peakRock);
+        if (rockMask <= 0.001f) return 0.0f;
+        if (terrain.GetWaterDepth(p) > 0.01f || terrain.GetRiverGeometry(p).X < 2.2f) return 0.0f;
+        if (terrainLayer != null && terrainLayer.IsOnLoadedRoad(p, 2.4f)) return 0.0f;
+
+        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+        {
+            var b = _fortFlatBounds[fi];
+            float dx = MathF.Max(MathF.Max(b.Position.X - p.X, 0.0f), p.X - b.End.X);
+            float dy = MathF.Max(MathF.Max(b.Position.Y - p.Y, 0.0f), p.Y - b.End.Y);
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            if (d < 11.0f) rockMask *= SmoothStep(2.0f, 11.0f, d);
+        }
+        for (int vi2 = 0; vi2 < _villageCenters.Count; vi2++)
+        {
+            float d = p.DistanceTo(_villageCenters[vi2]);
+            if (d < 26.0f) rockMask *= SmoothStep(13.0f, 26.0f, d);
+        }
+        return rockMask;
+    }
+
+    /// <summary>
+    /// Monumental ~7.8m world-locked jittered-hex sculpted sandstone monoliths:
+    /// Broad calm sunlit plateau shelves (~3.4m stepped ledges) + steep chiseled cliff walls,
+    /// emerging cleanly out of smooth olive grass with ZERO square-grid artifacts!
+    /// </summary>
+    private void SyncMonolithRockMesh(TerrainField terrain, TerrainLayer terrainLayer, Vector2 centerM, float neededHalf)
+    {
+        const float stepX = 6.6f;
+        const float stepZ = 6.6f * 0.8660254f; // ~5.716m
+        int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / stepX) - 1;
+        int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / stepZ) - 1;
+        int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / stepX) + 3, 6, 70);
+        int rows = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / stepZ) + 3, 6, 78);
+        int total = cols * rows;
+
+        if (_hexBufCols != cols || _hexBufRows != rows)
+        {
+            _hexBufCols = cols;
+            _hexBufRows = rows;
+            _hexVerts = new Vector3[total];
+            _hexRawH = new float[total];
+            _hexRock = new float[total];
+            _hexCurv = new float[total];
+            _hexAo = new float[total];
+        }
+
+        bool anyRock = false;
+        int idx = 0;
+        for (int rz = 0; rz < rows; rz++)
+        {
+            int gz = baseGz + rz;
+            float rowShift = (gz & 1) != 0 ? 0.5f * stepX : 0.0f;
+            float baseZ = gz * stepZ;
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int gx = baseGx + cx;
+                float jx = (Hash2D(gx, gz, 211) - 0.5f) * (stepX * 0.56f);
+                float jz = (Hash2D(gx, gz, 223) - 0.5f) * (stepZ * 0.56f);
+                float wx = gx * stepX + rowShift + jx;
+                float wz = baseZ + jz;
+
+                var p = new Vector2(wx, wz);
+                float h = terrain.GetHeight(p);
+                float slope = terrain.GetGradient(p).Length();
+                float rm = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
+                if (rm > 0.16f) anyRock = true;
+
+                float visualY;
+                if (rm > 0.06f)
+                {
+                    float warp = MathF.Sin(wx * 0.036f + wz * 0.022f) * 1.10f + MathF.Cos(wx * 0.019f - wz * 0.044f) * 0.80f;
+                    float tilt = wx * 0.026f - wz * 0.016f;
+                    const float strataStep = 3.45f;
+                    float phase = (h + tilt + warp) / strataStep;
+                    float floorP = MathF.Floor(phase);
+                    float fracP = phase - floorP;
+                    // Bold architectural stepped terrace: wide calm shelf top + steep chiseled cliff riser!
+                    float stair = SmoothStep(0.35f, 0.72f, fracP);
+                    stair = stair * stair * (3.0f - 2.0f * stair);
+                    float hTerraced = (floorP + stair) * strataStep - tilt - warp;
+
+                    float cliffness = SmoothStep(0.22f, 0.48f, slope);
+                    float maxDelta = Mathf.Lerp(0.55f, 1.40f, cliffness);
+                    float terraceDelta = Math.Clamp(hTerraced - h, -0.22f, maxDelta);
+                    float proudLift = Mathf.Lerp(0.38f, 0.74f, cliffness);
+
+                    float emerge = SmoothStep(0.14f, 0.36f, rm);
+                    visualY = Mathf.Lerp(h - 1.85f, h + proudLift + terraceDelta, emerge);
+                }
+                else
+                {
+                    visualY = h - 1.85f;
+                }
+
+                _hexVerts[idx] = new Vector3(wx, visualY, wz);
+                _hexRawH[idx] = h;
+                _hexRock[idx] = rm;
+                idx++;
+            }
+        }
+
+        if (!anyRock)
+        {
+            _rockMesh.Visible = false;
+            return;
+        }
+
+        for (int rz = 0; rz < rows; rz++)
+        {
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int i = rz * cols + cx;
+                float hc = _hexVerts[i].Y;
+                float hL = _hexVerts[rz * cols + Math.Max(0, cx - 1)].Y;
+                float hR = _hexVerts[rz * cols + Math.Min(cols - 1, cx + 1)].Y;
+                float hU = _hexVerts[Math.Max(0, rz - 1) * cols + cx].Y;
+                float hD = _hexVerts[Math.Min(rows - 1, rz + 1) * cols + cx].Y;
+                float lap = hc - 0.25f * (hL + hR + hU + hD);
+                _hexCurv[i] = Math.Clamp(0.5f + lap * 0.22f, 0.0f, 1.0f);
+                _hexAo[i] = Math.Clamp(0.96f + lap * 0.12f, 0.76f, 1.05f);
+            }
+        }
+
+        _rockTriVerts.Clear();
+        _rockTriNorms.Clear();
+        _rockTriCols.Clear();
+
+        void EmitFacet(int i0, int i1, int i2, int gx, int gz, int subTri)
+        {
+            if (_hexRock[i0] <= 0.15f && _hexRock[i1] <= 0.15f && _hexRock[i2] <= 0.15f) return;
+            var a = _hexVerts[i0];
+            var b = _hexVerts[i1];
+            var c = _hexVerts[i2];
+            var n = (c - a).Cross(b - a);
+            if (n.LengthSquared() < 1e-8f) return;
+            if (n.Y < 0.0f)
+            {
+                (b, c) = (c, b);
+                (i1, i2) = (i2, i1);
+                n = -n;
+            }
+            n = n.Normalized();
+
+            // Group adjacent coplanar hex triangles into calmer macro slabs via coarse block hash!
+            float fVar = Hash2D((gx >> 1) + subTri, gz >> 1, 257);
+            var col0 = new Color(fVar, _hexCurv[i0], _hexAo[i0], Math.Clamp((_hexRawH[i0] - 4.0f) / 16.0f, 0.0f, 1.0f));
+            var col1 = new Color(fVar, _hexCurv[i1], _hexAo[i1], Math.Clamp((_hexRawH[i1] - 4.0f) / 16.0f, 0.0f, 1.0f));
+            var col2 = new Color(fVar, _hexCurv[i2], _hexAo[i2], Math.Clamp((_hexRawH[i2] - 4.0f) / 16.0f, 0.0f, 1.0f));
+
+            _rockTriVerts.Add(a); _rockTriVerts.Add(b); _rockTriVerts.Add(c);
+            _rockTriNorms.Add(n); _rockTriNorms.Add(n); _rockTriNorms.Add(n);
+            _rockTriCols.Add(col0); _rockTriCols.Add(col1); _rockTriCols.Add(col2);
+        }
+
+        for (int rz = 0; rz < rows - 1; rz++)
+        {
+            int gz = baseGz + rz;
+            bool odd = (gz & 1) != 0;
+            int row0 = rz * cols;
+            int row1 = (rz + 1) * cols;
+            for (int cx = 0; cx < cols - 1; cx++)
+            {
+                int gx = baseGx + cx;
+                int i00 = row0 + cx, i10 = i00 + 1, i01 = row1 + cx, i11 = i01 + 1;
+                if (!odd)
+                {
+                    EmitFacet(i00, i10, i01, gx, gz, 0);
+                    EmitFacet(i10, i11, i01, gx, gz, 1);
+                }
+                else
+                {
+                    EmitFacet(i00, i11, i01, gx, gz, 0);
+                    EmitFacet(i00, i10, i11, gx, gz, 1);
+                }
+            }
+        }
+
+        if (_rockTriVerts.Count == 0)
+        {
+            _rockMesh.Visible = false;
+            return;
+        }
+
+        var rArrays = new Godot.Collections.Array();
+        rArrays.Resize((int)Mesh.ArrayType.Max);
+        rArrays[(int)Mesh.ArrayType.Vertex] = _rockTriVerts.ToArray();
+        rArrays[(int)Mesh.ArrayType.Normal] = _rockTriNorms.ToArray();
+        rArrays[(int)Mesh.ArrayType.Color] = _rockTriCols.ToArray();
+
+        _rockArrayMesh.ClearSurfaces();
+        _rockArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, rArrays);
+        _rockMesh.Mesh = _rockArrayMesh;
+        _rockMesh.Visible = true;
+    }
+
+    private bool IsBlockedForMicroProp(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float roadClearance)
+    {
+        if (terrain.GetWaterDepth(p) > 0.01f || terrain.GetRiverGeometry(p).X < 2.2f) return true;
+        if (terrainLayer != null && terrainLayer.IsOnLoadedRoad(p, roadClearance)) return true;
+        for (int fi = 0; fi < _fortFlatBounds.Count; fi++)
+            if (_fortFlatBounds[fi].Grow(2.5f).HasPoint(p)) return true;
+        for (int vi = 0; vi < _villageCenters.Count; vi++)
+            if (p.DistanceSquaredTo(_villageCenters[vi]) < 15.0f * 15.0f) return true;
+        return false;
+    }
+
+    private void SyncMicroProps(TerrainField terrain, TerrainLayer terrainLayer, Vector2 centerM, float halfSpanM)
+    {
+        var bMm = _boulderBatch.Multimesh;
+        var sMm = _shrubBatch.Multimesh;
+        int bCount = 0;
+        int sCount = 0;
+
+        const float bCell = 6.8f;
+        int bx0 = (int)MathF.Floor((centerM.X - halfSpanM) / bCell);
+        int bx1 = (int)MathF.Ceiling((centerM.X + halfSpanM) / bCell);
+        int bz0 = (int)MathF.Floor((centerM.Y - halfSpanM) / bCell);
+        int bz1 = (int)MathF.Ceiling((centerM.Y + halfSpanM) / bCell);
+
+        for (int gz = bz0; gz <= bz1 && bCount < MaxBoulderProxies; gz++)
+        {
+            for (int gx = bx0; gx <= bx1 && bCount < MaxBoulderProxies; gx++)
+            {
+                float chance = Hash2D(gx, gz, 71);
+                if (chance > 0.40f) continue;
+                var p = new Vector2(
+                    (gx + 0.5f) * bCell + (Hash2D(gx, gz, 13) - 0.5f) * (bCell * 0.78f),
+                    (gz + 0.5f) * bCell + (Hash2D(gx, gz, 29) - 0.5f) * (bCell * 0.78f));
+
+                float slope = terrain.GetGradient(p).Length();
+                float h = terrain.GetHeight(p);
+                bool cliffSkirt = (slope >= 0.17f && slope <= 0.48f && h >= 3.2f && h <= 14.5f)
+                    || (slope >= 0.12f && slope < 0.17f && h >= 4.0f && h <= 10.5f && chance < 0.18f);
+                if (!cliffSkirt || IsBlockedForMicroProp(terrain, terrainLayer, p, 2.2f)) continue;
+
+                float rScale = Mathf.Lerp(0.55f, 1.48f, MathF.Pow(Hash2D(gx, gz, 43), 1.45f));
+                float sx = rScale * Mathf.Lerp(0.85f, 1.32f, Hash2D(gx, gz, 53));
+                float sz = rScale * Mathf.Lerp(0.82f, 1.26f, Hash2D(gx, gz, 61));
+                float sy = rScale * Mathf.Lerp(0.55f, 0.92f, Hash2D(gx, gz, 67));
+                var basis = new Basis(Vector3.Up, Hash2D(gx, gz, 79) * MathF.Tau)
+                    * new Basis(Vector3.Right, (Hash2D(gx, gz, 83) - 0.5f) * 0.25f)
+                    * Basis.FromScale(new Vector3(sx, sy, sz));
+                bMm.SetInstanceTransform(bCount, new Transform3D(basis, new Vector3(p.X, h + sy * 0.26f, p.Y)));
+                float tint = Mathf.Lerp(0.86f, 1.08f, Hash2D(gx, gz, 97));
+                bMm.SetInstanceColor(bCount, new Color(tint, tint * 0.97f, tint * 0.92f, 1.0f));
+                bCount++;
+            }
+        }
+
+        const float sCell = 9.5f;
+        int sx0 = (int)MathF.Floor((centerM.X - halfSpanM) / sCell);
+        int sx1 = (int)MathF.Ceiling((centerM.X + halfSpanM) / sCell);
+        int sz0 = (int)MathF.Floor((centerM.Y - halfSpanM) / sCell);
+        int sz1 = (int)MathF.Ceiling((centerM.Y + halfSpanM) / sCell);
+
+        for (int gz = sz0; gz <= sz1 && sCount < MaxShrubProxies; gz++)
+        {
+            for (int gx = sx0; gx <= sx1 && sCount < MaxShrubProxies; gx++)
+            {
+                if (Hash2D(gx, gz, 113) > 0.22f) continue;
+                var baseP = new Vector2(
+                    (gx + 0.5f) * sCell + (Hash2D(gx, gz, 127) - 0.5f) * (sCell * 0.78f),
+                    (gz + 0.5f) * sCell + (Hash2D(gx, gz, 131) - 0.5f) * (sCell * 0.78f));
+
+                int clusterN = Hash2D(gx, gz, 163) < 0.45f ? 2 : 1;
+                for (int k = 0; k < clusterN && sCount < MaxShrubProxies; k++)
+                {
+                    var p = k == 0 ? baseP : baseP + new Vector2(Hash2D(gx, gz, 173) - 0.5f, Hash2D(gx, gz, 179) - 0.5f) * 2.2f;
+                    float h = terrain.GetHeight(p);
+                    float slope = terrain.GetGradient(p).Length();
+                    if (h < 0.45f || h > 10.5f || slope > 0.21f || IsBlockedForMicroProp(terrain, terrainLayer, p, 2.0f)) continue;
+
+                    float rad = Mathf.Lerp(0.38f, 0.78f, Hash2D(gx + k * 7, gz, 137)) * (k == 0 ? 1.0f : 0.72f);
+                    float tall = rad * Mathf.Lerp(0.55f, 0.80f, Hash2D(gx + k * 7, gz, 139));
+                    var basis = new Basis(Vector3.Up, Hash2D(gx + k * 7, gz, 149) * MathF.Tau) * Basis.FromScale(new Vector3(rad, tall, rad));
+                    sMm.SetInstanceTransform(sCount, new Transform3D(basis, new Vector3(p.X, h + tall * 0.30f, p.Y)));
+                    float tone = Hash2D(gx + k * 7, gz, 151);
+                    var col = ShrubPalette[(int)(tone * ShrubPalette.Length) % ShrubPalette.Length];
+                    float v = 0.82f + 0.20f * Hash2D(gx + k * 7, gz, 157);
+                    sMm.SetInstanceColor(sCount, new Color(col.R * v, col.G * v, col.B * v, tone));
+                    sCount++;
+                }
+            }
+        }
+
+        bMm.VisibleInstanceCount = bCount;
+        sMm.VisibleInstanceCount = sCount;
+        ActiveBoulderCount = bCount;
+        ActiveShrubCount = sCount;
+    }
+
+    private void SyncFortresses(BattleWorld world)
+    {
+        var fsys = world.Fortresses;
+        if (fsys == null) return;
+        if (world.StructureVersion == _lastStructureVer && fsys.Fortresses.Count == _lastFortCount) return;
+
+        _lastStructureVer = world.StructureVersion;
+        _lastFortCount = fsys.Fortresses.Count;
+        foreach (Node ch in _fortressRoot.GetChildren()) ch.QueueFree();
+
+        var terrain = world.Terrain;
+        foreach (var fort in fsys.Fortresses)
+        {
+            float keepBaseY = terrain != null ? terrain.GetHeight(fort.KeepPos) : 0.0f;
+            if (fort.IsCamp)
+            {
+                AddPitchedHouse(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY, fort.KeepPos.Y),
+                    4.6f, 1.4f, 1.8f, 4.2f, 0.0f, _stoneWallMat, _roofVillageMat, false);
+                continue;
+            }
+
+            AddBox(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 0.55f, fort.KeepPos.Y), new Vector3(5.8f, 1.1f, 5.8f), 0.0f, _stoneTrimMat);
+            AddBox(_fortressRoot, new Vector3(fort.KeepPos.X, keepBaseY + 1.32f, fort.KeepPos.Y), new Vector3(3.8f, 0.52f, 3.8f), 0.0f, _stoneWallMat);
+
+            if (fort.Layout != null && !fort.Layout.IsEmpty && fort.Layout.Buildings != null)
+            {
+                foreach (var b in fort.Layout.Buildings)
+                {
+                    float by = terrain != null ? terrain.GetHeight(b.Pos) : keepBaseY;
+                    AddPitchedHouse(_fortressRoot, new Vector3(b.Pos.X, by, b.Pos.Y),
+                        b.Size.X, 2.5f, 2.1f, b.Size.Y, -b.Angle, _stoneWallMat, _roofTerracottaMat, b.Size.X >= 3.8f);
+                }
+            }
+
+            foreach (int rId in fort.RampIds)
+            {
+                var r = fsys.Ramps[rId];
+                if (!r.Active) continue;
+                float h0 = terrain != null ? terrain.GetHeight(r.StartPos) : keepBaseY;
+                float h1 = h0 + (r.IsLadder ? 4.8f : 4.2f);
+                AddSlopedRamp(_fortressRoot, r.StartPos, r.EndPos, h0, h1, r.HalfWidth * 2.0f, r.IsLadder ? _timberMat : _stoneTrimMat);
+            }
+
+            foreach (int segId in fort.WallSegmentIds)
+            {
+                var seg = fsys.WallSegments[segId];
+                float baseY = seg.BaseHeight;
+                float h = MathF.Max(2.5f, seg.WallHeight);
+
+                if (seg.IsBreached)
+                {
+                    AddBox(_fortressRoot, new Vector3(seg.Center.X, baseY + 0.55f, seg.Center.Y),
+                        new Vector3(seg.HalfLength * 1.85f, 1.1f, seg.HalfThickness * 2.2f), -seg.Angle, _rubbleMat);
+                    continue;
+                }
+
+                if (seg.Kind == FortressSystem.KindTower)
+                {
+                    float r = MathF.Max(seg.HalfThickness, seg.HalfLength) * 1.12f;
+                    AddCrenellatedTower(_fortressRoot, new Vector3(seg.Center.X, baseY, seg.Center.Y), r, h + 1.4f);
+                }
+                else if (seg.Kind == FortressSystem.KindGate)
+                {
+                    float gateH = h + 1.6f;
+                    float wingW = MathF.Max(2.35f, seg.GateWingWidth);
+                    var tangent = Vector2.FromAngle(seg.Angle);
+                    var leftP = seg.Center - tangent * (seg.HalfLength + wingW * 0.5f);
+                    var rightP = seg.Center + tangent * (seg.HalfLength + wingW * 0.5f);
+                    float thick = seg.HalfThickness * 2.25f;
+
+                    AddBox(_fortressRoot, new Vector3(leftP.X, baseY + gateH * 0.5f, leftP.Y), new Vector3(wingW, gateH, thick), -seg.Angle, _stoneWallMat);
+                    AddBox(_fortressRoot, new Vector3(rightP.X, baseY + gateH * 0.5f, rightP.Y), new Vector3(wingW, gateH, thick), -seg.Angle, _stoneWallMat);
+                    var wingOut = seg.OutwardNormal * (thick * 0.5f - 0.32f);
+                    AddBox(_fortressRoot, new Vector3(leftP.X + wingOut.X, baseY + gateH + 0.52f, leftP.Y + wingOut.Y), new Vector3(wingW * 0.96f, 1.04f, 0.64f), -seg.Angle, _stoneTrimMat);
+                    AddBox(_fortressRoot, new Vector3(rightP.X + wingOut.X, baseY + gateH + 0.52f, rightP.Y + wingOut.Y), new Vector3(wingW * 0.96f, 1.04f, 0.64f), -seg.Angle, _stoneTrimMat);
+
+                    float lintelH = 2.0f;
+                    AddBox(_fortressRoot, new Vector3(seg.Center.X, baseY + h - lintelH * 0.5f, seg.Center.Y),
+                        new Vector3(seg.HalfLength * 2.0f, lintelH, seg.HalfThickness * 2.0f), -seg.Angle, _stoneTrimMat);
+                    var outLip = seg.Center + seg.OutwardNormal * (seg.HalfThickness - 0.32f);
+                    AddBox(_fortressRoot, new Vector3(outLip.X, baseY + h + 0.45f, outLip.Y),
+                        new Vector3(seg.HalfLength * 1.95f, 0.9f, 0.62f), -seg.Angle, _stoneTrimMat);
+
+                    if (!seg.IsGateOpen)
+                    {
+                        AddBox(_fortressRoot, new Vector3(seg.Center.X, baseY + (h - lintelH) * 0.5f, seg.Center.Y),
+                            new Vector3(seg.HalfLength * 1.92f, MathF.Max(1.0f, h - lintelH), seg.HalfThickness * 0.85f), -seg.Angle, _timberMat);
+                    }
+                    else
+                    {
+                        var inward = -seg.OutwardNormal * (seg.HalfThickness * 0.85f);
+                        var dL = seg.Center - tangent * (seg.HalfLength - 0.45f) + inward;
+                        var dR = seg.Center + tangent * (seg.HalfLength - 0.45f) + inward;
+                        AddBox(_fortressRoot, new Vector3(dL.X, baseY + 1.8f, dL.Y), new Vector3(0.45f, 3.6f, seg.HalfThickness * 1.5f), -seg.Angle, _timberMat);
+                        AddBox(_fortressRoot, new Vector3(dR.X, baseY + 1.8f, dR.Y), new Vector3(0.45f, 3.6f, seg.HalfThickness * 1.5f), -seg.Angle, _timberMat);
+                    }
+                }
+                else
+                {
+                    AddCrenellatedWall(_fortressRoot, seg, baseY, h);
+                }
+            }
+        }
+    }
+
+    private void SyncVillages(BattleWorld world)
+    {
+        var vsys = world.Villages;
+        if (vsys == null || vsys.Version == _lastVillageVer) return;
+        _lastVillageVer = vsys.Version;
+        foreach (Node ch in _villageRoot.GetChildren()) ch.QueueFree();
+
+        var terrain = world.Terrain;
+        foreach (var v in vsys.Villages)
+        {
+            if (v.State == VillageState.Razed) continue;
+            float hallY = terrain != null ? terrain.GetHeight(v.Center) : 0.0f;
+            AddPitchedHouse(_villageRoot, new Vector3(v.Center.X, hallY, v.Center.Y),
+                5.8f, 2.3f, 2.2f, 4.2f, 0.0f, _stoneWallMat, _roofTerracottaMat, true);
+            foreach (var h in v.Houses)
+            {
+                var p = v.Center + h.Offset;
+                float hy = terrain != null ? terrain.GetHeight(p) : hallY;
+                AddPitchedHouse(_villageRoot, new Vector3(p.X, hy, p.Y),
+                    h.Size.X, 1.65f, 1.55f, h.Size.Y, -h.Angle, _stoneWallMat, _roofVillageMat, h.Size.X >= 3.9f);
+            }
+        }
+    }
+
+    private void SyncRoadsides(BattleWorld world, TerrainLayer terrainLayer)
+    {
+        if (terrainLayer == null || terrainLayer.RoadsideLayoutVersion == _lastRoadsideVer) return;
+        _lastRoadsideVer = terrainLayer.RoadsideLayoutVersion;
+        foreach (Node ch in _roadsideRoot.GetChildren()) ch.QueueFree();
+
+        var terrain = world.Terrain;
+        foreach (var kv in terrainLayer.ChunkNodes)
+        {
+            var chunkNode = kv.Value;
+            if (chunkNode.Stops == null || chunkNode.Stops.Count == 0) continue;
+            var origin = chunkNode.Position / RenderConstants.PixelsPerMeter;
+            var chunkRect = new Rect2(origin, Vector2.One * TerrainField.ChunkSizeM);
+
+            foreach (var stop in chunkNode.Stops)
+            {
+                if (!chunkRect.HasPoint(stop.Center)) continue;
+                float cy = terrain != null ? terrain.GetHeight(stop.Center) : 0.0f;
+                float cosA = MathF.Cos(stop.Angle), sinA = MathF.Sin(stop.Angle);
+                Vector2 ToWorld(Vector2 local) => stop.Center + new Vector2(local.X * cosA - local.Y * sinA, local.X * sinA + local.Y * cosA);
+
+                if (stop.Village)
+                {
+                    (Vector2 Off, Vector2 Size, float Yaw, bool Terracotta)[] cottages =
+                    {
+                        (new(4.8f, -1.0f), new(6.4f, 4.1f), 1.48f, true),
+                        (new(-3.9f, -4.4f), new(4.4f, 4.2f), -0.16f, false),
+                        (new(0.2f, 5.1f), new(5.4f, 3.8f), 0.12f, false),
+                        (new(-5.7f, 2.9f), new(3.6f, 3.4f), -0.12f, false),
+                    };
+                    foreach (var c in cottages)
+                    {
+                        var wp = ToWorld(c.Off);
+                        float wy = terrain != null ? terrain.GetHeight(wp) : cy;
+                        AddPitchedHouse(_roadsideRoot, new Vector3(wp.X, wy, wp.Y),
+                            c.Size.X, 1.65f, 1.55f, c.Size.Y, -(stop.Angle + c.Yaw),
+                            _stoneWallMat, c.Terracotta ? _roofTerracottaMat : _roofVillageMat, c.Terracotta);
+                    }
+                    AddMesh(_roadsideRoot, new CylinderMesh { TopRadius = 1.05f, BottomRadius = 1.15f, Height = 0.85f, RadialSegments = 10, Material = _stoneTrimMat }, new Vector3(stop.Center.X, cy + 0.42f, stop.Center.Y), 0.0f);
+                    AddMesh(_roadsideRoot, new CylinderMesh { TopRadius = 0.68f, BottomRadius = 0.68f, Height = 0.12f, RadialSegments = 10, Material = _waterWellMat }, new Vector3(stop.Center.X, cy + 0.82f, stop.Center.Y), 0.0f);
+                }
+                else
+                {
+                    var wp = ToWorld(new Vector2(1.25f, 0.0f));
+                    float wy = terrain != null ? terrain.GetHeight(wp) : cy;
+                    AddPitchedHouse(_roadsideRoot, new Vector3(wp.X, wy, wp.Y), 6.0f, 1.9f, 1.75f, 5.0f, -stop.Angle, _stoneWallMat, _roofTerracottaMat, true);
+                    var postP = ToWorld(new Vector2(-3.9f, -1.6f));
+                    float py = terrain != null ? terrain.GetHeight(postP) : cy;
+                    AddMesh(_roadsideRoot, new CylinderMesh { TopRadius = 0.12f, BottomRadius = 0.16f, Height = 3.2f, RadialSegments = 6, Material = _timberMat }, new Vector3(postP.X, py + 1.6f, postP.Y), 0.0f);
+                    AddBox(_roadsideRoot, new Vector3(postP.X + 0.65f, py + 2.65f, postP.Y), new Vector3(1.3f, 0.72f, 0.12f), -stop.Angle, _bannerMat);
+                }
+            }
+        }
+    }
+
+    private void SyncTrees(BattleWorld world, ForestCanopyLayer forestCanopy)
+    {
+        if (forestCanopy == null || forestCanopy.TreeLayoutVersion == _lastTreeVer) return;
+        _lastTreeVer = forestCanopy.TreeLayoutVersion;
+
+        _treeScratch.Clear();
+        forestCanopy.CopyVisibleTrees(_treeScratch, MaxTreeProxies);
+        var terrain = world.Terrain;
+        var broadMm = _treeBatch.Multimesh;
+        var pineMm = _pineBatch.Multimesh;
+        var trunkMm = _trunkBatch.Multimesh;
+
+        int broadCount = 0, pineCount = 0, trunkCount = 0;
+        int n = Math.Min(_treeScratch.Count, MaxTreeProxies);
+
+        for (int i = 0; i < n; i++)
+        {
+            var t = _treeScratch[i];
+            var p2 = new Vector2(t.X, t.Y);
+            float h = terrain != null ? terrain.GetHeight(p2) : 0.0f;
+            float slope = terrain != null ? terrain.GetGradient(p2).Length() : 0.0f;
+            float r = MathF.Max(1.0f, t.Z);
+            int style = (int)t.W;
+            float toneSeed = ((style >> 10) & 255) / 255.0f;
+            float rotY = ((style >> 3) & 127) * (MathF.Tau / 127.0f);
+
+            bool isPine = (h > 9.0f || slope > 0.14f || ((style & 7) == 3 && toneSeed > 0.35f)) && pineCount < MaxPineProxies;
+
+            if (trunkCount < MaxTreeProxies)
+            {
+                float trunkH = r * (isPine ? 1.20f : 1.35f);
+                float trunkRad = Math.Clamp(r * 0.42f, 0.65f, 1.35f);
+                trunkMm.SetInstanceTransform(trunkCount, new Transform3D(Basis.FromScale(new Vector3(trunkRad, trunkH, trunkRad)), new Vector3(t.X, h + trunkH * 0.48f, t.Y)));
+                trunkCount++;
+            }
+
+            if (isPine)
+            {
+                float crownH = r * Mathf.Lerp(1.35f, 1.85f, toneSeed);
+                float radXZ = r * Mathf.Lerp(0.78f, 0.94f, 1.0f - toneSeed);
+                var basis = new Basis(Vector3.Up, rotY) * Basis.FromScale(new Vector3(radXZ, crownH, radXZ));
+                pineMm.SetInstanceTransform(pineCount, new Transform3D(basis, new Vector3(t.X, h + r * 0.72f, t.Y)));
+                var c = PinePalette[(style & 7) % PinePalette.Length];
+                float v = 0.88f + 0.24f * toneSeed;
+                pineMm.SetInstanceColor(pineCount, new Color(c.R * v, c.G * v, c.B * v, toneSeed));
+                pineCount++;
+            }
+            else if (broadCount < MaxTreeProxies)
+            {
+                float crownH = r * Mathf.Lerp(0.86f, 1.12f, toneSeed);
+                float radXZ = r * Mathf.Lerp(0.86f, 1.00f, toneSeed);
+                var basis = new Basis(Vector3.Up, rotY) * Basis.FromScale(new Vector3(radXZ, crownH, radXZ));
+                broadMm.SetInstanceTransform(broadCount, new Transform3D(basis, new Vector3(t.X, h + r * 1.18f, t.Y)));
+                var c = TreePalette[(style & 7) % TreePalette.Length];
+                float v = 0.88f + 0.24f * toneSeed;
+                broadMm.SetInstanceColor(broadCount, new Color(c.R * v, c.G * v, c.B * v, toneSeed));
+                broadCount++;
+            }
+        }
+
+        broadMm.VisibleInstanceCount = broadCount;
+        pineMm.VisibleInstanceCount = pineCount;
+        trunkMm.VisibleInstanceCount = trunkCount;
+        ActiveTreeCount = broadCount;
+        ActivePineCount = pineCount;
+    }
+
+    private void SyncSoldiers(BattleWorld world, InteractionState interaction, Vector2 cameraCenterM, Vector2 viewHalfSizeM)
+    {
+        var k = world.Kernel;
+        var terrain = world.Terrain;
+        var forts = world.Fortresses;
+        bool hasForts = forts != null && !forts.IsEmpty();
+        bool fogOn = world.FogOfWarEnabled;
+
+        _selectedSquadSet.Clear();
+        _selectedSoldierSet.Clear();
+        if (interaction?.SelectedSquadIds != null)
+            foreach (int id in interaction.SelectedSquadIds) _selectedSquadSet.Add(id);
+        if (interaction?.SelectedSoldierIds != null)
+            foreach (int id in interaction.SelectedSoldierIds) _selectedSoldierSet.Add(id);
+
+        var cull = new Rect2(cameraCenterM - viewHalfSizeM, viewHalfSizeM * 2.0f).Grow(30.0f);
+        Span<int> counts = stackalloc int[4];
+        int ringCount = 0;
+        var ringMm = _selectRingBatch.Multimesh;
+        int slots = k.SoldierSlots;
+        int maxTeamIdx = Math.Max(0, UnitColors.Length - 4);
+
+        for (int sid = 0; sid < slots; sid++)
+        {
+            if (k.AliveArr[sid] == 0) continue;
+            ref readonly var visual = ref k.VisualAt(sid);
+            int faction = k.FactionArr[sid];
+            if (fogOn && faction != 0 && !visual.Clear) continue;
+
+            float sx = k.PosXArr[sid];
+            float sy = k.PosYArr[sid];
+            if (sx < cull.Position.X || sx > cull.End.X || sy < cull.Position.Y || sy > cull.End.Y) continue;
+
+            int family = visual.IsGeneral ? 2 : k.SpriteFamily(k.UnitTypeIdArr[sid]);
+            if ((uint)family >= 4u) family = 0;
+            var mm = _unitBatches[family].Multimesh;
+            int idx = counts[family];
+            if (idx >= mm.InstanceCount) continue;
+
+            var sp = new Vector2(sx, sy);
+            float baseY = terrain != null ? terrain.GetHeight(sp) : 0.0f;
+            float effY = baseY;
+            if (hasForts)
+                effY = forts.SampleEffectiveHeightAndFlags(sp, baseY, faction);
+            if (terrain != null && !terrain.IsFlat && MathF.Abs(effY - baseY) < 0.05f && baseY > 4.5f)
+            {
+                float sSlope = terrain.GetGradient(sp).Length();
+                effY += SmoothStep(0.22f, 0.48f, sSlope) * SmoothStep(4.5f, 8.8f, baseY) * 0.48f;
+            }
+            baseY = effY;
+
+            byte rank = (uint)sid < (uint)k.RankArr.Length ? k.RankArr[sid] : (byte)0;
+            float scale = visual.IsGeneral ? 1.32f : (rank >= 2 ? 1.12f : (rank == 1 ? 1.06f : 1.0f));
+            float facing = k.FacingArr[sid];
+            var basis = new Basis(Vector3.Up, -facing) * Basis.FromScale(new Vector3(scale, scale, scale));
+            mm.SetInstanceTransform(idx, new Transform3D(basis, new Vector3(sx, baseY, sy)));
+
+            int team = Math.Min(faction * 2, maxTeamIdx);
+            float hpRatio = Math.Clamp(k.HpArr[sid] / MathF.Max(1.0f, visual.MaxHp), 0.0f, 1.0f);
+            var col = UnitColors[team].Lerp(UnitColors[team + 1], 0.35f + 0.65f * hpRatio);
+            if (visual.IsGeneral) col = col.Lerp(new Color(1.0f, 0.85f, 0.35f), 0.32f);
+            else if (rank >= 2) col = col.Lerp(new Color(1.0f, 0.88f, 0.48f), 0.22f);
+            mm.SetInstanceColor(idx, col);
+            counts[family] = idx + 1;
+
+            // Golden selection ring on ground beneath selected squads/soldiers
+            int sqId = k.WorldSquadIdArr[sid];
+            if (ringCount < MaxMarkerProxies && (_selectedSquadSet.Contains(sqId) || _selectedSoldierSet.Contains(sid)))
+            {
+                float rScale = visual.IsGeneral ? 1.55f : (family == 2 ? 1.35f : 1.0f);
+                ringMm.SetInstanceTransform(ringCount, new Transform3D(Basis.FromScale(new Vector3(rScale, 1.0f, rScale)), new Vector3(sx, baseY + 0.08f, sy)));
+                ringMm.SetInstanceColor(ringCount, new Color(0.96f, 0.78f, 0.24f, 0.82f));
+                ringCount++;
+            }
+        }
+
+        int total = 0;
+        for (int f = 0; f < 4; f++)
+        {
+            _unitBatches[f].Multimesh.VisibleInstanceCount = counts[f];
+            total += counts[f];
+        }
+        ringMm.VisibleInstanceCount = ringCount;
+        ActiveSoldierCount = total;
+    }
+
+    private void SyncArrows(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM, float clockSec)
+    {
+        var flights = world.Flights?.Active;
+        var mm = _arrowBatch.Multimesh;
+        if (flights == null || flights.Count == 0)
+        {
+            mm.VisibleInstanceCount = 0;
+            return;
+        }
+        var terrain = world.Terrain;
+        var cull = new Rect2(cameraCenterM - viewHalfSizeM, viewHalfSizeM * 2.0f).Grow(30.0f);
+        int count = 0;
+        for (int i = 0; i < flights.Count && count < MaxArrowProxies; i++)
+        {
+            var f = flights[i];
+            if (!f.active) continue;
+            float dur = MathF.Max(0.05f, (float)f.flight_time);
+            float u = Math.Clamp((float)f.elapsed / dur, 0.0f, 1.0f);
+            var pos2 = f.start_pos.Lerp(f.target_pos, u);
+            if (!cull.HasPoint(pos2)) continue;
+
+            float y0 = terrain != null ? terrain.GetHeight(f.start_pos) + 1.1f : 1.1f;
+            float y1 = terrain != null ? terrain.GetHeight(f.target_pos) + 0.9f : 0.9f;
+            float dist = f.start_pos.DistanceTo(f.target_pos);
+            float peak = MathF.Max(1.6f, dist * 0.16f);
+            float y = Mathf.Lerp(y0, y1, u) + 4.0f * peak * u * (1.0f - u);
+
+            var dir2 = (f.target_pos - f.start_pos).Normalized();
+            float dyDu = (y1 - y0) + 4.0f * peak * (1.0f - 2.0f * u);
+            var vel = new Vector3(dir2.X * MathF.Max(1.0f, dist), dyDu, dir2.Y * MathF.Max(1.0f, dist)).Normalized();
+            var right = vel.Cross(Vector3.Up);
+            if (right.LengthSquared() < 1e-4f) right = Vector3.Right;
+            right = right.Normalized();
+            var up = right.Cross(vel).Normalized();
+            var basis = new Basis(vel, up, right);
+            mm.SetInstanceTransform(count, new Transform3D(basis, new Vector3(pos2.X, y, pos2.Y)));
+            mm.SetInstanceColor(count, f.faction == 0 ? new Color(0.85f, 0.92f, 1.0f) : new Color(1.0f, 0.72f, 0.56f));
+            count++;
+        }
+        mm.VisibleInstanceCount = count;
+    }
+
+    private void SyncPreviewMarkers(BattleWorld world, InteractionState interaction)
+    {
+        var mm = _previewDotBatch.Multimesh;
+        if (interaction?.PreviewOrders == null || interaction.PreviewOrders.Count == 0)
+        {
+            mm.VisibleInstanceCount = 0;
+            return;
+        }
+        var terrain = world.Terrain;
+        int count = 0;
+        foreach (var item in interaction.PreviewOrders)
+        {
+            var col = !item.PreviewValid
+                ? new Color(0.92f, 0.28f, 0.24f, 0.85f)
+                : (item.Mode == "detach" ? new Color(0.28f, 0.65f, 0.96f, 0.85f) : new Color(0.95f, 0.74f, 0.22f, 0.85f));
+            if (item.WorldSlots != null && item.WorldSlots.Length > 0)
+            {
+                for (int i = 0; i < item.WorldSlots.Length && count < MaxMarkerProxies; i++)
+                {
+                    var p = item.WorldSlots[i];
+                    float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
+                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, h + 0.14f, p.Y)));
+                    mm.SetInstanceColor(count, col);
+                    count++;
+                }
+            }
+            else if (item.LocalSlots != null && item.LocalSlots.Length > 0)
+            {
+                float c = MathF.Cos(item.TargetFacing), s = MathF.Sin(item.TargetFacing);
+                for (int i = 0; i < item.LocalSlots.Length && count < MaxMarkerProxies; i++)
+                {
+                    var l = item.LocalSlots[i];
+                    var p = item.TargetPos + new Vector2(l.X * c - l.Y * s, l.X * s + l.Y * c);
+                    float h = terrain != null ? terrain.GetHeight(p) : 0.0f;
+                    mm.SetInstanceTransform(count, new Transform3D(Basis.Identity, new Vector3(p.X, h + 0.14f, p.Y)));
+                    mm.SetInstanceColor(count, col);
+                    count++;
+                }
+            }
+        }
+        mm.VisibleInstanceCount = count;
+    }
+
+    private void SyncFireLights(BattleWorld world, Vector2 cameraCenterM, Vector2 viewHalfSizeM, float clockSec)
+    {
+        float night = world.EnvClock?.GetNightFactor() ?? 0.0f;
+        var cull = new Rect2(cameraCenterM - viewHalfSizeM, viewHalfSizeM * 2.0f).Grow(40.0f);
+        var terrain = world.Terrain;
+        bool fogOn = world.FogOfWarEnabled;
+        _fireScratch.Clear();
+
+        if (world.Villages != null)
+        {
+            foreach (var v in world.Villages.Villages)
+            {
+                if ((fogOn && !v.Discovered) || !cull.HasPoint(v.Center)) continue;
+                float h = terrain != null ? terrain.GetHeight(v.Center) : 0.0f;
+                if (v.State == VillageState.UnderRaid)
+                {
+                    float fl = 0.88f + 0.20f * MathF.Sin(clockSec * 11.3f + v.Id * 2.7f);
+                    _fireScratch.Add((new Vector3(v.Center.X, h + 4.8f, v.Center.Y), new Color(1.0f, 0.42f, 0.12f), 6.5f * fl, 34.0f, 100.0f));
+                }
+                else if (v.State != VillageState.Razed && night > 0.12f)
+                {
+                    float fl = 0.94f + 0.08f * MathF.Sin(clockSec * 5.2f + v.Id * 1.9f);
+                    _fireScratch.Add((new Vector3(v.Center.X, h + 4.5f, v.Center.Y), new Color(1.0f, 0.56f, 0.18f), 3.8f * night * fl, 26.0f, 40.0f));
+                }
+            }
+        }
+
+        if (night > 0.12f && world.Fortresses != null)
+        {
+            foreach (var f in world.Fortresses.Fortresses)
+            {
+                if (!cull.HasPoint(f.KeepPos)) continue;
+                float h = terrain != null ? terrain.GetHeight(f.KeepPos) : 0.0f;
+                float fl = 0.94f + 0.07f * MathF.Sin(clockSec * 6.4f + f.Id * 3.1f);
+                _fireScratch.Add((new Vector3(f.KeepPos.X, h + 5.8f, f.KeepPos.Y), new Color(1.0f, 0.54f, 0.18f), 4.6f * night * fl, 32.0f, 70.0f));
+                foreach (int segId in f.WallSegmentIds)
+                {
+                    var seg = world.Fortresses.WallSegments[segId];
+                    if (seg.Kind == FortressSystem.KindGate && !seg.IsBreached && cull.HasPoint(seg.Center))
+                    {
+                        _fireScratch.Add((new Vector3(seg.Center.X, seg.BaseHeight + seg.WallHeight + 2.5f, seg.Center.Y), new Color(1.0f, 0.54f, 0.18f), 3.8f * night * fl, 26.0f, 68.0f));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (night > 0.15f)
+        {
+            foreach (var sq in world.Squads)
+            {
+                if (!sq.SimActive || (fogOn && sq.Faction != FactionDefs.Player)) continue;
+                bool camp = sq.IsSleeping;
+                bool cmd = sq.Faction == FactionDefs.Player && sq.GeneralId >= 0;
+                if (!camp && !cmd) continue;
+                var c = world.GetSquadCentroid(sq.Id);
+                if (!cull.HasPoint(c)) continue;
+                float h = terrain != null ? terrain.GetHeight(c) : 0.0f;
+                float fl = 0.92f + 0.10f * MathF.Sin(clockSec * 7.8f + sq.Id * 1.7f);
+                _fireScratch.Add((new Vector3(c.X, h + 3.8f, c.Y), new Color(1.0f, 0.52f, 0.16f), (camp ? 4.4f : 3.2f) * night * fl, camp ? 26.0f : 20.0f, camp ? 65.0f : 55.0f));
+            }
+        }
+
+        if (_fireScratch.Count > FireLightPoolSize) _fireScratch.Sort((a, b) => b.Priority.CompareTo(a.Priority));
+        int active = Math.Min(_fireScratch.Count, FireLightPoolSize);
+        for (int i = 0; i < FireLightPoolSize; i++)
+        {
+            var l = _fireLights[i];
+            if (i < active)
+            {
+                var s = _fireScratch[i];
+                l.Visible = true; l.Position = s.Pos; l.LightColor = s.Col; l.LightEnergy = s.Energy; l.OmniRange = s.Range;
+            }
+            else l.Visible = false;
+        }
+        ActiveFireCount = active;
+    }
+
+    // -------------------------------------------------------------------------
+    // Procedural Low-Poly Miniature Figurines, Trees, Boulders & Structures
+    // -------------------------------------------------------------------------
+
+    private static StandardMaterial3D MakeMatte(Color albedo, float roughness) => new()
+    {
+        AlbedoColor = albedo,
+        Roughness = roughness,
+        Metallic = 0.0f,
+        SpecularMode = BaseMaterial3D.SpecularModeEnum.Disabled,
+    };
+
+    private static ShaderMaterial MakeStoneShaderMat(Shader shader, Color baseCol, Color mortarCol, float brickScale, float mortarStr, float mossStr, bool isBoulder)
+    {
+        var mat = new ShaderMaterial { Shader = shader };
+        mat.SetShaderParameter("base_color", new Vector3(baseCol.R, baseCol.G, baseCol.B));
+        mat.SetShaderParameter("mortar_color", new Vector3(mortarCol.R, mortarCol.G, mortarCol.B));
+        mat.SetShaderParameter("brick_scale", brickScale);
+        mat.SetShaderParameter("mortar_strength", mortarStr);
+        mat.SetShaderParameter("moss_strength", mossStr);
+        mat.SetShaderParameter("facet_strength", isBoulder ? 0.92f : 0.30f);
+        mat.SetShaderParameter("is_boulder", isBoulder ? 1.0f : 0.0f);
+        return mat;
+    }
+
+    private static ShaderMaterial MakeRoofShaderMat(Shader shader, Color baseCol, Color ridgeCol, Color darkCol, float freqX, float freqSlope)
+    {
+        var mat = new ShaderMaterial { Shader = shader };
+        mat.SetShaderParameter("base_color", new Vector3(baseCol.R, baseCol.G, baseCol.B));
+        mat.SetShaderParameter("ridge_color", new Vector3(ridgeCol.R, ridgeCol.G, ridgeCol.B));
+        mat.SetShaderParameter("dark_tile_color", new Vector3(darkCol.R, darkCol.G, darkCol.B));
+        mat.SetShaderParameter("tile_freq_x", freqX);
+        mat.SetShaderParameter("tile_freq_slope", freqSlope);
+        return mat;
+    }
+
+    private static byte ToByte(float v) => (byte)Math.Clamp((int)MathF.Round(v * 255.0f), 0, 255);
+
+    private static float Hash2D(int gx, int gz, int salt)
+    {
+        unchecked
+        {
+            uint h = (uint)(gx * 374761393 + gz * 668265263 + salt * 1442695041);
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= h >> 16;
+            return (h & 0xFFFFu) * (1.0f / 65535.0f);
+        }
+    }
+
+    private static float SmoothStep(float e0, float e1, float x)
+    {
+        float t = Math.Clamp((x - e0) / MathF.Max(1e-5f, e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static void AddOutwardTri(SurfaceTool st, Vector3 a, Vector3 b, Vector3 c, Vector3 refCenter, bool flat = false)
+    {
+        var n = (c - a).Cross(b - a);
+        if (n.Dot((a + b + c) * (1.0f / 3.0f) - refCenter) < 0.0f) { (b, c) = (c, b); n = -n; }
+        var fn = n.LengthSquared() > 1e-10f ? n.Normalized() : Vector3.Up;
+        if (flat) { st.SetNormal(fn); st.AddVertex(a); st.SetNormal(fn); st.AddVertex(b); st.SetNormal(fn); st.AddVertex(c); }
+        else
+        {
+            st.SetNormal((a - refCenter).Normalized()); st.AddVertex(a);
+            st.SetNormal((b - refCenter).Normalized()); st.AddVertex(b);
+            st.SetNormal((c - refCenter).Normalized()); st.AddVertex(c);
+        }
+    }
+
+    private static void AppendLobe(SurfaceTool st, Vector3 center, Vector3 radii, int segs, int rings, float deform = 0.0f, int seed = 0)
+    {
+        Vector3 Pt(int r, int s)
+        {
+            float phi = MathF.PI * r / rings, theta = MathF.Tau * s / segs, sp = MathF.Sin(phi);
+            var dir = new Vector3(sp * MathF.Cos(theta), MathF.Cos(phi), sp * MathF.Sin(theta));
+            float j = deform > 0.0f ? 1.0f + (Hash2D(s % segs + seed * 17, r + seed * 31, seed + 5) - 0.5f) * 2.0f * deform : 1.0f;
+            return center + new Vector3(dir.X * radii.X, dir.Y * radii.Y, dir.Z * radii.Z) * j;
+        }
+        for (int r = 0; r < rings; r++)
+            for (int s = 0; s < segs; s++)
+            {
+                var p00 = Pt(r, s); var p10 = Pt(r, s + 1); var p01 = Pt(r + 1, s); var p11 = Pt(r + 1, s + 1);
+                if (r > 0) AddOutwardTri(st, p00, p10, p11, center);
+                if (r < rings - 1) AddOutwardTri(st, p00, p11, p01, center);
+            }
+    }
+
+    private static void AppendPrismBox(SurfaceTool st, Vector3 center, Vector3 size, float rotY = 0.0f)
+    {
+        float hx = size.X * 0.5f, hy = size.Y * 0.5f, hz = size.Z * 0.5f;
+        var b = rotY == 0.0f ? Basis.Identity : new Basis(Vector3.Up, rotY);
+        Vector3 P(float x, float y, float z) => center + b * new Vector3(x, y, z);
+        Vector3 v000 = P(-hx, -hy, -hz), v100 = P(hx, -hy, -hz), v101 = P(hx, -hy, hz), v001 = P(-hx, -hy, hz);
+        Vector3 v010 = P(-hx, hy, -hz), v110 = P(hx, hy, -hz), v111 = P(hx, hy, hz), v011 = P(-hx, hy, hz);
+        void Q(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3)
+        {
+            var n = (p2 - p0).Cross(p1 - p0).Normalized();
+            st.SetNormal(n); st.AddVertex(p0); st.AddVertex(p1); st.AddVertex(p2); st.AddVertex(p0); st.AddVertex(p2); st.AddVertex(p3);
+        }
+        Q(v010, v110, v111, v011); Q(v000, v001, v101, v100);
+        Q(v000, v100, v110, v010); Q(v101, v001, v011, v111);
+        Q(v100, v101, v111, v110); Q(v001, v000, v010, v011);
+    }
+
+    private static ArrayMesh BuildInfantryPawnMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendPrismBox(st, new Vector3(0.0f, 0.42f, 0.0f), new Vector3(0.46f, 0.84f, 0.52f)); // body
+        AppendLobe(st, new Vector3(0.0f, 0.98f, 0.0f), new Vector3(0.24f, 0.24f, 0.24f), 6, 3); // helmet head
+        AppendPrismBox(st, new Vector3(0.30f, 0.48f, 0.08f), new Vector3(0.10f, 0.62f, 0.56f)); // front shield (+X facing)
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildArcherPawnMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendPrismBox(st, new Vector3(-0.04f, 0.42f, 0.0f), new Vector3(0.40f, 0.84f, 0.46f)); // agile torso
+        AppendLobe(st, new Vector3(-0.02f, 0.98f, 0.0f), new Vector3(0.22f, 0.24f, 0.22f), 6, 3); // hooded head
+        AppendPrismBox(st, new Vector3(0.32f, 0.62f, 0.0f), new Vector3(0.08f, 0.78f, 0.12f)); // forward bow stave
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildSpearmanPawnMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendPrismBox(st, new Vector3(0.0f, 0.42f, 0.0f), new Vector3(0.48f, 0.84f, 0.50f)); // armored body
+        AppendLobe(st, new Vector3(0.0f, 0.98f, 0.0f), new Vector3(0.24f, 0.24f, 0.24f), 6, 3); // helmet
+        AppendPrismBox(st, new Vector3(0.24f, 1.05f, 0.22f), new Vector3(0.08f, 2.05f, 0.08f)); // tall iconic spear!
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildCavalryPawnMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendPrismBox(st, new Vector3(0.0f, 0.56f, 0.0f), new Vector3(1.24f, 0.56f, 0.52f)); // horse body along +X
+        AppendPrismBox(st, new Vector3(0.56f, 0.94f, 0.0f), new Vector3(0.32f, 0.52f, 0.30f)); // horse neck & head
+        AppendPrismBox(st, new Vector3(-0.04f, 1.08f, 0.0f), new Vector3(0.42f, 0.62f, 0.44f)); // mounted rider torso
+        AppendLobe(st, new Vector3(-0.02f, 1.54f, 0.0f), new Vector3(0.22f, 0.22f, 0.22f), 6, 3); // rider helmet
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildRingMesh(Material mat, float outerR, float innerR, int segs)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat); st.SetNormal(Vector3.Up);
+        for (int i = 0; i < segs; i++)
+        {
+            float a0 = MathF.Tau * i / segs, a1 = MathF.Tau * (i + 1) / segs;
+            Vector3 o0 = new(MathF.Cos(a0) * outerR, 0, MathF.Sin(a0) * outerR), o1 = new(MathF.Cos(a1) * outerR, 0, MathF.Sin(a1) * outerR);
+            Vector3 i0 = new(MathF.Cos(a0) * innerR, 0, MathF.Sin(a0) * innerR), i1 = new(MathF.Cos(a1) * innerR, 0, MathF.Sin(a1) * innerR);
+            st.AddVertex(i0); st.AddVertex(o1); st.AddVertex(o0);
+            st.AddVertex(i0); st.AddVertex(i1); st.AddVertex(o1);
+        }
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildBroadleafCrownMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendLobe(st, new Vector3(0.0f, 0.14f, 0.0f), new Vector3(0.86f, 0.78f, 0.86f), 9, 5, 0.05f, 1);
+        for (int i = 0; i < 5; i++)
+        {
+            float ang = i * (MathF.Tau / 5.0f) + 0.22f;
+            float rOff = 0.24f + (i % 2) * 0.04f;
+            float lobeR = 0.50f + (i % 3) * 0.03f;
+            float yOff = -0.04f + (i % 3) * 0.08f;
+            AppendLobe(st, new Vector3(MathF.Cos(ang) * rOff, yOff, MathF.Sin(ang) * rOff), new Vector3(lobeR, lobeR * 0.90f, lobeR), 6, 4, 0.05f, 2 + i);
+        }
+        AppendLobe(st, new Vector3(0.03f, 0.42f, -0.03f), new Vector3(0.48f, 0.36f, 0.48f), 7, 3, 0.04f, 9);
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildPineCrownMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        const int segs = 7;
+        (float BaseY, float TopY, float BaseR, float Twist)[] tiers =
+        {
+            (-0.15f, 0.65f, 0.96f, 0.00f),
+            (0.28f,  1.06f, 0.76f, 0.38f),
+            (0.68f,  1.42f, 0.52f, 0.75f),
+        };
+        foreach (var tier in tiers)
+        {
+            var apex = new Vector3(0.0f, tier.TopY, 0.0f);
+            var baseCenter = new Vector3(0.0f, tier.BaseY, 0.0f);
+            var refC = new Vector3(0.0f, (tier.BaseY + tier.TopY) * 0.5f, 0.0f);
+            for (int i = 0; i < segs; i++)
+            {
+                float a0 = tier.Twist + MathF.Tau * i / segs, a1 = tier.Twist + MathF.Tau * (i + 1) / segs;
+                var b0 = new Vector3(MathF.Cos(a0) * tier.BaseR, tier.BaseY, MathF.Sin(a0) * tier.BaseR);
+                var b1 = new Vector3(MathF.Cos(a1) * tier.BaseR, tier.BaseY, MathF.Sin(a1) * tier.BaseR);
+                AddOutwardTri(st, b0, b1, apex, refC, flat: true);
+                AddOutwardTri(st, baseCenter, b1, b0, refC, flat: true);
+            }
+        }
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildBoulderMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendLobe(st, Vector3.Zero, new Vector3(1.0f, 0.85f, 0.92f), 6, 4, 0.24f, 11);
+        return st.Commit();
+    }
+
+    private static ArrayMesh BuildShrubMesh(Material mat)
+    {
+        var st = new SurfaceTool();
+        st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        AppendLobe(st, new Vector3(-0.22f, 0.04f, -0.10f), new Vector3(0.76f, 0.56f, 0.72f), 6, 3, 0.12f, 21);
+        AppendLobe(st, new Vector3(0.32f, -0.02f, 0.18f), new Vector3(0.58f, 0.44f, 0.56f), 5, 3, 0.12f, 22);
+        return st.Commit();
+    }
+
+    private static void AddMesh(Node3D parent, Mesh mesh, Vector3 pos, float rotY) =>
+        parent.AddChild(new MeshInstance3D { Mesh = mesh, Position = pos, Rotation = new Vector3(0.0f, rotY, 0.0f) });
+
+    private static void AddBox(Node3D parent, Vector3 pos, Vector3 size, float rotY, Material mat) =>
+        AddMesh(parent, new BoxMesh { Size = size, Material = mat }, pos, rotY);
+
+    private static void AddSlopedRamp(Node3D parent, Vector2 startM, Vector2 endM, float y0, float y1, float width, Material mat)
+    {
+        var dir = endM - startM;
+        float len = dir.Length();
+        if (len < 0.2f) return;
+        var right = new Vector2(-dir.Y, dir.X) / len * (width * 0.5f);
+        var st = new SurfaceTool(); st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(mat);
+        Vector3 sL = new(startM.X - right.X, y0, startM.Y - right.Y), sR = new(startM.X + right.X, y0, startM.Y + right.Y);
+        Vector3 eL = new(endM.X - right.X, y1, endM.Y - right.Y), eR = new(endM.X + right.X, y1, endM.Y + right.Y);
+        Vector3 bL = new(endM.X - right.X, y0, endM.Y - right.Y), bR = new(endM.X + right.X, y0, endM.Y + right.Y);
+        void Q(Vector3 a, Vector3 b, Vector3 c, Vector3 d) { var n = (c - a).Cross(b - a).Normalized(); st.SetNormal(n); st.AddVertex(a); st.AddVertex(b); st.AddVertex(c); st.AddVertex(a); st.AddVertex(c); st.AddVertex(d); }
+        void T(Vector3 a, Vector3 b, Vector3 c) { var n = (c - a).Cross(b - a).Normalized(); st.SetNormal(n); st.AddVertex(a); st.AddVertex(b); st.AddVertex(c); }
+        Q(sL, sR, eR, eL); Q(eL, eR, bR, bL); T(sL, eL, bL); T(sR, bR, eR);
+        AddMesh(parent, st.Commit(), Vector3.Zero, 0.0f);
+    }
+
+    private void AddPitchedHouse(Node3D parent, Vector3 baseCenter, float lengthX, float wallH, float ridgeH, float widthZ, float rotY, Material wallMat, Material roofMat, bool addChimney)
+    {
+        AddBox(parent, baseCenter + new Vector3(0.0f, 0.22f, 0.0f), new Vector3(lengthX * 1.02f, 0.44f, widthZ * 1.02f), rotY, _stoneTrimMat);
+        AddBox(parent, baseCenter + new Vector3(0.0f, wallH * 0.5f, 0.0f), new Vector3(lengthX * 0.96f, wallH, widthZ * 0.96f), rotY, wallMat);
+
+        float rx = (lengthX + 0.38f) * 0.5f, rz = (widthZ + 0.38f) * 0.5f;
+        var st = new SurfaceTool(); st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(roofMat);
+        void Q(Vector3 a, Vector3 b, Vector3 c, Vector3 d) { var n = (c - a).Cross(b - a).Normalized(); st.SetNormal(n); st.AddVertex(a); st.AddVertex(b); st.AddVertex(c); st.AddVertex(a); st.AddVertex(c); st.AddVertex(d); }
+        void T(Vector3 a, Vector3 b, Vector3 c) { var n = (c - a).Cross(b - a).Normalized(); st.SetNormal(n); st.AddVertex(a); st.AddVertex(b); st.AddVertex(c); }
+        Vector3 e00 = new(-rx, 0, -rz), e10 = new(rx, 0, -rz), e11 = new(rx, 0, rz), e01 = new(-rx, 0, rz), r0 = new(-rx, ridgeH, 0), r1 = new(rx, ridgeH, 0);
+        Q(e00, e10, r1, r0); Q(r0, r1, e11, e01); T(e10, e11, r1); T(e01, e00, r0);
+        AddMesh(parent, st.Commit(), baseCenter + new Vector3(0.0f, wallH, 0.0f), rotY);
+
+        if (addChimney)
+        {
+            var off = new Basis(Vector3.Up, rotY) * new Vector3(lengthX * 0.24f, wallH + ridgeH * 0.72f, -widthZ * 0.16f);
+            AddBox(parent, baseCenter + off, new Vector3(0.58f, 1.05f, 0.58f), rotY, _stoneTrimMat);
+        }
+    }
+
+    private void AddCrenellatedWall(Node3D parent, FortressSystem.WallSegment seg, float baseY, float h)
+    {
+        float fullLen = seg.HalfLength * 2.0f, fullThick = seg.HalfThickness * 2.0f;
+        AddBox(parent, new Vector3(seg.Center.X, baseY + h * 0.5f, seg.Center.Y), new Vector3(fullLen, h, fullThick), -seg.Angle, _stoneWallMat);
+        var inEdge = seg.Center - seg.OutwardNormal * (seg.HalfThickness - 0.24f);
+        AddBox(parent, new Vector3(inEdge.X, baseY + h + 0.24f, inEdge.Y), new Vector3(fullLen, 0.48f, 0.46f), -seg.Angle, _stoneTrimMat);
+
+        int count = Math.Max(2, (int)MathF.Floor((fullLen - 0.6f) / 2.35f));
+        var tangent = Vector2.FromAngle(seg.Angle);
+        var outEdge = seg.OutwardNormal * (seg.HalfThickness - 0.36f);
+        var st = new SurfaceTool(); st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(_stoneTrimMat);
+        for (int i = 0; i < count; i++)
+        {
+            float along = ((i + 0.5f) / count - 0.5f) * (fullLen - 0.8f);
+            var mp = seg.Center + tangent * along + outEdge;
+            AppendPrismBox(st, new Vector3(mp.X, baseY + h + 0.58f, mp.Y), new Vector3(1.15f, 1.15f, 0.72f), -seg.Angle);
+        }
+        AddMesh(parent, st.Commit(), Vector3.Zero, 0.0f);
+    }
+
+    private void AddCrenellatedTower(Node3D parent, Vector3 baseCenter, float r, float th)
+    {
+        AddMesh(parent, new CylinderMesh { TopRadius = r, BottomRadius = r * 1.07f, Height = th, RadialSegments = 14, Material = _stoneWallMat },
+            new Vector3(baseCenter.X, baseCenter.Y + th * 0.5f, baseCenter.Z), 0.0f);
+        AddMesh(parent, new CylinderMesh { TopRadius = r * 1.06f, BottomRadius = r * 1.02f, Height = 0.48f, RadialSegments = 14, Material = _stoneTrimMat },
+            new Vector3(baseCenter.X, baseCenter.Y + th - 0.18f, baseCenter.Z), 0.0f);
+
+        var st = new SurfaceTool(); st.Begin(Mesh.PrimitiveType.Triangles); st.SetMaterial(_stoneTrimMat);
+        float rimR = MathF.Max(0.8f, r - 0.34f), mW = MathF.Max(0.85f, r * 0.38f);
+        for (int i = 0; i < 8; i++)
+        {
+            float a = i * (MathF.Tau / 8.0f);
+            AppendPrismBox(st, new Vector3(baseCenter.X + MathF.Cos(a) * rimR, baseCenter.Y + th + 0.52f, baseCenter.Z + MathF.Sin(a) * rimR),
+                new Vector3(0.68f, 1.05f, mW), -a);
+        }
+        AddMesh(parent, st.Commit(), Vector3.Zero, 0.0f);
+    }
+}
