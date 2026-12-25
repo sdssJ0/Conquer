@@ -37,12 +37,12 @@ public partial class WorldGenCs : RefCounted
     public const double HighlandTopM = 21.0;
 
     private int _seed = 303;
-    private double _ridgeCellSizeM = 115.0;
-    private double _subRidgeCellSizeM = 54.0;
-    private double _ridgeWarpAmpM = 7.0;
-    private double _ridgeSharpness = 1.55;
-    private double _subRidgeWeight = 0.20;
-    private double _mountainHeightAmp = 29.0;
+    private double _ridgeCellSizeM = 148.0;
+    private double _subRidgeCellSizeM = 64.0;
+    private double _ridgeWarpAmpM = 9.0;
+    private double _ridgeSharpness = 1.42;
+    private double _subRidgeWeight = 0.22;
+    private double _mountainHeightAmp = 46.0;
 
     private double _macroForestWavelength = 320.0;
     private double _macroWarpWavelength = 82.0;
@@ -167,12 +167,13 @@ public partial class WorldGenCs : RefCounted
     {
         return new WorkerState
         {
-            RegionNoise = MakeNoise(_seed + 53, 0.00095f, 1),
-            ErosionNoise = MakeNoise(_seed + 101, 0.0026f, 2, 2.05f, 0.48f),
-            WarpNoise = MakeNoise(_seed + 269, 0.0068f, 2, 2.05f, 0.48f),
-            RidgeWarp = MakeNoise(_seed + 827, 0.014f, 1),
-            GullyNoise = MakeNoise(_seed + 941, 0.025f, 2, 2.05f, 0.48f),
-            PassNoise = MakeNoise(_seed + 733, 0.0032f, 1),
+            // Macro geographic province noise (~1250m wavelength) separates wide river plains from continuous mountain ranges
+            RegionNoise = MakeNoise(_seed + 53, 0.00078f, 2, 2.0f, 0.45f),
+            ErosionNoise = MakeNoise(_seed + 101, 0.0021f, 2, 2.05f, 0.48f),
+            WarpNoise = MakeNoise(_seed + 269, 0.0058f, 2, 2.05f, 0.48f),
+            RidgeWarp = MakeNoise(_seed + 827, 0.012f, 1),
+            GullyNoise = MakeNoise(_seed + 941, 0.022f, 2, 2.05f, 0.48f),
+            PassNoise = MakeNoise(_seed + 733, 0.0028f, 1),
             DetailNoise = MakeNoise(_seed + 521, 0.0110f, 1),
             ForestWarpX = MakeNoise(_seed + 1151, (float)(1.0 / _macroWarpWavelength), 1),
             ForestWarpY = MakeNoise(_seed + 1889, (float)(1.0 / _macroWarpWavelength), 1),
@@ -347,8 +348,10 @@ public partial class WorldGenCs : RefCounted
         double branch = 1.0 - Math.Abs(Math.Sin(phase + 1.2 * channel + fx * 3.5));
         double flank = Smoothstep(0.0, 0.22, edge) * Smoothstep(0.08, 0.36, fx) * Smoothstep(0.0, 0.32, ridge);
         double ribs = (rib * (0.72 + 0.28 * branch) - 0.32) * _subRidgeWeight * flank;
-        double relief = Lerp(0.77, 0.96, steepSide);
-        double height = Math.Max(0.0, backbone + crown + ribs) * _mountainHeightAmp * spur * relief;
+        double relief = Lerp(0.80, 1.06, steepSide);
+        // Macro alpine province multiplier: foothills stay ~0.82x while deep mountain chains soar up to ~1.28x (38-55m peaks)
+        double provinceBoost = Lerp(0.76, 1.28, Smoothstep(-0.18, 0.52, regN));
+        double height = Math.Max(0.0, backbone + crown + ribs) * _mountainHeightAmp * spur * relief * provinceBoost;
 
         // Structural scarp vs dip-slope asymmetry: concentrate cliffs on the scarp flank while
         // keeping the opposite dip-slope, ridge crest (edge->0), and saddles as continuous walkable routes.
@@ -359,12 +362,12 @@ public partial class WorldGenCs : RefCounted
         double saddleClear = 1.0 - 0.85 * saddle;
         double scarpStrength = scarpFace * saddleClear * Lerp(0.55, 1.0, cliffSide);
         double bandStrength = scarpStrength * Smoothstep(0.18, 0.48, spur);
-        if (bandStrength > 0.001 && height > 3.5)
+        if (bandStrength > 0.001 && height > 4.0)
         {
-            double band1H = 7.4 + regN * 2.0;
-            double band2H = 15.2 + regN * 1.8;
-            double lower = StrataStep(height, band1H, 1.15, 2.75 * bandStrength);
-            double upper = StrataStep(height, band2H, 1.10, 2.25 * bandStrength * Smoothstep(0.25, 0.72, scarpStrength));
+            double band1H = 9.5 + regN * 2.4;
+            double band2H = 21.0 + regN * 2.6;
+            double lower = StrataStep(height, band1H, 1.45, 3.40 * bandStrength);
+            double upper = StrataStep(height, band2H, 1.35, 3.00 * bandStrength * Smoothstep(0.25, 0.72, scarpStrength));
             height += lower + upper;
         }
 
@@ -397,18 +400,28 @@ public partial class WorldGenCs : RefCounted
         double wxW = wx + warpX * warpAmp;
         double wyW = wy + warpY * warpAmp;
 
-        double eRaw = Math.Clamp(0.5 + 0.68 * st.ErosionNoise.GetNoise2D((float)wxW, (float)wyW) + regN * 0.20, 0.0, 1.0);
-        double eLo = Lerp(0.36, 0.44, steepSide);
-        double eHi = Lerp(0.92, 0.78, steepSide);
+        // Macro province partitioning:
+        //   regN < -0.10 -> open fertile plains & river basins (wide maneuvering, villages & fortresses)
+        //   -0.10..0.22  -> wooded foothills & tactical ridge passes
+        //   regN >  0.22 -> sweeping continuous mountain ranges (linked massifs with towering peaks & passes)
+        double mountainProvince = Smoothstep(-0.18, 0.46, regN);
+        double eRaw = Math.Clamp(
+            0.34 + 0.56 * st.ErosionNoise.GetNoise2D((float)wxW, (float)wyW) + 0.46 * mountainProvince,
+            0.0, 1.0);
+        double eLo = Lerp(0.46, 0.26, mountainProvince);
+        double eHi = Lerp(0.94, 0.72, mountainProvince);
         double massif = Smoothstep(eLo, eHi, eRaw) * spawnBasin;
+        // Continuous highland plateau bench inside deep mountain provinces so ridges connect into sweeping ranges
+        double rangeBench = Smoothstep(0.42, 0.88, mountainProvince) * Smoothstep(0.28, 0.74, eRaw) * spawnBasin * 6.5;
 
         st.ProfileX = 0.0; st.ProfileY = 0.0; st.ProfileZ = 0.0;
-        double lift = 0.0;
-        if (massif > 0.10)
+        double lift = rangeBench;
+        if (massif > 0.08)
         {
             RidgeProfile(st, wx, wy, massif, spawnBasin, steepSide, cliffSide, regN, warpX, warpY,
                 out st.ProfileX, out st.ProfileY, out st.ProfileZ);
-            lift = st.ProfileX;
+            lift = st.ProfileX + rangeBench;
+            st.ProfileX = lift;
         }
         return PlainHeight(st, wx, wy) + lift;
     }

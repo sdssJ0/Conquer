@@ -66,8 +66,12 @@ void fragment() {
 	// Architectural contrast: bright warm cream shelf tops vs darker chiseled cliff walls
 	float wall_t = smoothstep(0.12, 0.58, 1.0 - max(nw.y, 0.0));
 	vec3 col = mix(col_rock_top, col_rock_wall, wall_t);
-	// Slight earthy darkening near low mountain skirt
-	col = mix(col_rock_foot, col, smoothstep(0.0, 0.35, h_norm));
+	// Slight earthy darkening near low mountain skirt + pale alpine limestone lift on towering 30m+ peaks
+	col = mix(col_rock_foot, col, smoothstep(0.0, 0.28, h_norm));
+	float alpine_t = smoothstep(0.58, 0.96, h_norm);
+	vec3 alpine_top  = vec3(0.86, 0.83, 0.76);
+	vec3 alpine_wall = vec3(0.55, 0.52, 0.47);
+	col = mix(col, mix(alpine_top, alpine_wall, wall_t), alpine_t * 0.55);
 
 	// Per-slab mineral tone variation + drybrush convex ridge edge + subtle recessed gully AO
 	float ridge = smoothstep(0.54, 0.86, curv);
@@ -78,10 +82,11 @@ void fragment() {
 	col += vec3(0.12, 0.10, 0.07) * ridge * drybrush_lift;
 	col *= 1.0 - gully * crevice_shade;
 
-	// Winter snow dusts flat horizontal rock shelves while leaving steep cliff walls bare sandstone!
-	if (season_snow > 0.01) {
-		float shelf_snow = season_snow * smoothstep(0.68, 0.90, nw.y) * smoothstep(0.25, 0.75, grain);
-		col = mix(col, vec3(0.90, 0.93, 0.96), shelf_snow * 0.84);
+	// High-altitude frost dusting on towering peaks (>36m) + full winter snow on shelves
+	float high_frost = smoothstep(0.76, 1.0, h_norm) * smoothstep(0.72, 0.92, nw.y) * 0.42;
+	float snow_amt = max(season_snow * smoothstep(0.68, 0.90, nw.y) * smoothstep(0.25, 0.75, grain) * 0.84, high_frost);
+	if (snow_amt > 0.01) {
+		col = mix(col, vec3(0.90, 0.93, 0.96), snow_amt);
 	}
 
 	// 3D Fog of War integration

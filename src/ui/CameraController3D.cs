@@ -14,8 +14,8 @@ namespace Conquerer.Ui;
 public partial class CameraController3D : Node3D
 {
     public const float MinDistanceM = 34.0f;
-    public const float MaxDistanceM = 240.0f;
-    public const float DefaultDistanceM = 92.0f;
+    public const float MaxDistanceM = 320.0f;
+    public const float DefaultDistanceM = 96.0f;
     public const float ZoomFactor = 1.15f;
     public const float PitchDeg = 52.0f;
     public const float YawSpeedRad = 1.65f;
@@ -50,7 +50,7 @@ public partial class CameraController3D : Node3D
             Projection = Camera3D.ProjectionType.Perspective,
             Fov = 34.0f,
             Near = 1.5f,
-            Far = 900.0f,
+            Far = 1250.0f,
             Current = true,
         };
         AddChild(Camera);

@@ -99,39 +99,24 @@ void fragment() {
 		col = mix(col, vec3(0.90, 0.93, 0.96), snow_cov * 0.82 * (1.0 - road_core * 0.4));
 	}
 
-	// 5. 3D Animated Optical River & Shallow Fords
-	float bank_sand = smoothstep(0.01, 0.14, water_norm) * (1.0 - smoothstep(0.14, 0.30, water_norm));
-	col = mix(col, vec3(0.72, 0.64, 0.46), bank_sand * 0.72);
+	// 5. Riverbank Wet Collar & Submerged Pebble/Sand Riverbed
+	// (Rendered directly beneath the separate transparent 3D optical water mesh!)
+	float bank_sand = smoothstep(0.01, 0.15, water_norm) * (1.0 - smoothstep(0.16, 0.42, water_norm));
+	float wet_collar = smoothstep(0.02, 0.14, water_norm) * (1.0 - smoothstep(0.24, 0.48, water_norm));
+	col = mix(col, vec3(0.66, 0.58, 0.40) * (0.92 + 0.16 * n_micro), bank_sand * 0.78);
+	col *= 1.0 - wet_collar * 0.22; // damp darkened soil right above the waterline
 
-	float water_mask = smoothstep(0.10, 0.24, water_norm);
-	if (water_mask > 0.005) {
+	float bed_mask = smoothstep(0.09, 0.22, water_norm);
+	if (bed_mask > 0.005) {
 		float ford_mask = smoothstep(0.56, 0.86, special);
-		float ripple1 = _noise2(wxz * 0.55 + vec2(water_time * 0.42, -water_time * 0.28));
-		float ripple2 = _noise2(wxz * 1.35 + vec2(-water_time * 0.31, water_time * 0.48));
-		float wave = ripple1 * 0.6 + ripple2 * 0.4;
-
-		vec3 shallow_col = vec3(0.32, 0.53, 0.56);
-		vec3 deep_col    = vec3(0.14, 0.31, 0.42);
-		vec3 ford_col    = vec3(0.48, 0.64, 0.62);
-		vec3 water_col = mix(shallow_col, deep_col, smoothstep(0.18, 0.75, water_norm));
-		water_col = mix(water_col, ford_col, ford_mask * 0.72);
-		water_col *= (0.90 + 0.20 * wave) * water_season_tint;
-
-		// Subtle sparkling foam streaks on current & ford shoals
-		float foam = smoothstep(0.74, 0.92, wave) * (0.25 + 0.45 * ford_mask);
-		water_col = mix(water_col, vec3(0.84, 0.92, 0.94), foam);
-
-		if (season_snow > 0.35) {
-			float freeze_t = smoothstep(0.35, 0.62, season_snow);
-			water_col = mix(water_col, vec3(0.76, 0.85, 0.92), freeze_t * 0.78);
-		}
-
-		// Gentle animated water ripples without harsh blocky white glare!
-		vec3 water_n = normalize(vec3((ripple1 - 0.5) * 0.08, 1.0, (ripple2 - 0.5) * 0.08));
-		wn = normalize(mix(wn, water_n, water_mask));
-		col = mix(col, water_col, water_mask);
-		roughness = mix(roughness, mix(0.44, 0.55, season_snow), water_mask);
-		specular = mix(specular, 0.16, water_mask);
+		float pebble = _noise2(wxz * 3.80) * 0.55 + _noise2(wxz * 8.50) * 0.45;
+		vec3 shallow_sand  = vec3(0.42, 0.39, 0.30) * (0.84 + 0.30 * pebble);
+		vec3 ford_cobble   = vec3(0.54, 0.50, 0.38) * (0.82 + 0.34 * pebble);
+		vec3 deep_silt     = vec3(0.15, 0.22, 0.20) * (0.86 + 0.24 * n_fine);
+		vec3 bed_col = mix(shallow_sand, deep_silt, smoothstep(0.16, 0.78, water_norm));
+		bed_col = mix(bed_col, ford_cobble, ford_mask * 0.76);
+		col = mix(col, bed_col, bed_mask);
+		roughness = mix(roughness, 0.82, bed_mask);
 	}
 
 	col *= clamp(v_cavity_ao, 0.82, 1.06);

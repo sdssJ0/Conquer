@@ -19,7 +19,7 @@ namespace Conquerer.Render;
 /// </summary>
 public partial class BattlefieldView3D : Node3D
 {
-    private const float TerrainMarginM = 84.0f;
+    private const float TerrainMarginM = 108.0f;
     private const float TerrainStepM = 2.0f;
     private const float TerrainRebuildShiftM = 18.0f;
     private const int MaxTreeProxies = 4096;
@@ -53,6 +53,12 @@ public partial class BattlefieldView3D : Node3D
     private MeshInstance3D _rockMesh;
     private ArrayMesh _rockArrayMesh;
     private ShaderMaterial _rockMat;
+    private MeshInstance3D _waterMesh;
+    private ArrayMesh _waterArrayMesh;
+    private ShaderMaterial _waterMat;
+    private ImageTexture _waterNormalTexA;
+    private ImageTexture _waterNormalTexB;
+    private float _currentSeasonSnow;
 
     private Node3D _fortressRoot;
     private Node3D _villageRoot;
@@ -111,6 +117,18 @@ public partial class BattlefieldView3D : Node3D
     private Image _maskImg;
     private ImageTexture _maskTex;
     private ImageTexture _flatMaskTex;
+
+    // Zero-GC reusable optical 3D water surface buffers
+    private float[] _waterSurfY = Array.Empty<float>();
+    private float[] _waterDepthArr = Array.Empty<float>();
+    private Vector2[] _waterFlowArr = Array.Empty<Vector2>();
+    private float[] _waterFordArr = Array.Empty<float>();
+    private bool[] _waterNearArr = Array.Empty<bool>();
+    private readonly List<Vector3> _waterVerts = new(4096);
+    private readonly List<Vector3> _waterNorms = new(4096);
+    private readonly List<Color> _waterCols = new(4096);
+    private readonly List<int> _waterIndices = new(16384);
+    private int[] _waterRemap = Array.Empty<int>();
 
     // Zero-GC reusable macro-slab rock outcrop buffers
     private int _hexBufCols, _hexBufRows;
@@ -214,6 +232,15 @@ public partial class BattlefieldView3D : Node3D
             Shader = ResourceLoader.Load<Shader>("res://assets/shaders/rock_25d_monolith.gdshader"),
         };
 
+        _waterNormalTexA = GenerateSeamlessWaterNormalTex(256, 41, 6, 3.2f);
+        _waterNormalTexB = GenerateSeamlessWaterNormalTex(256, 97, 11, 2.4f);
+        _waterMat = new ShaderMaterial
+        {
+            Shader = ResourceLoader.Load<Shader>("res://assets/shaders/water_25d_optical.gdshader"),
+        };
+        _waterMat.SetShaderParameter("water_normal_a", _waterNormalTexA);
+        _waterMat.SetShaderParameter("water_normal_b", _waterNormalTexB);
+
         _canopyMat = new ShaderMaterial { Shader = canopyShader };
         _canopyMat.SetShaderParameter("facet_strength", 0.76f);
         _canopyMat.SetShaderParameter("wind_strength", 0.10f);
@@ -257,8 +284,8 @@ public partial class BattlefieldView3D : Node3D
             FogMode = Godot.Environment.FogModeEnum.Depth,
             FogLightColor = new Color(0.76f, 0.80f, 0.76f),
             FogLightEnergy = 0.85f,
-            FogDepthBegin = 185.0f,
-            FogDepthEnd = 460.0f,
+            FogDepthBegin = 215.0f,
+            FogDepthEnd = 620.0f,
             FogDepthCurve = 1.15f,
         };
         _worldEnv = new WorldEnvironment { Name = "WorldEnv25D", Environment = _envResource };
@@ -272,7 +299,7 @@ public partial class BattlefieldView3D : Node3D
             LightEnergy = 1.85f,
             ShadowEnabled = true,
             DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel4Splits,
-            DirectionalShadowMaxDistance = 360.0f,
+            DirectionalShadowMaxDistance = 460.0f,
             DirectionalShadowSplit1 = 0.12f,
             DirectionalShadowSplit2 = 0.28f,
             DirectionalShadowSplit3 = 0.56f,
@@ -330,6 +357,17 @@ public partial class BattlefieldView3D : Node3D
             Visible = false,
         };
         AddChild(_rockMesh);
+
+        _waterArrayMesh = new ArrayMesh();
+        _waterMesh = new MeshInstance3D
+        {
+            Name = "OpticalWater25DMesh",
+            Mesh = _waterArrayMesh,
+            MaterialOverride = _waterMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            Visible = false,
+        };
+        AddChild(_waterMesh);
 
         _fortressRoot = new Node3D { Name = "Fortresses25D" };
         AddChild(_fortressRoot);
@@ -466,8 +504,8 @@ public partial class BattlefieldView3D : Node3D
         else if (weather == WorldClock.Weather.Rain) fogCol = fogCol.Lerp(new Color(0.46f, 0.52f, 0.60f), 0.45f);
 
         _envResource.FogLightColor = fogCol;
-        _envResource.FogDepthBegin = weather == WorldClock.Weather.Fog ? 75.0f : 185.0f;
-        _envResource.FogDepthEnd = weather == WorldClock.Weather.Fog ? 210.0f : 480.0f;
+        _envResource.FogDepthBegin = weather == WorldClock.Weather.Fog ? 85.0f : 215.0f;
+        _envResource.FogDepthEnd = weather == WorldClock.Weather.Fog ? 240.0f : 620.0f;
         _skyMat.SkyHorizonColor = fogCol;
         _skyMat.SkyTopColor = new Color(0.36f, 0.55f, 0.82f).Lerp(new Color(0.06f, 0.10f, 0.20f), night);
 
@@ -481,6 +519,23 @@ public partial class BattlefieldView3D : Node3D
         _terrainMat?.SetShaderParameter("water_season_tint", new Vector3(st.WaterTint.R, st.WaterTint.G, st.WaterTint.B));
         _terrainMat?.SetShaderParameter("season_snow", st.Snow);
         _rockMat?.SetShaderParameter("season_snow", st.Snow);
+        _currentSeasonSnow = st.Snow;
+
+        // Optical 3D water sky reflection & seasonal color tinting (follows day / golden dusk / moonlit night!)
+        if (_waterMat != null)
+        {
+            var skyRef = new Color(0.42f, 0.64f, 0.82f)
+                .Lerp(new Color(0.84f, 0.58f, 0.38f), lowSun * 0.58f)
+                .Lerp(new Color(0.12f, 0.20f, 0.36f), night);
+            if (weather == WorldClock.Weather.Rain || weather == WorldClock.Weather.Fog)
+                skyRef = skyRef.Lerp(new Color(0.46f, 0.54f, 0.60f), 0.45f);
+            var shallowCol = new Color(0.14f * st.WaterTint.R, 0.48f * st.WaterTint.G, 0.52f * st.WaterTint.B);
+            var deepCol = new Color(0.04f * st.WaterTint.R, 0.17f * st.WaterTint.G, 0.29f * st.WaterTint.B);
+            _waterMat.SetShaderParameter("sky_reflect_col", new Vector3(skyRef.R, skyRef.G, skyRef.B));
+            _waterMat.SetShaderParameter("shallow_tint", new Vector3(shallowCol.R, shallowCol.G, shallowCol.B));
+            _waterMat.SetShaderParameter("deep_tint", new Vector3(deepCol.R, deepCol.G, deepCol.B));
+            _waterMat.SetShaderParameter("season_snow", st.Snow);
+        }
 
         var sTint = new Vector3(st.TreeTint.R, st.TreeTint.G, st.TreeTint.B);
         foreach (var mat in new[] { _canopyMat, _pineCanopyMat, _shrubMat })
@@ -506,6 +561,7 @@ public partial class BattlefieldView3D : Node3D
         ulong t0 = Time.GetTicksUsec();
 
         _terrainMat?.SetShaderParameter("water_time", clockSec);
+        _waterMat?.SetShaderParameter("water_time", clockSec);
         _canopyMat?.SetShaderParameter("wind_time", clockSec);
         _pineCanopyMat?.SetShaderParameter("wind_time", clockSec);
         _shrubMat?.SetShaderParameter("wind_time", clockSec);
@@ -525,6 +581,9 @@ public partial class BattlefieldView3D : Node3D
                 _rockMat?.SetShaderParameter("fog_rect", fogRect);
                 _rockMat?.SetShaderParameter("fog_texture", fogTex);
                 _rockMat?.SetShaderParameter("fog_enabled", fogOn);
+                _waterMat?.SetShaderParameter("fog_rect", fogRect);
+                _waterMat?.SetShaderParameter("fog_texture", fogTex);
+                _waterMat?.SetShaderParameter("fog_enabled", fogOn);
             }
         }
 
@@ -555,6 +614,12 @@ public partial class BattlefieldView3D : Node3D
         _maskBytes = new byte[vCount * 4];
         _maskImg = Image.CreateEmpty(gridN, gridN, false, Image.Format.Rgba8);
         _maskTex = ImageTexture.CreateFromImage(_maskImg);
+        _waterSurfY = new float[vCount];
+        _waterDepthArr = new float[vCount];
+        _waterFlowArr = new Vector2[vCount];
+        _waterFordArr = new float[vCount];
+        _waterNearArr = new bool[vCount];
+        _waterRemap = new int[vCount];
     }
 
     private void SyncTerrainAndRocks(BattleWorld world, TerrainLayer terrainLayer, Vector2 centerM, Vector2 halfSizeM)
@@ -562,7 +627,7 @@ public partial class BattlefieldView3D : Node3D
         var terrain = world.Terrain;
         if (terrain == null) return;
 
-        float neededHalf = MathF.Min(215.0f, MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM);
+        float neededHalf = MathF.Min(265.0f, MathF.Max(halfSizeM.X, halfSizeM.Y) + TerrainMarginM);
         bool terrainChanged = terrain != _lastTerrainRef || world.LandformVersion != _lastLandformVer
             || world.StructureVersion != _lastStructureVer || (terrainLayer != null && terrainLayer.RoadsChanged);
         bool movedFar = float.IsNaN(_lastTerrainCenter.X)
@@ -585,6 +650,7 @@ public partial class BattlefieldView3D : Node3D
             _terrainMat?.SetShaderParameter("window_origin_xz", centerM - Vector2.One * (s * 0.5f));
             _terrainMat?.SetShaderParameter("window_size_xz", Vector2.One * s);
             _rockMesh.Visible = false;
+            _waterMesh.Visible = false;
             _boulderBatch.Multimesh.VisibleInstanceCount = 0;
             _shrubBatch.Multimesh.VisibleInstanceCount = 0;
             ActiveBoulderCount = 0;
@@ -599,13 +665,15 @@ public partial class BattlefieldView3D : Node3D
         if (world.Villages != null)
             foreach (var v in world.Villages.Villages) _villageCenters.Add(v.Center);
 
-        float step = neededHalf > 165.0f ? 3.0f : TerrainStepM;
+        float step = neededHalf > 180.0f ? 3.2f : TerrainStepM;
         int baseGx = (int)MathF.Floor((centerM.X - neededHalf) / step);
         int baseGz = (int)MathF.Floor((centerM.Y - neededHalf) / step);
         int cols = Math.Clamp((int)MathF.Ceiling((neededHalf * 2.0f) / step) + 1, 8, 176);
         int rows = cols;
         EnsureTerrainBuffers(cols);
 
+        bool isFixedGrid = terrain.FieldMode == TerrainField.Mode.FixedGrid;
+        bool anyWater = false;
         int vi = 0;
         int mOff = 0;
         for (int rz = 0; rz < rows; rz++)
@@ -626,9 +694,38 @@ public partial class BattlefieldView3D : Node3D
                 var riverGeo = terrain.GetRiverGeometry(p);
                 float waterNorm = waterDepth > 0.005f
                     ? Math.Clamp(0.18f + waterDepth * 0.45f, 0.18f, 1.0f)
-                    : Math.Clamp((1.8f - riverGeo.X) * 0.08f, 0.0f, 0.14f);
+                    : Math.Clamp((2.0f - riverGeo.X) * 0.08f, 0.0f, 0.15f);
 
                 bool isFord = waterDepth > TerrainField.ShallowWaterMin && !terrain.IsDeepWater(p);
+                bool nearWater = waterDepth > 0.005f || riverGeo.X < 3.2f;
+                if (nearWater) anyWater = true;
+
+                // True carved riverbed height + separated water surface elevation:
+                //   - InfiniteStream: WorldGen already carved h = surfH - waterDepth; add slight optical clarity depth
+                //   - FixedGrid (Siege/River Valley): visually carve the U-channel riverbed below bank level (-0.14m water)
+                float bedCarve = 0.0f;
+                float surfY;
+                if (isFixedGrid)
+                {
+                    if (waterDepth > 0.005f)
+                        bedCarve = 0.22f + waterDepth * 1.12f;
+                    else if (riverGeo.X < 2.4f)
+                        bedCarve = (1.0f - SmoothStep(0.0f, 2.4f, riverGeo.X)) * 0.18f;
+                    surfY = -0.14f;
+                }
+                else
+                {
+                    if (waterDepth > 0.005f)
+                        bedCarve = waterDepth * 0.20f;
+                    surfY = terrain.GetWaterSurfaceHeight(p);
+                }
+
+                _waterSurfY[vi] = surfY;
+                _waterDepthArr[vi] = waterDepth;
+                _waterFlowArr[vi] = nearWater ? terrain.GetWaterFlow(p) : Vector2.Zero;
+                _waterFordArr[vi] = isFord ? 1.0f : 0.0f;
+                _waterNearArr[vi] = nearWater;
+
                 bool inCourt = false;
                 if (world.Fortresses != null)
                 {
@@ -652,9 +749,9 @@ public partial class BattlefieldView3D : Node3D
                 }
 
                 float rockMask = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
-                // Slightly recess the smooth underlying terrain ONLY deep inside solid rock outcrops
-                // so coarse 6.6m monolith chords on sharp convex ridges never get poked through by smooth patches.
-                float baseMeshY = h - 0.45f * SmoothStep(0.36f, 0.64f, rockMask);
+                // Recess the smooth underlying terrain deep inside solid rock outcrops so coarse 6.6m
+                // monolith chords on razor-sharp 60m alpine crests NEVER get poked through by smooth patches!
+                float baseMeshY = h - bedCarve - 1.20f * SmoothStep(0.32f, 0.58f, rockMask);
 
                 _heights[vi] = baseMeshY;
                 _verts[vi] = new Vector3(wx, baseMeshY, wz);
@@ -666,6 +763,24 @@ public partial class BattlefieldView3D : Node3D
                 _maskBytes[mOff++] = ToByte(waterNorm);
                 _maskBytes[mOff++] = ToByte(inCourt ? 0.0f : (isFord ? 1.0f : 0.5f));
                 vi++;
+            }
+        }
+
+        // Recompute carved riverbank normals so recessed FixedGrid/stream channels shade with true 3D bank relief
+        if (anyWater)
+        {
+            float inv2Step = 0.5f / step;
+            for (int rz = 1; rz < rows - 1; rz++)
+            {
+                int row = rz * cols;
+                for (int cx = 1; cx < cols - 1; cx++)
+                {
+                    int idx = row + cx;
+                    if (!_waterNearArr[idx]) continue;
+                    float dx = (_heights[idx + 1] - _heights[idx - 1]) * inv2Step;
+                    float dz = (_heights[idx + cols] - _heights[idx - cols]) * inv2Step;
+                    _norms[idx] = new Vector3(-dx, 1.0f, -dz).Normalized();
+                }
             }
         }
 
@@ -726,9 +841,81 @@ public partial class BattlefieldView3D : Node3D
         _terrainMesh.Mesh = _terrainArrayMesh;
         _terrainMesh.Position = Vector3.Zero;
 
-        // Monumental ~7.8m sculpted macro-slab 3D rock monoliths emerging smoothly from olive grass!
+        // Separate transparent 3D optical river surface mesh suspended at WaterSurfaceHalo over carved riverbed!
+        SyncOpticalWaterMesh(anyWater, cols, rows);
+
+        // Monumental ~6.6m sculpted macro-slab 3D rock monoliths emerging smoothly from olive grass!
         SyncMonolithRockMesh(terrain, terrainLayer, centerM, neededHalf);
-        SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 165.0f));
+        SyncMicroProps(terrain, terrainLayer, centerM, MathF.Min(neededHalf, 195.0f));
+    }
+
+    private void SyncOpticalWaterMesh(bool anyWater, int cols, int rows)
+    {
+        if (!anyWater)
+        {
+            _waterMesh.Visible = false;
+            return;
+        }
+
+        _waterVerts.Clear();
+        _waterNorms.Clear();
+        _waterCols.Clear();
+        _waterIndices.Clear();
+        Array.Fill(_waterRemap, -1, 0, cols * rows);
+
+        int GetOrAddWaterVert(int gridIdx)
+        {
+            int mapped = _waterRemap[gridIdx];
+            if (mapped >= 0) return mapped;
+            mapped = _waterVerts.Count;
+            _waterRemap[gridIdx] = mapped;
+
+            var tv = _verts[gridIdx];
+            _waterVerts.Add(new Vector3(tv.X, _waterSurfY[gridIdx], tv.Z));
+            _waterNorms.Add(Vector3.Up);
+            float dNorm = Math.Clamp(_waterDepthArr[gridIdx] / 1.85f, 0.0f, 1.0f);
+            var fl = _waterFlowArr[gridIdx];
+            float fx = Math.Clamp(fl.X * 0.5f + 0.5f, 0.0f, 1.0f);
+            float fz = Math.Clamp(fl.Y * 0.5f + 0.5f, 0.0f, 1.0f);
+            _waterCols.Add(new Color(dNorm, fx, fz, _waterFordArr[gridIdx]));
+            return mapped;
+        }
+
+        for (int rz = 0; rz < rows - 1; rz++)
+        {
+            int row0 = rz * cols;
+            int row1 = (rz + 1) * cols;
+            for (int cx = 0; cx < cols - 1; cx++)
+            {
+                int i00 = row0 + cx, i10 = i00 + 1, i01 = row1 + cx, i11 = i01 + 1;
+                if (!_waterNearArr[i00] && !_waterNearArr[i10] && !_waterNearArr[i01] && !_waterNearArr[i11]) continue;
+
+                int w00 = GetOrAddWaterVert(i00);
+                int w10 = GetOrAddWaterVert(i10);
+                int w01 = GetOrAddWaterVert(i01);
+                int w11 = GetOrAddWaterVert(i11);
+                _waterIndices.Add(w00); _waterIndices.Add(w10); _waterIndices.Add(w11);
+                _waterIndices.Add(w00); _waterIndices.Add(w11); _waterIndices.Add(w01);
+            }
+        }
+
+        if (_waterIndices.Count == 0)
+        {
+            _waterMesh.Visible = false;
+            return;
+        }
+
+        var wArrays = new Godot.Collections.Array();
+        wArrays.Resize((int)Mesh.ArrayType.Max);
+        wArrays[(int)Mesh.ArrayType.Vertex] = _waterVerts.ToArray();
+        wArrays[(int)Mesh.ArrayType.Normal] = _waterNorms.ToArray();
+        wArrays[(int)Mesh.ArrayType.Color] = _waterCols.ToArray();
+        wArrays[(int)Mesh.ArrayType.Index] = _waterIndices.ToArray();
+
+        _waterArrayMesh.ClearSurfaces();
+        _waterArrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, wArrays);
+        _waterMesh.Mesh = _waterArrayMesh;
+        _waterMesh.Visible = true;
     }
 
     private float EvalRockMaskAt(TerrainField terrain, TerrainLayer terrainLayer, Vector2 p, float h, float slope)
@@ -755,6 +942,28 @@ public partial class BattlefieldView3D : Node3D
             if (d < 26.0f) rockMask *= SmoothStep(13.0f, 26.0f, d);
         }
         return rockMask;
+    }
+
+    private static float EvalMonolithVisualY(float wx, float wz, float h, float slope, float rm)
+    {
+        if (rm <= 0.06f) return h - 1.85f;
+        float warp = MathF.Sin(wx * 0.036f + wz * 0.022f) * 1.10f + MathF.Cos(wx * 0.019f - wz * 0.044f) * 0.80f;
+        float tilt = wx * 0.026f - wz * 0.016f;
+        const float strataStep = 3.45f;
+        float phase = (h + tilt + warp) / strataStep;
+        float floorP = MathF.Floor(phase);
+        float fracP = phase - floorP;
+        float stair = SmoothStep(0.35f, 0.72f, fracP);
+        stair = stair * stair * (3.0f - 2.0f * stair);
+        float hTerraced = (floorP + stair) * strataStep - tilt - warp;
+
+        float cliffness = SmoothStep(0.22f, 0.48f, slope);
+        float maxDelta = Mathf.Lerp(0.55f, 1.40f, cliffness);
+        float terraceDelta = Math.Clamp(hTerraced - h, -0.22f, maxDelta);
+        float proudLift = Mathf.Lerp(0.38f, 0.74f, cliffness);
+
+        float emerge = SmoothStep(0.14f, 0.36f, rm);
+        return Mathf.Lerp(h - 1.85f, h + proudLift + terraceDelta, emerge);
     }
 
     /// <summary>
@@ -804,32 +1013,7 @@ public partial class BattlefieldView3D : Node3D
                 float rm = EvalRockMaskAt(terrain, terrainLayer, p, h, slope);
                 if (rm > 0.16f) anyRock = true;
 
-                float visualY;
-                if (rm > 0.06f)
-                {
-                    float warp = MathF.Sin(wx * 0.036f + wz * 0.022f) * 1.10f + MathF.Cos(wx * 0.019f - wz * 0.044f) * 0.80f;
-                    float tilt = wx * 0.026f - wz * 0.016f;
-                    const float strataStep = 3.45f;
-                    float phase = (h + tilt + warp) / strataStep;
-                    float floorP = MathF.Floor(phase);
-                    float fracP = phase - floorP;
-                    // Bold architectural stepped terrace: wide calm shelf top + steep chiseled cliff riser!
-                    float stair = SmoothStep(0.35f, 0.72f, fracP);
-                    stair = stair * stair * (3.0f - 2.0f * stair);
-                    float hTerraced = (floorP + stair) * strataStep - tilt - warp;
-
-                    float cliffness = SmoothStep(0.22f, 0.48f, slope);
-                    float maxDelta = Mathf.Lerp(0.55f, 1.40f, cliffness);
-                    float terraceDelta = Math.Clamp(hTerraced - h, -0.22f, maxDelta);
-                    float proudLift = Mathf.Lerp(0.38f, 0.74f, cliffness);
-
-                    float emerge = SmoothStep(0.14f, 0.36f, rm);
-                    visualY = Mathf.Lerp(h - 1.85f, h + proudLift + terraceDelta, emerge);
-                }
-                else
-                {
-                    visualY = h - 1.85f;
-                }
+                float visualY = EvalMonolithVisualY(wx, wz, h, slope, rm);
 
                 _hexVerts[idx] = new Vector3(wx, visualY, wz);
                 _hexRawH[idx] = h;
@@ -882,9 +1066,9 @@ public partial class BattlefieldView3D : Node3D
 
             // Group adjacent coplanar hex triangles into calmer macro slabs via coarse block hash!
             float fVar = Hash2D((gx >> 1) + subTri, gz >> 1, 257);
-            var col0 = new Color(fVar, _hexCurv[i0], _hexAo[i0], Math.Clamp((_hexRawH[i0] - 4.0f) / 16.0f, 0.0f, 1.0f));
-            var col1 = new Color(fVar, _hexCurv[i1], _hexAo[i1], Math.Clamp((_hexRawH[i1] - 4.0f) / 16.0f, 0.0f, 1.0f));
-            var col2 = new Color(fVar, _hexCurv[i2], _hexAo[i2], Math.Clamp((_hexRawH[i2] - 4.0f) / 16.0f, 0.0f, 1.0f));
+            var col0 = new Color(fVar, _hexCurv[i0], _hexAo[i0], Math.Clamp((_hexRawH[i0] - 4.0f) / 38.0f, 0.0f, 1.0f));
+            var col1 = new Color(fVar, _hexCurv[i1], _hexAo[i1], Math.Clamp((_hexRawH[i1] - 4.0f) / 38.0f, 0.0f, 1.0f));
+            var col2 = new Color(fVar, _hexCurv[i2], _hexAo[i2], Math.Clamp((_hexRawH[i2] - 4.0f) / 38.0f, 0.0f, 1.0f));
 
             _rockTriVerts.Add(a); _rockTriVerts.Add(b); _rockTriVerts.Add(c);
             _rockTriNorms.Add(n); _rockTriNorms.Add(n); _rockTriNorms.Add(n);
@@ -1323,10 +1507,26 @@ public partial class BattlefieldView3D : Node3D
             float effY = baseY;
             if (hasForts)
                 effY = forts.SampleEffectiveHeightAndFlags(sp, baseY, faction);
-            if (terrain != null && !terrain.IsFlat && MathF.Abs(effY - baseY) < 0.05f && baseY > 4.5f)
+            if (terrain != null && !terrain.IsFlat && MathF.Abs(effY - baseY) < 0.05f)
             {
-                float sSlope = terrain.GetGradient(sp).Length();
-                effY += SmoothStep(0.22f, 0.48f, sSlope) * SmoothStep(4.5f, 8.8f, baseY) * 0.48f;
+                float wd = terrain.GetWaterDepth(sp);
+                if (wd > TerrainField.ShallowWaterMin)
+                {
+                    if (_currentSeasonSnow > 0.45f)
+                        effY = terrain.FieldMode == TerrainField.Mode.FixedGrid ? -0.12f : terrain.GetWaterSurfaceHeight(sp);
+                    else if (terrain.FieldMode == TerrainField.Mode.FixedGrid)
+                        effY -= MathF.Min(0.55f, wd * 0.65f);
+                }
+                else if (baseY > 4.5f)
+                {
+                    float sSlope = terrain.GetGradient(sp).Length();
+                    float sRock = EvalRockMaskAt(terrain, null, sp, baseY, sSlope);
+                    if (sRock > 0.22f)
+                    {
+                        float rockY = EvalMonolithVisualY(sx, sy, baseY, sSlope, sRock);
+                        effY = MathF.Max(baseY, rockY + 0.05f);
+                    }
+                }
             }
             baseY = effY;
 
@@ -1828,5 +2028,79 @@ public partial class BattlefieldView3D : Node3D
                 new Vector3(0.68f, 1.05f, mW), -a);
         }
         AddMesh(parent, st.Commit(), Vector3.Zero, 0.0f);
+    }
+
+    /// <summary>
+    /// Synthesizes a 100% seamlessly tileable tangent-space water ripple normal map on startup
+    /// by summing periodic multi-directional Gerstner/capillary wave octaves on a toroidal domain.
+    /// Zero external texture dependency, zero tiling seams, and true GPU mipmapped normal filtering.
+    /// </summary>
+    private static ImageTexture GenerateSeamlessWaterNormalTex(int size, int seed, int baseFreq, float strength)
+    {
+        var rng = new Random(seed);
+        const int waveCount = 18;
+        int[] kx = new int[waveCount];
+        int[] ky = new int[waveCount];
+        float[] phase = new float[waveCount];
+        float[] amp = new float[waveCount];
+
+        for (int i = 0; i < waveCount; i++)
+        {
+            int band = i < 6 ? 1 : (i < 12 ? 2 : 3);
+            int maxK = baseFreq * band;
+            int minK = Math.Max(1, maxK / 2);
+            int vx = rng.Next(-maxK, maxK + 1);
+            int vy = rng.Next(-maxK, maxK + 1);
+            if (vx == 0 && vy == 0) vx = minK;
+            kx[i] = vx;
+            ky[i] = vy;
+            phase[i] = (float)(rng.NextDouble() * MathF.Tau);
+            float kLen = MathF.Sqrt(vx * vx + vy * vy);
+            amp[i] = (1.0f / MathF.Pow(MathF.Max(1.0f, kLen), 1.35f)) * (0.75f + 0.5f * (float)rng.NextDouble());
+        }
+
+        float[] hField = new float[size * size];
+        float invSize = MathF.Tau / size;
+        for (int y = 0; y < size; y++)
+        {
+            float ty = y * invSize;
+            int row = y * size;
+            for (int x = 0; x < size; x++)
+            {
+                float tx = x * invSize;
+                float sum = 0.0f;
+                for (int i = 0; i < waveCount; i++)
+                {
+                    float a = tx * kx[i] + ty * ky[i] + phase[i];
+                    sum += MathF.Sin(a) * amp[i];
+                }
+                hField[row + x] = sum;
+            }
+        }
+
+        byte[] rgb = new byte[size * size * 3];
+        int mask = size - 1;
+        int off = 0;
+        for (int y = 0; y < size; y++)
+        {
+            int ym = ((y - 1) & mask) * size;
+            int y0 = y * size;
+            int yp = ((y + 1) & mask) * size;
+            for (int x = 0; x < size; x++)
+            {
+                int xm = (x - 1) & mask;
+                int xp = (x + 1) & mask;
+                float dhdx = (hField[y0 + xp] - hField[y0 + xm]) * strength;
+                float dhdy = (hField[yp + x] - hField[ym + x]) * strength;
+                var n = new Vector3(-dhdx, -dhdy, 1.0f).Normalized();
+                rgb[off++] = ToByte(n.X * 0.5f + 0.5f);
+                rgb[off++] = ToByte(n.Y * 0.5f + 0.5f);
+                rgb[off++] = ToByte(n.Z * 0.5f + 0.5f);
+            }
+        }
+
+        var img = Image.CreateFromData(size, size, false, Image.Format.Rgb8, rgb);
+        img.GenerateMipmaps();
+        return ImageTexture.CreateFromImage(img);
     }
 }

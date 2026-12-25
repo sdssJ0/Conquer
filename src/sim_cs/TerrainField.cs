@@ -486,6 +486,26 @@ public partial class TerrainField : RefCounted
         }
     }
 
+    public float GetWaterSurfaceHeight(Vector2 pos)
+    {
+        if (IsFlat) return 0.0f;
+        if (FieldMode == Mode.InfiniteStream)
+        {
+            var chunk = GetChunkFast(pos);
+            var f = (pos - chunk.Origin) / ChunkCellSize + Vector2.One * ChunkHaloPad;
+            int ix = Math.Clamp((int)f.X, 0, chunk.HaloN - 2);
+            int iy = Math.Clamp((int)f.Y, 0, chunk.HaloN - 2);
+            float tx = f.X - ix, ty = f.Y - iy;
+            int r0 = iy * chunk.HaloN + ix;
+            int r1 = r0 + chunk.HaloN;
+            var ws = chunk.WaterSurfaceHalo;
+            float s0 = ws[r0] + (ws[r0 + 1] - ws[r0]) * tx;
+            float s1 = ws[r1] + (ws[r1 + 1] - ws[r1]) * tx;
+            return s0 + (s1 - s0) * ty;
+        }
+        return GetHeight(pos);
+    }
+
     public Vector2 GetWaterFlow(Vector2 pos)
     {
         if (IsFlat) return Vector2.Zero;

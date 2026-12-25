@@ -95,6 +95,27 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 238:
                     SaveFrame("b25d_mountain_dusk");
+                    // Scan a 1200m x 1200m macro region to verify plains + towering continuous mountain range provinces
+                    float minH = float.PositiveInfinity, maxH = float.NegativeInfinity;
+                    var bestPeak = new Vector2(360.0f, -240.0f);
+                    for (float y = -600.0f; y <= 600.0f; y += 32.0f)
+                    {
+                        for (float x = -600.0f; x <= 600.0f; x += 32.0f)
+                        {
+                            float hh = _game.World.Terrain.GetHeight(new Vector2(x, y));
+                            if (hh < minH) minH = hh;
+                            if (hh > maxH) { maxH = hh; bestPeak = new Vector2(x, y); }
+                        }
+                    }
+                    GD.Print($"MACRO_TERRAIN_SCAN 1200m: minH={minH:F1}m maxH={maxH:F1}m peakPos=({bestPeak.X:F0},{bestPeak.Y:F0})");
+                    _game.Camera3D.FocusOnMeters(bestPeak);
+                    _game.Camera3D.SetDistanceImmediate(225.0f);
+                    _game.Camera3D.SetYawImmediate(-0.48f);
+                    _game.World.EnvClock.SetTimeOfDay(0.42f);
+                    _game.World.SyncEnvConditions();
+                    break;
+                case 278:
+                    SaveFrame("b25d_range_panorama");
                     GD.Print("BATTLEFIELD 2.5D AUDIT PASSED");
                     Quit(0);
                     return true;
