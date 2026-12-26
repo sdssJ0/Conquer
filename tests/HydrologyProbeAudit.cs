@@ -304,7 +304,7 @@ public partial class HydrologyProbeAudit : SceneTree
         if (seamDry > 0) throw new Exception($"[Seed {seed}] seamDry={seamDry} > 0");
         if (seamJump > 0) throw new Exception($"[Seed {seed}] seamUphillJump={seamJump} > 0");
         if (confNominalNarrowed > 0) throw new Exception($"[Seed {seed}] nomNarrowed={confNominalNarrowed} > 0");
-        if (minW > 2.4f || maxW > 34.05f || maxW < 24.0f) throw new Exception($"[Seed {seed}] width span out of range: min={minW:F2} max={maxW:F2}");
+        if (minW > 3.05f || maxW > 34.05f || maxW < 24.0f) throw new Exception($"[Seed {seed}] width span out of range: min={minW:F2} max={maxW:F2}");
         if (actualGt05 > 3) throw new Exception($"[Seed {seed}] actualRise>5cm={actualGt05} > 3 (worst={worstRiseInfo})");
     }
 

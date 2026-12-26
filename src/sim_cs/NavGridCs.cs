@@ -412,8 +412,10 @@ public sealed partial class NavGridCs
 
                 if (wd > deepW)
                     baseCost[idx] = terrain.RiverFrozen ? 1.12f : DeepWaterBaseCost;
-                else if (wd > shallowW)
+                else if (wd > 0.55f)
                     baseCost[idx] = terrain.RiverFrozen ? 1.08f : FordBaseCost;
+                else if (wd > shallowW)
+                    baseCost[idx] = terrain.RiverFrozen ? 1.04f : 1.55f; // Tier 1 shallow mountain creek: easy to wade!
                 else
                     baseCost[idx] = ((1.0f + SlopeCostWeight * (gradSq > 0.0f ? MathF.Sqrt(gradSq) : 0.0f)) / terrain.RoadSpeed(wx, wy)) * bridgeApproachMult;
             }

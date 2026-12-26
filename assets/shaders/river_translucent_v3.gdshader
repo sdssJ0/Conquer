@@ -1,16 +1,14 @@
 shader_type spatial;
-// Style B: Zelda / Ghibli Stylized Clear-Stream Water (Diorama-Tuned)
-// - Luminous shallow aqua -> deep cerulean-teal with soft stylized cel-stepped depth bands
-// - Dual counter-scrolling Voronoi cellular caustics dancing on the shallow riverbed & submerged rocks
-// - Crisp hand-painted noise-clipped shoreline, boulder & bridge-pier foam rings + mountain-stream rapids
-// - Crisp stylized Fresnel sky reflection & sparkling sunlight wave glints
-// - Full Depth-Guard refraction, EMISSION/ALBEDO split (zero riverbed double-lighting), winter freeze & 2.5D FoW!
+// Banded water over a refracted bed. Only the water volume receives direct light.
 render_mode blend_mix, depth_draw_never, cull_back;
 
-uniform sampler2D SCREEN_TEXTURE : hint_screen_texture, filter_linear_mipmap;
+uniform sampler2D SCREEN_TEXTURE : hint_screen_texture, filter_linear;
 uniform sampler2D DEPTH_TEXTURE  : hint_depth_texture,  filter_nearest;
 uniform sampler2D water_normal_a : hint_normal, filter_linear_mipmap, repeat_enable;
-uniform bool use_normal_map = true;
+
+// World-space optical depth. XY is the first sample in metres, Z is pitch and W is range.
+uniform sampler2D channel_depth_tex : filter_linear, repeat_disable;
+uniform vec4 channel_grid = vec4(0.0, 0.0, 2.0, 1.85);
 
 // --- Fog of War & Season / Atmosphere ---
 uniform sampler2D fog_texture : filter_linear, repeat_disable;
@@ -21,10 +19,11 @@ uniform float season_snow : hint_range(0.0, 1.0) = 0.0;
 uniform float water_time = 0.0;
 uniform float day_light_scale : hint_range(0.08, 1.2) = 1.0;
 
-// --- Style B Zelda / Ghibli Water Palette ---
-uniform vec3 shallow_tint    : source_color = vec3(0.36, 0.78, 0.73); // Luminous clear aqua #5CC7BA
-uniform vec3 mid_water_col   : source_color = vec3(0.18, 0.56, 0.64); // Vivid Ghibli river teal #2E8FA3
-uniform vec3 deep_scatter    : source_color = vec3(0.09, 0.36, 0.48); // Rich deep cerulean #175C7A
+// Sand showing through a mint shelf, jade shallows, teal channel and slate pool.
+uniform vec3 shallow_tint  : source_color = vec3(0.69, 0.81, 0.68);
+uniform vec3 shelf_color   : source_color = vec3(0.35, 0.71, 0.62);
+uniform vec3 mid_water_col : source_color = vec3(0.21, 0.56, 0.55);
+uniform vec3 deep_scatter  : source_color = vec3(0.22, 0.42, 0.45);
 uniform vec3 caustic_color   : source_color = vec3(0.76, 0.98, 0.94); // Sunlit aqua caustic web
 uniform vec3 absorption_rgb  = vec3(1.22, 0.52, 0.42);                // Strong red absorption -> crystal aqua-blue depth
 uniform float depth_scale    : hint_range(0.2, 3.0) = 1.15;
@@ -33,28 +32,28 @@ uniform float depth_scale    : hint_range(0.2, 3.0) = 1.15;
 uniform bool  use_vertex_flow  = true;
 uniform vec2  default_flow_dir = vec2(0.0, 1.0);
 uniform float flow_speed       : hint_range(0.0, 2.0)  = 0.44;
-uniform float ripple_scale     : hint_range(0.05, 1.5) = 0.28;
 uniform float ripple_strength  : hint_range(0.0, 0.35) = 0.14;
 uniform float refract_strength : hint_range(0.0, 0.02) = 0.0085;
 
 // --- Stylized Hand-Painted Shore & Rock Foam ---
 uniform vec3  foam_color       : source_color = vec3(0.95, 0.97, 0.96); // Clean bright Ghibli foam white
-uniform float foam_depth_max   : hint_range(0.05, 0.8) = 0.22;
-uniform float foam_opacity     : hint_range(0.0, 1.0)  = 0.74;
+uniform float foam_depth_max   : hint_range(0.05, 0.8) = 0.09;
+uniform float foam_opacity     : hint_range(0.0, 1.0)  = 0.68;
 uniform float shore_fade_depth : hint_range(0.01, 0.2) = 0.045;
 
 // --- Surface Shine & Stylized Sky Fresnel ---
-uniform float water_roughness  : hint_range(0.05, 0.6) = 0.13;
-uniform float water_specular   : hint_range(0.0, 1.0)  = 0.65;
+uniform float water_roughness  : hint_range(0.05, 0.6) = 0.46;
+uniform float water_specular   : hint_range(0.0, 1.0)  = 0.09;
 uniform vec3  sky_haze_color   : source_color = vec3(0.58, 0.82, 0.92);
-uniform float fresnel_boost    : hint_range(0.0, 0.6)  = 0.30;
+uniform float fresnel_boost    : hint_range(0.0, 0.6)  = 0.14;
 
 uniform bool is_opengl_depth = false;
 
 varying vec3 v_world_pos;
 varying vec2 v_flow_dir;
-varying float v_ford_mask;
 varying float v_stream_slope;
+varying float v_waterfall;
+varying float v_splash_pool;
 
 vec2 hash22(vec2 p) {
 	vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
@@ -62,10 +61,14 @@ vec2 hash22(vec2 p) {
 	return fract((p3.xx + p3.yz) * p3.zy);
 }
 
+// Integer lattice keys keep shared corners identical across neighbouring noise cells.
 float hash21(vec2 p) {
-	p = fract(p * vec2(123.34, 456.21));
-	p += dot(p, p + 45.32);
-	return fract(p.x * p.y);
+	uvec2 q = uvec2(ivec2(p));
+	uint h = (q.x * 1597334677u) ^ (q.y * 3812015801u);
+	h ^= h >> 16u;
+	h *= 2246822519u;
+	h ^= h >> 13u;
+	return float(h >> 8u) * (1.0 / 16777216.0);
 }
 
 float smooth_noise(vec2 p) {
@@ -127,15 +130,16 @@ vec3 reconstruct_world_pos(vec2 uv, float raw_depth, mat4 inv_proj, mat4 inv_vie
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	vec3 wn_geom = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
-	v_stream_slope = clamp(length(wn_geom.xz), 0.0, 0.45);
+	v_stream_slope = clamp(length(wn_geom.xz), 0.0, 0.85);
+	v_waterfall = COLOR.r;
+	v_splash_pool = COLOR.a;
 	vec2 raw_flow = use_vertex_flow ? (COLOR.gb * 2.0 - 1.0) : default_flow_dir;
 	float fl = length(raw_flow);
 	v_flow_dir = (fl > 0.05) ? (raw_flow / fl) : normalize(default_flow_dir + vec2(1e-5, 0.0));
-	v_ford_mask = COLOR.a;
 }
 
 void fragment() {
-	vec2 dir = normalize(v_flow_dir);
+	vec2 dir = length(v_flow_dir) > 0.001 ? normalize(v_flow_dir) : default_flow_dir;
 	vec2 perp = vec2(-dir.y, dir.x);
 	float freeze_t = smoothstep(0.38, 0.68, season_snow);
 	float rapids_t = smoothstep(0.024, 0.10, v_stream_slope) * (1.0 - freeze_t);
@@ -168,15 +172,23 @@ void fragment() {
 	float ray_len = clamp(length(v_world_pos - final_bed_world), 0.0, 12.0) * depth_scale;
 	float final_vdepth = max(0.0, v_world_pos.y - final_bed_world.y);
 
-	// 5. Stylized Zelda / Ghibli Depth Color Bands + Beer-Lambert Clear Transmittance
+	// Only transmission, caustics and contact foam use the camera ray. Keep colour
+	// contours in world space even when the riverbed changes mesh resolution.
 	vec3 transmittance = exp(-absorption_rgb * ray_len);
 	vec3 bed_lit_col = texture(SCREEN_TEXTURE, final_uv).rgb;
-
-	// Softly quantized 3-band stylized water depth tone (shallow aqua -> mid teal -> deep cerulean)
-	float band_mid  = smoothstep(0.32, 0.52, final_vdepth);
-	float band_deep = smoothstep(1.05, 1.48, final_vdepth);
-	vec3 water_tint = mix(shallow_tint, mid_water_col, band_mid);
-	water_tint = mix(water_tint, deep_scatter, band_deep);
+	vec2 cell = (v_world_pos.xz - channel_grid.xy) / channel_grid.z;
+	vec2 channel_uv = (cell + vec2(0.5)) / vec2(textureSize(channel_depth_tex, 0));
+	float channel_depth = texture(channel_depth_tex, channel_uv).r * channel_grid.w;
+	float bank_noise = smooth_noise(v_world_pos.xz * 0.18);
+	float depth = 0.055 + channel_depth * mix(0.96, 1.38, bank_noise);
+	// Fixed transition widths in metres, independent of pixel size or zoom.
+	float shelf = smoothstep(0.19, 0.28, depth);
+	float channel = smoothstep(0.44, 0.56, depth);
+	float pool = smoothstep(0.81, 0.95, depth);
+	float basin = smoothstep(1.13, 1.27, channel_depth * 1.12);
+	vec3 water_tint = mix(shallow_tint, shelf_color, shelf);
+	water_tint = mix(water_tint, mid_water_col, channel);
+	water_tint = mix(water_tint, deep_scatter, 0.52 * pool + 0.48 * basin);
 
 	// Dual counter-scrolling Voronoi cellular caustics web ("网状条纹") on shallow & mid-depth riverbed/lakes
 	float caustic_fade = smoothstep(0.03, 0.18, final_vdepth) * (1.0 - smoothstep(1.35, 2.85, final_vdepth) * 0.72);
@@ -187,26 +199,67 @@ void fragment() {
 	float sun_caustic = day_light_scale * day_light_scale;
 	vec3 caustic_glow = caustic_color * (caustic_net * caustic_fade * caustic_dist_fade * sun_caustic * 0.34 * (1.0 - freeze_t));
 
-	vec3 tinted_bed = bed_lit_col * mix(vec3(1.0), shallow_tint * 1.48, smoothstep(0.04, 0.72, final_vdepth) * 0.42);
-	vec3 transmitted_bed = (tinted_bed + caustic_glow) * transmittance;
+	// Let the original caustic net pass through at its original strength.
+	// Keep the underlying sand and stone visible without tinting the channel brown.
+	float bed_share = mix(0.46, 0.21, shelf) * (1.0 - 0.52 * channel - 0.32 * pool);
+	vec3 transmitted_bed = bed_lit_col * vec3(0.84, 1.0, 0.95) * bed_share + caustic_glow * transmittance;
+	float light = clamp(day_light_scale, 0.08, 1.0);
+	float daylight = smoothstep(0.18, 0.95, light);
+	vec3 ambient_tint = mix(vec3(0.46, 0.77, 0.98), vec3(1.0), daylight);
+	vec3 body = water_tint * (1.0 - bed_share);
+	vec3 out_albedo = body * 0.55;
+	vec3 out_emission = transmitted_bed + body * ambient_tint * light * 0.56;
 
-	// 6. Clean foam-free & sparkle-free surface (all white foam & white wave-crest glints removed;
-	//    only the clear turquoise depth bands + Voronoi cellular caustic web remain!)
-	float foam_mask = 0.0;
-
-	// 7. Gentle Sky Fresnel Reflection (no white wave-crest sparkle dots)
+	// Low-contrast sky reflection and a broken contour following the actual shore.
 	vec3 view_dir_world = normalize(CAMERA_POSITION_WORLD - v_world_pos);
-	float ndotv = clamp(dot(world_normal, view_dir_world), 0.0, 1.0);
-	float raw_fres = pow(max(1.0 - ndotv, 1e-4), 2.8);
-	float fresnel = raw_fres * fresnel_boost * smoothstep(0.04, 0.35, final_vdepth);
+	float grazing = 1.0 - clamp(dot(world_normal, view_dir_world), 0.0, 1.0);
+	out_emission += sky_haze_color * light * fresnel_boost * grazing * grazing * shelf;
+	float shore_noise = smooth_noise(v_world_pos.xz * 0.37 - dir * t * 0.12);
+	float width = clamp(fwidth(vertical_depth), 0.004, 0.070);
+	float shore = abs(vertical_depth - foam_depth_max * (0.72 + 0.48 * shore_noise));
+	float foam_mask = (1.0 - smoothstep(0.010, 0.026 + width, shore))
+		* smoothstep(0.19, 0.51, shore_noise) * foam_opacity * (1.0 - freeze_t);
+	out_albedo = mix(out_albedo, foam_color * 0.58, foam_mask);
+	out_emission = mix(out_emission, foam_color * ambient_tint * light * 0.89, foam_mask);
 
-	// 8. Energy-Conserving Channel Split:
-	//    Transmitted riverbed + caustics + gentle sky sheen -> EMISSION (prevents riverbed double-shadowing!)
-	//    Water volume teal/cerulean color -> ALBEDO (receives true 3D sunlight, bridge & cliff shadows!)
-	vec3 water_body_weight = vec3(1.0) - transmittance;
-	vec3 out_albedo = water_tint * water_body_weight;
-	vec3 out_emission = transmitted_bed * (1.0 - fresnel * 0.72)
-	                  + (sky_haze_color * day_light_scale) * fresnel;
+	// Stage 5: Steep Mountain Waterfalls (translucent aqua + crisp vertical white falling streaks)
+	//          + Plunge-Pool Bottom White Splash Foam (lacy boiling whitewater spray at the foot of drops).
+	// Zero impact on calm rivers or mirror-flat lakes (v_waterfall == 0 && v_splash_pool == 0).
+	float waterfall_foam = 0.0;
+	float splash_foam = 0.0;
+	if (v_waterfall > 0.01 && freeze_t < 0.95) {
+		// Project along the falling water curtain (includes -v_world_pos.y so streaks run strictly vertically down cliff drops!)
+		float along_fall = dot(v_world_pos.xz, dir) - v_world_pos.y * 0.95;
+		float across_fall = dot(v_world_pos.xz, perp);
+		float t_fall = water_time * 2.55;
+		float streak_a = smooth_noise(vec2(across_fall * 1.95, along_fall * 0.16 - t_fall));
+		float streak_b = smooth_noise(vec2(across_fall * 3.85 + 3.7, along_fall * 0.28 - t_fall * 1.55));
+		float rib = streak_a * 0.58 + streak_b * 0.42;
+		float white_streaks = smoothstep(0.42, 0.78, rib);
+		float fall_w = smoothstep(0.06, 0.55, v_waterfall) * (1.0 - freeze_t);
+		// Base falling water stays vibrant aerated aqua-teal so crisp white vertical streaks stand out sharply!
+		vec3 fall_base_col = mix(vec3(0.42, 0.82, 0.84), vec3(0.97, 0.99, 1.0), white_streaks);
+		waterfall_foam = clamp(fall_w * (0.28 + 0.68 * white_streaks), 0.0, 0.95);
+
+		out_albedo = mix(out_albedo, fall_base_col * 0.64, fall_w * 0.82);
+		out_emission = mix(out_emission, fall_base_col * ambient_tint * light * (0.84 + 0.26 * white_streaks), fall_w * 0.88);
+	}
+	if (v_splash_pool > 0.01 && freeze_t < 0.95) {
+		// Lively frothy white splashing foam & concentric spray rings pooling at the bottom of the waterfall
+		float t_sp = water_time * 1.55;
+		float sp_n1 = smooth_noise(v_world_pos.xz * 0.95 - dir * (t_sp * 0.65));
+		float sp_n2 = smooth_noise(v_world_pos.xz * 2.15 + perp * (t_sp * 0.45) - dir * (t_sp * 0.95) + vec2(5.1, 9.3));
+		float ring_wave = 0.5 + 0.5 * sin(v_splash_pool * 16.0 - t_sp * 4.2 + sp_n1 * 4.0);
+		float lacy_foam = smoothstep(0.32, 0.74, sp_n1 * 0.46 + sp_n2 * 0.34 + ring_wave * 0.26);
+		// Dense white impact core right at the waterfall foot + lacy breaking spray rings spreading outward!
+		float core_splash = smoothstep(0.55, 0.95, v_splash_pool) * 0.55;
+		splash_foam = clamp(max(core_splash, v_splash_pool * lacy_foam * 1.15) * (1.0 - freeze_t), 0.0, 0.96);
+
+		vec3 splash_white = mix(vec3(0.84, 0.96, 0.97), vec3(0.98, 0.99, 1.0), lacy_foam);
+		out_albedo = mix(out_albedo, splash_white * 0.72, splash_foam);
+		out_emission = mix(out_emission, splash_white * ambient_tint * light * 1.08, splash_foam);
+	}
+	float total_foam = max(foam_mask, max(waterfall_foam, splash_foam));
 
 	// Winter frozen stream
 	if (freeze_t > 0.01) {
@@ -242,9 +295,12 @@ void fragment() {
 	ALBEDO = clamp(out_albedo, vec3(0.0), vec3(0.98));
 	EMISSION = clamp(out_emission, vec3(0.0), vec3(1.5));
 	NORMAL = normalize((VIEW_MATRIX * vec4(world_normal, 0.0)).xyz);
-	ROUGHNESS = mix(mix(water_roughness, 0.82, foam_mask), 0.30, freeze_t);
-	SPECULAR  = mix(mix(water_specular, 0.08, foam_mask), 0.48, freeze_t) * fog_spec_scale;
+	ROUGHNESS = mix(mix(water_roughness, 0.82, total_foam), 0.30, freeze_t);
+	SPECULAR  = mix(mix(water_specular, 0.08, total_foam), 0.48, freeze_t) * fog_spec_scale;
 	METALLIC  = 0.0;
 
-	ALPHA = smoothstep(0.0, shore_fade_depth, vertical_depth);
+	float base_alpha = smoothstep(0.0, shore_fade_depth, vertical_depth);
+	// Keep vertical waterfall sheets & bottom plunge-pool spray crisp even over thin mountain rock ledges
+	float fall_alpha = max(waterfall_foam * 0.92, splash_foam * 0.88 * smoothstep(0.005, 0.035, vertical_depth));
+	ALPHA = clamp(max(base_alpha, fall_alpha), 0.0, 1.0);
 }

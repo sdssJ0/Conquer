@@ -1354,9 +1354,9 @@ public partial class MacroHydrology : RefCounted
     {
         float baseHw;
         if (accL1 <= 95.0f)
-            baseHw = Mathf.Lerp(1.10f, 1.60f, Math.Clamp((accL1 - MinCreekAccum) / (95.0f - MinCreekAccum), 0.0f, 1.0f));
+            baseHw = Mathf.Lerp(1.42f, 1.78f, Math.Clamp((accL1 - MinCreekAccum) / (95.0f - MinCreekAccum), 0.0f, 1.0f));
         else if (accL1 <= 260.0f)
-            baseHw = Mathf.Lerp(1.60f, 3.00f, (accL1 - 95.0f) / 165.0f);
+            baseHw = Mathf.Lerp(1.78f, 3.00f, (accL1 - 95.0f) / 165.0f);
         else if (accL1 <= 720.0f)
             baseHw = Mathf.Lerp(3.00f, 6.00f, (accL1 - 260.0f) / 460.0f);
         else if (accL1 <= 2200.0f)
@@ -1364,9 +1364,10 @@ public partial class MacroHydrology : RefCounted
         else
             baseHw = Mathf.Lerp(11.00f, 17.00f, Math.Clamp((accL1 - 2200.0f) / 4500.0f, 0.0f, 1.0f));
 
-        float slopeMod = MathF.Pow(1.0f + 4.2f * MathF.Max(0.0f, localSlope), -0.22f);
-        float canyonMod = Mathf.Lerp(1.0f, 0.76f, Math.Clamp(canyonConfine, 0.0f, 1.0f));
-        return Math.Clamp(baseHw * slopeMod * canyonMod, 1.10f, 17.0f);
+        float slopeMod = MathF.Pow(1.0f + 3.2f * MathF.Max(0.0f, localSlope), -0.18f);
+        float canyonMod = Mathf.Lerp(1.0f, 0.80f, Math.Clamp(canyonConfine, 0.0f, 1.0f));
+        // Floor at 1.40m half-width (~2.8m full width) so diagonal creeks ALWAYS clear the 2.0m terrain grid cleanly (zero dry beading!)
+        return Math.Clamp(baseHw * slopeMod * canyonMod, 1.40f, 17.0f);
     }
 
     private float[] FitLakeContourRadii(Vector2 center, float baseR, float lakeSurfH)

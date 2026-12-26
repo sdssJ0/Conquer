@@ -1023,8 +1023,7 @@ public partial class WorldGenCs : RefCounted
                         st.CQx[candCnt] = qx;
                         st.CQy[candCnt] = qy;
                         st.CSlope[candCnt] = flatSegs[i + MacroHydrology.SegSlopeOffset];
-                        if (renderProfile)
-                            st.CBendBias[candCnt] = Lerp(flatSegs[i + SegBiasStart], flatSegs[i + SegBiasStart + 1], t);
+                        st.CBendBias[candCnt] = Lerp(flatSegs[i + SegBiasStart], flatSegs[i + SegBiasStart + 1], t);
                         candCnt++;
                     }
                 }
@@ -1036,7 +1035,6 @@ public partial class WorldGenCs : RefCounted
             {
                 double wSum = 0.0, hwSum = 0.0, fordSum = 0.0, surfSum = 0.0, fxSum = 0.0, fySum = 0.0, slopeSum = 0.0;
                 double signedUSum = 0.0, biasSum = 0.0;
-                bool blendProfile = renderProfile && minSdf < RiverExtrapolateM;
                 // Ultra-crisp softmax temperature (0.30m) so every river segment preserves its EXACT monotone
                 // planned water surface elevation & flow direction with zero cross-bleed from nearby streams!
                 const double invBlendTemp = 1.0 / 0.30;
@@ -1054,12 +1052,9 @@ public partial class WorldGenCs : RefCounted
                     fxSum += st.CFx[k] * w;
                     fySum += st.CFy[k] * w;
                     slopeSum += st.CSlope[k] * w;
-                    if (blendProfile)
-                    {
-                        double signedDist = (wy - st.CQy[k]) * st.CFx[k] - (wx - st.CQx[k]) * st.CFy[k];
-                        signedUSum += Math.Clamp(signedDist / Math.Max(st.CHw[k], 1.1), -1.2, 1.2) * w;
-                        biasSum += st.CBendBias[k] * w;
-                    }
+                    double signedDist = (wy - st.CQy[k]) * st.CFx[k] - (wx - st.CQx[k]) * st.CFy[k];
+                    signedUSum += Math.Clamp(signedDist / Math.Max(st.CHw[k], 1.1), -1.2, 1.2) * w;
+                    biasSum += st.CBendBias[k] * w;
                 }
 
                 if (wSum > 1e-6)
@@ -1069,14 +1064,10 @@ public partial class WorldGenCs : RefCounted
                     fordT = Math.Clamp(fordSum * invW, 0.0, 1.0);
                     rawSurfH = surfSum * invW;
                     dominantSlope = slopeSum * invW;
-                    if (blendProfile)
-                    {
-                        double shoreFade = 1.0 - Smoothstep(14.0, RiverExtrapolateM, mergedSdf);
-                        double fordFade = 1.0 - Smoothstep(0.65, 0.95, fordT);
-                        double scale = invW * shoreFade;
-                        st.RenderCrossX = signedUSum * scale;
-                        st.RenderCrossY = biasSum * fordFade * scale;
-                    }
+                    double shoreFade = 1.0 - Smoothstep(14.0, RiverExtrapolateM, mergedSdf);
+                    double fordFade = 1.0 - Smoothstep(0.65, 0.95, fordT);
+                    st.RenderCrossX = signedUSum * invW * shoreFade;
+                    st.RenderCrossY = biasSum * invW * fordFade * shoreFade;
                     double fl = Math.Sqrt(fxSum * fxSum + fySum * fySum);
                     if (fl > 0.001)
                     {
@@ -1097,12 +1088,12 @@ public partial class WorldGenCs : RefCounted
         double riverSdf = Math.Clamp(effectiveSdf, -RiverSdfClampM, RiverSdfClampM);
         riverDist = Math.Max(0.0, effectiveSdf + (lakeSdf < mergedSdf ? lakeMaxR : riverHw));
 
-        // 5-tier hydraulic channel depth (Tier 1 creek: 0.30..0.52m -> Tier 5 grand river: 2.2..2.85m)
+        // 5-tier hydraulic channel depth (Tier 1 creek: 0.44..0.58m -> Tier 5 grand river: 2.2..2.85m)
         double tierDepth;
-        if (riverHw <= 1.65)
-            tierDepth = Lerp(0.32, 0.52, Smoothstep(1.10, 1.65, riverHw));
+        if (riverHw <= 1.80)
+            tierDepth = Lerp(0.44, 0.56, Smoothstep(1.40, 1.80, riverHw));
         else if (riverHw <= 3.0)
-            tierDepth = Lerp(0.55, 0.92, (riverHw - 1.65) / 1.35);
+            tierDepth = Lerp(0.56, 0.92, (riverHw - 1.80) / 1.20);
         else if (riverHw <= 6.0)
             tierDepth = Lerp(0.95, 1.48, (riverHw - 3.0) / 3.0);
         else if (riverHw <= 11.0)
@@ -1247,8 +1238,24 @@ public partial class WorldGenCs : RefCounted
         }
         else
         {
-            waterDepth = EvalUProfileDepth(mergedSdf, riverHw, channelDepth);
+            // Stage 5 asymmetric river bend cross-section on Tier 3~5 bends:
+            // Outer bend scours deeper & steeper; inner bend forms a translucent shallow sandbar/shoal!
+            double bendStrength = Smoothstep(3.2, 7.5, riverHw) * (1.0 - Smoothstep(0.45, 0.85, fordT));
+            double asym = Math.Clamp(st.RenderCrossX * st.RenderCrossY * 1.45, -0.42, 0.42) * bendStrength;
+            double asymDepth = Math.Clamp(channelDepth * (1.0 + asym * (asym >= 0.0 ? 0.55 : 0.92)), 0.28, 3.05);
+            waterDepth = EvalUProfileDepth(mergedSdf, riverHw, asymDepth);
             carvedH = surfH - waterDepth;
+
+            // Stage 4 unified Manning-approximated flow speed (magnitude stored in WaterFlow):
+            // Calm plain rivers ~0.70, brisk streams ~1.05, steep mountain waterfalls/rapids up to ~2.5!
+            if (waterDepth > 0.01 && (fx * fx + fy * fy) > 1e-6)
+            {
+                double speedNorm = Math.Clamp(
+                    0.45 + Math.Sqrt(Math.Max(0.001, dominantSlope) * 100.0) * Math.Pow(Math.Max(0.25, waterDepth), 0.35) * 0.55,
+                    0.35, 2.50);
+                fx *= speedNorm;
+                fy *= speedNorm;
+            }
         }
 
         double spawnDistSq = wx * wx + wy * wy;

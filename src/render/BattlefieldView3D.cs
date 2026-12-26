@@ -179,6 +179,8 @@ public partial class BattlefieldView3D : Node3D
     private ImageTexture _waterDepthTexture;
     private Vector2[] _waterFlowArr = Array.Empty<Vector2>();
     private bool[] _waterNearArr = Array.Empty<bool>();
+    private float[] _waterFallArr = Array.Empty<float>();
+    private float[] _waterSplashArr = Array.Empty<float>();
     private readonly List<Vector3> _waterVerts = new(4096);
     private readonly List<Vector3> _waterNorms = new(4096);
     private readonly List<Color> _waterCols = new(4096);
@@ -1089,6 +1091,8 @@ public partial class BattlefieldView3D : Node3D
         _waterSurfY = new float[vCount];
         _waterFlowArr = new Vector2[vCount];
         _waterNearArr = new bool[vCount];
+        _waterFallArr = new float[vCount];
+        _waterSplashArr = new float[vCount];
         _waterRemap = new int[vCount];
     }
 
@@ -1234,9 +1238,10 @@ public partial class BattlefieldView3D : Node3D
                 }
                 else
                 {
-                    // Stage 5.0 1:1 alignment: 3D water sits EXACTLY on authoritative WaterSurfaceH (zero hidden -0.28m offset
-                    // or extra bank incising that would diverge from logical depth, bridges, or soldier wading!)
-                    bedCarve = 0.0f;
+                    // Stage 5.0 1:1 alignment: 3D water sits EXACTLY on authoritative WaterSurfaceH.
+                    // When zoomed far out (LOD step > 2.2m), subtly recess wet narrow creek beds by 0.16m so coarse
+                    // diagonal terrain triangles never bridge dry sand across a 2.8m Tier 1 creek!
+                    bedCarve = (step > 2.2f && waterDepth > 0.02f && waterDepth < 0.75f) ? 0.16f : 0.0f;
                     surfY = surfSample;
                 }
 
@@ -1450,7 +1455,83 @@ public partial class BattlefieldView3D : Node3D
         _waterNorms.Clear();
         _waterCols.Clear();
         _waterIndices.Clear();
-        Array.Fill(_waterRemap, -1, 0, cols * rows);
+        int totalVerts = cols * rows;
+        Array.Fill(_waterRemap, -1, 0, totalVerts);
+        Array.Clear(_waterFallArr, 0, totalVerts);
+        Array.Clear(_waterSplashArr, 0, totalVerts);
+
+        // Pass 1: Compute true surface drop slope -> waterfall mask (0 on calm rivers/lakes, 0.2..1.0 on steep cascades!)
+        bool anyWaterfall = false;
+        for (int rz = 0; rz < rows; rz++)
+        {
+            int rowBase = rz * cols;
+            for (int cx = 0; cx < cols; cx++)
+            {
+                int idx = rowBase + cx;
+                if (!_waterNearArr[idx]) continue;
+                float sy = _waterSurfY[idx];
+                float syL = cx > 0 && _waterNearArr[idx - 1] ? _waterSurfY[idx - 1] : sy;
+                float syR = cx < cols - 1 && _waterNearArr[idx + 1] ? _waterSurfY[idx + 1] : sy;
+                float syU = rz > 0 && _waterNearArr[idx - cols] ? _waterSurfY[idx - cols] : sy;
+                float syD = rz < rows - 1 && _waterNearArr[idx + cols] ? _waterSurfY[idx + cols] : sy;
+                float spanX = (cx > 0 && _waterNearArr[idx - 1] ? 1.0f : 0.0f) + (cx < cols - 1 && _waterNearArr[idx + 1] ? 1.0f : 0.0f);
+                float spanZ = (rz > 0 && _waterNearArr[idx - cols] ? 1.0f : 0.0f) + (rz < rows - 1 && _waterNearArr[idx + cols] ? 1.0f : 0.0f);
+                float gX = spanX > 0.5f ? (syR - syL) / (spanX * step) : 0.0f;
+                float gZ = spanZ > 0.5f ? (syD - syU) / (spanZ * step) : 0.0f;
+                float rawSlope = MathF.Sqrt(gX * gX + gZ * gZ);
+                // Check 3x3 neighborhood for active river flow (so bank vertices of a waterfall keep full fallT while still lakes remain 0!)
+                bool hasFlow = _waterFlowArr[idx].LengthSquared() > 0.01f;
+                if (!hasFlow)
+                {
+                    int fz0 = Math.Max(0, rz - 1), fz1 = Math.Min(rows - 1, rz + 1);
+                    int fx0 = Math.Max(0, cx - 1), fx1 = Math.Min(cols - 1, cx + 1);
+                    for (int nz = fz0; nz <= fz1 && !hasFlow; nz++)
+                        for (int nx = fx0; nx <= fx1; nx++)
+                            if (_waterFlowArr[nz * cols + nx].LengthSquared() > 0.01f) { hasFlow = true; break; }
+                }
+                float fallT = hasFlow ? SmoothStep(0.14f, 0.36f, rawSlope) : 0.0f;
+                _waterFallArr[idx] = fallT;
+                if (fallT > 0.15f) anyWaterfall = true;
+            }
+        }
+
+        // Pass 2: Detect waterfall plunge pools (bottom of steep drops) for lively white splashing foam!
+        if (anyWaterfall)
+        {
+            for (int rz = 0; rz < rows; rz++)
+            {
+                int rowBase = rz * cols;
+                for (int cx = 0; cx < cols; cx++)
+                {
+                    int idx = rowBase + cx;
+                    if (!_waterNearArr[idx]) continue;
+                    float sy = _waterSurfY[idx];
+                    float myFall = _waterFallArr[idx];
+                    float bestSplash = 0.0f;
+                    int rMinZ = Math.Max(0, rz - 3), rMaxZ = Math.Min(rows - 1, rz + 3);
+                    int rMinX = Math.Max(0, cx - 3), rMaxX = Math.Min(cols - 1, cx + 3);
+                    for (int nz = rMinZ; nz <= rMaxZ; nz++)
+                    {
+                        int nRow = nz * cols;
+                        for (int nx = rMinX; nx <= rMaxX; nx++)
+                        {
+                            int nIdx = nRow + nx;
+                            float nbFall = _waterFallArr[nIdx];
+                            if (nbFall < 0.20f) continue;
+                            float dropH = _waterSurfY[nIdx] - sy;
+                            if (dropH < 0.28f) continue;
+                            float distM = MathF.Sqrt((nx - cx) * (nx - cx) + (nz - rz) * (nz - rz)) * step;
+                            float distW = 1.0f - SmoothStep(step * 0.7f, step * 3.4f, distM);
+                            float dropW = SmoothStep(0.28f, 1.35f, dropH);
+                            float landingW = 1.0f - myFall * 0.45f;
+                            float s = nbFall * dropW * distW * landingW;
+                            if (s > bestSplash) bestSplash = s;
+                        }
+                    }
+                    _waterSplashArr[idx] = Math.Clamp(bestSplash * 1.45f, 0.0f, 1.0f);
+                }
+            }
+        }
 
         int GetOrAddWaterVert(int gridIdx)
         {
@@ -1460,7 +1541,10 @@ public partial class BattlefieldView3D : Node3D
             _waterRemap[gridIdx] = mapped;
 
             var tv = _verts[gridIdx];
-            float sy = _waterSurfY[gridIdx];
+            float fallT = _waterFallArr[gridIdx];
+            float splashT = _waterSplashArr[gridIdx];
+            // Lift steep falling waterfall sheets slightly off diagonal cliff rock triangles so the vertical cascade never clips!
+            float sy = _waterSurfY[gridIdx] + fallT * 0.30f + splashT * 0.08f;
             _waterVerts.Add(new Vector3(tv.X, sy, tv.Z));
             // Use the current grid spacing so changing LOD keeps the same flow slope.
             int gx = gridIdx % cols;
@@ -1473,11 +1557,21 @@ public partial class BattlefieldView3D : Node3D
             float spanZ = (gz > 0 && _waterNearArr[gridIdx - cols] ? 1.0f : 0.0f) + (gz < rows - 1 && _waterNearArr[gridIdx + cols] ? 1.0f : 0.0f);
             float gX = spanX > 0.5f ? (syR - syL) / (spanX * step) : 0.0f;
             float gZ = spanZ > 0.5f ? (syD - syU) / (spanZ * step) : 0.0f;
-            _waterNorms.Add(new Vector3(-Math.Clamp(gX, -0.35f, 0.35f), 1.0f, -Math.Clamp(gZ, -0.35f, 0.35f)).Normalized());
+            float nClamp = fallT > 0.05f ? 0.85f : 0.35f;
+            _waterNorms.Add(new Vector3(-Math.Clamp(gX, -nClamp, nClamp), 1.0f, -Math.Clamp(gZ, -nClamp, nClamp)).Normalized());
+            // Normalize Manning flow vector before packing direction into COLOR.gb (zero clipping on fast rapids!)
             var fl = _waterFlowArr[gridIdx];
-            float fx = Math.Clamp(fl.X * 0.5f + 0.5f, 0.0f, 1.0f);
-            float fz = Math.Clamp(fl.Y * 0.5f + 0.5f, 0.0f, 1.0f);
-            _waterCols.Add(new Color(0.0f, fx, fz, 1.0f));
+            float flLen = fl.Length();
+            Vector2 flDir = flLen > 0.01f ? (fl / flLen) : Vector2.Zero;
+            // On steep bank vertices with zero direct flow, borrow direction from water surface downhill gradient!
+            if (flLen <= 0.01f && (fallT > 0.05f || splashT > 0.05f))
+            {
+                var gradDown = new Vector2(-gX, -gZ);
+                if (gradDown.LengthSquared() > 0.0001f) flDir = gradDown.Normalized();
+            }
+            float fx = Math.Clamp(flDir.X * 0.5f + 0.5f, 0.0f, 1.0f);
+            float fz = Math.Clamp(flDir.Y * 0.5f + 0.5f, 0.0f, 1.0f);
+            _waterCols.Add(new Color(fallT, fx, fz, splashT));
             return mapped;
         }
 

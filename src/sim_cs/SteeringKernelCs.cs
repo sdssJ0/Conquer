@@ -910,6 +910,7 @@ public sealed class SteeringKernelCs
                 float terrainMult = 1.0f;
                 float driftX = 0f, driftY = 0f;
                 bool inShallowWater = false;
+                bool breaksCavalryChargeWater = false;
                 float slopeDot = 0.0f;
                 float slopeSqNow = 0.0f;
                 if (useEnv)
@@ -969,16 +970,31 @@ public sealed class SteeringKernelCs
                             else
                             {
                                 inShallowWater = true;
+                                // Stage 4: 5-Tier Tactical Wading Physics
+                                //   Tier 1 Mountain Creek (wd <= 0.55m): light slowdown (0.82x foot / 0.76x cav), does NOT kill cavalry charge!
+                                //   Tier 2 Small Tributary (0.55..0.82m): moderate wading (0.64x foot / 0.48x cav), BREAKS cavalry charge!
+                                //   Tier 3 Medium Stream / Ford (0.82..1.0m): heavy wading (0.50x foot / 0.36x cav), breaks charge!
+                                //   Tier 4/5 Deep River & Lakes (> 1.0m): impassable in NavGrid; emergency wading (0.25x / 0.22x).
                                 bool isDeep = wd > 1.0f;
+                                bool isCreek = wd <= 0.55f;
+                                bool isMidStream = !isCreek && !isDeep && wd > 0.82f;
+                                breaksCavalryChargeWater = !isCreek;
                                 if (isDeep)
                                     terrainMult *= isMounted ? 0.22f : DeepWaterSpeedFactor;
+                                else if (isCreek)
+                                    terrainMult *= isMounted ? 0.76f : 0.82f;
+                                else if (isMidStream)
+                                    terrainMult *= isMounted ? 0.36f : 0.50f;
                                 else
-                                    terrainMult *= isMounted ? 0.48f : WaterSpeedFactor;
+                                    terrainMult *= isMounted ? 0.48f : 0.64f;
                                 // Never stack steep riverbank slope penalty on top of deep-water wading to near-zero speed.
-                                float minWaterMult = isDeep ? (isMounted ? 0.20f : 0.24f) : (isMounted ? 0.38f : 0.42f);
+                                float minWaterMult = isDeep ? (isMounted ? 0.20f : 0.24f) : (isCreek ? 0.58f : (isMounted ? 0.34f : 0.40f));
                                 if (terrainMult < minWaterMult) terrainMult = minWaterMult;
                                 terrain.GetWaterFlow(sPx, sPy, out float wfx, out float wfy);
-                                float driftScale = (usingFlowNow || hasDetour[i] != 0 || isRally) ? (WaterFlowDrift * 0.25f) : (isDeep ? WaterFlowDrift * 1.15f : WaterFlowDrift);
+                                // Flow vector magnitude encodes real Manning slope-driven velocity (0 in lakes, strong in steep rapids!)
+                                float driftScale = (usingFlowNow || hasDetour[i] != 0 || isRally)
+                                    ? (WaterFlowDrift * 0.25f)
+                                    : (isDeep ? WaterFlowDrift * 1.15f : (isCreek ? WaterFlowDrift * 0.55f : WaterFlowDrift));
                                 driftX = wfx * driftScale;
                                 driftY = wfy * driftScale;
                             }
@@ -1038,7 +1054,9 @@ public sealed class SteeringKernelCs
 
                 float tgtVx = desVx + sepVx + driftX;
                 float tgtVy = desVy + sepVy + driftY;
-                float speedCap = inShallowWater ? maxSpeed * (isMounted ? 0.50f : 0.72f) : maxSpeed * MathF.Max(1.0f, terrainMult) * 1.25f;
+                float speedCap = inShallowWater
+                    ? maxSpeed * (breaksCavalryChargeWater ? (isMounted ? 0.50f : 0.72f) : (isMounted ? 0.80f : 0.86f))
+                    : maxSpeed * MathF.Max(1.0f, terrainMult) * 1.25f;
                 float tgtLenSq = tgtVx * tgtVx + tgtVy * tgtVy;
                 if (tgtLenSq > speedCap * speedCap)
                 {
@@ -1093,8 +1111,9 @@ public sealed class SteeringKernelCs
                 if (isMounted && unit.ChargeBuildDist > 0.0f && !isRouting)
                 {
                     bool onRubble = myNearFort && (myFlags & FortressFieldCs.FlagOnRubble) != 0;
-                    // Prohibit cavalry charges uphill (> ~8°) or across steep rocky crags (> ~24°)
-                    if (inShallowWater || onRubble || slopeDot > 0.14f || slopeSqNow > 0.44f * 0.44f)
+                    // Prohibit cavalry charges in Tier 2+ rivers (wd > 0.55m), rubble, uphill (> ~8°), or steep crags (> ~24°)
+                    // Shallow Tier 1 mountain creeks (wd <= 0.55m) only slightly slow cavalry without killing momentum!
+                    if (breaksCavalryChargeWater || onRubble || slopeDot > 0.14f || slopeSqNow > 0.44f * 0.44f)
                     {
                         nextChg = 0.0f;
                         nextChgDist = 0.0f;

@@ -362,7 +362,9 @@ public sealed partial class RoadNetwork
             var flowSum = Vector2.Zero;
             int wetCount = 0;
             float maxHw = 0.0f;
+            float maxDepth = 0.0f;
             float maxSurf = 0.0f;
+            float minSurf = float.PositiveInfinity;
 
             void FlushCrossing()
             {
@@ -378,8 +380,14 @@ public sealed partial class RoadNetwork
 
                 var roadSpan = exitPos - enterPos;
                 float crossSpan = roadSpan.Length();
-                // Never build a bridge across wide highland/lowland lakes!
-                if (maxHw > 13.5f || crossSpan > 36.0f) return;
+                float dropSlope = (maxSurf - minSurf) / MathF.Max(2.0f, crossSpan);
+                // Stage 6 Tiered Bridge Calibration:
+                // - Never bridge wide mirror-flat lakes (zero flow + wide span) or steep waterfalls (slope > 0.14)
+                // - Skip heavy bridges over tiny shallow Tier 1 mountain creeks (hw < 1.70m, depth < 0.56m -> wade directly!)
+                // - Support Tier 2~3 timber bridges and Tier 4~5 grand stone bridges up to 34m wide (hw <= 17.5m)!
+                bool isLake = (flowSum.LengthSquared() < 0.02f && crossSpan > 20.0f) || maxHw > 17.8f;
+                if (isLake || crossSpan > 46.0f || dropSlope > 0.14f) return;
+                if (maxHw < 1.70f && maxDepth < 0.56f) return;
                 var roadDir = crossSpan > 0.5f ? (roadSpan / crossSpan) : Vector2.Right;
 
                 Vector2 axis;
@@ -396,15 +404,15 @@ public sealed partial class RoadNetwork
                     axis = roadDir;
                 }
                 var normal = new Vector2(-axis.Y, axis.X);
-                bool isStone = maxHw >= 3.2f;
+                bool isStone = maxHw >= 4.2f;
                 result.Add(new TerrainField.BridgeDef
                 {
                     Center = mid,
-                    HalfLength = Math.Clamp(MathF.Max(maxHw + 6.0f, crossSpan * 0.5f + 4.8f), 7.5f, 22.0f),
-                    HalfWidth = isStone ? 5.0f : 4.2f,
+                    HalfLength = Math.Clamp(MathF.Max(maxHw + 6.5f, crossSpan * 0.5f + 5.0f), 8.0f, 25.5f),
+                    HalfWidth = isStone ? 5.2f : 4.2f,
                     Axis = axis,
                     Normal = normal,
-                    DeckHeight = maxSurf + 0.58f,
+                    DeckHeight = maxSurf + 0.62f,
                     IsStone = isStone,
                     IsRoadBridge = true,
                 });
@@ -439,14 +447,18 @@ public sealed partial class RoadNetwork
                             flowSum = Vector2.Zero;
                             wetCount = 0;
                             maxHw = 0.0f;
+                            maxDepth = 0.0f;
                             maxSurf = 0.0f;
+                            minSurf = float.PositiveInfinity;
                         }
                         exitPos = p;
                         centerSum += p;
                         flowSum += raw.WaterFlow;
                         wetCount++;
                         if (raw.RiverHw > maxHw) maxHw = raw.RiverHw;
+                        if (raw.WaterDepth > maxDepth) maxDepth = raw.WaterDepth;
                         if (raw.WaterSurfaceH > maxSurf) maxSurf = raw.WaterSurfaceH;
+                        if (raw.WaterSurfaceH < minSurf) minSurf = raw.WaterSurfaceH;
                     }
                     else if (inWater)
                     {

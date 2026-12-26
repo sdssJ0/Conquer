@@ -19,6 +19,38 @@ public partial class Battlefield25DAudit : SceneTree
     private double _panSyncMax;
     private int _panSamples;
 
+    private byte[] _depthReference;
+    private Vector2 _depthCenter;
+    private Vector2 _wfTargetPos;
+    private Vector2 _grandTargetPos;
+
+    // Compare the same 128 m square in world space, independent of perspective,
+    // lighting, animated caustics and the placement of the sliding texture window.
+    private void CheckWaterDepth(bool capture)
+    {
+        var mesh = _game.BattlefieldView3D.GetNode<MeshInstance3D>("OpticalWater25DMesh");
+        var mat = (ShaderMaterial)mesh.MaterialOverride;
+        var grid = mat.GetShaderParameter("channel_grid").AsVector4();
+        var texture = mat.GetShaderParameter("channel_depth_tex").As<Texture2D>();
+        if (!mesh.Visible || texture == null || grid.Z != TerrainField.ChunkCellSize)
+            throw new InvalidOperationException("Missing world-space water depth");
+        if (capture) _depthCenter = _game.Camera3D.FocusMeters;
+        var center = (Vector2I)((_depthCenter - new Vector2(grid.X, grid.Y)) / grid.Z).Floor();
+        using var image = texture.GetImage();
+        using var region = image.GetRegion(new Rect2I(center - new Vector2I(32, 32), new Vector2I(64, 64)));
+        byte[] values = region.GetData();
+        if (capture)
+        {
+            if (!Array.Exists(values, v => v > 0)) throw new InvalidOperationException("Empty water sample");
+            _depthReference = values;
+        }
+        else if (!values.AsSpan().SequenceEqual(_depthReference))
+            throw new InvalidOperationException("Water depth changed with camera zoom or pan");
+        var terrain = _game.BattlefieldView3D.GetNode<MeshInstance3D>("Terrain25DMesh");
+        var step = ((ShaderMaterial)terrain.MaterialOverride).GetShaderParameter("window_step").AsSingle();
+        GD.Print($"WATER_ZOOM samples={values.Length} step={step:F1} origin=({grid.X},{grid.Y}) reference={capture}");
+    }
+
     public override void _Initialize()
     {
         _outDir = OS.GetEnvironment("LIGHTING_AUDIT_DIR");
@@ -244,6 +276,17 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 285:
                     SaveFrame("b25d_lake_vista");
+                    CheckWaterDepth(true);
+                    _game.Camera3D.SetDistanceImmediate(90.0f);
+                    break;
+                case 291:
+                    SaveFrame("b25d_lake_close");
+                    CheckWaterDepth(false);
+                    _game.Camera3D.FocusOnMeters(_depthCenter + new Vector2(34, -12));
+                    _game.Camera3D.SetDistanceImmediate(240.0f);
+                    break;
+                case 297:
+                    CheckWaterDepth(false);
                     // Next inspect a real Y-Confluence in basin (0,0) (or high mountain river valley)
                     var b0 = _game.World.Terrain.WorldGen.Hydrology.GetOrBuildBasin(Vector2I.Zero);
                     if (b0.ConfluencePoints.Count > 0)
@@ -259,8 +302,14 @@ public partial class Battlefield25DAudit : SceneTree
                         _game.Camera3D.SetYawImmediate(-0.38f);
                     }
                     break;
-                case 305:
+                case 317:
                     SaveFrame("b25d_mountain_river_canyon");
+                    CheckWaterDepth(true);
+                    _game.Camera3D.SetDistanceImmediate(92.0f);
+                    break;
+                case 323:
+                    CheckWaterDepth(false);
+                    SaveFrame("b25d_river_close");
                     // Also check road bridges & deduplication near origin basin!
                     var bridges = _game.World.Terrain.Bridges;
                     int roadBr = 0, wildBr = 0;
@@ -295,6 +344,74 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 340:
                     SaveFrame("b25d_road_bridge_or_range");
+                    // Stage 5 Milestone B capture #1: steepest real mountain waterfall + bottom plunge-pool white splash foam!
+                    {
+                        var wgWf = _game.World.Terrain.WorldGen;
+                        Vector2 bestWfPos = Vector2.Zero;
+                        Vector2 bestWfDir = Vector2.Down;
+                        float bestWfScore = 0.0f;
+                        float bestWfSlope = 0.0f;
+                        float bestWfSurf = 0.0f;
+                        Vector2 bestGrandPos = Vector2.Zero;
+                        float bestGrandW = 0.0f;
+                        for (int by = -1; by <= 1; by++)
+                        {
+                            for (int bx = -1; bx <= 1; bx++)
+                            {
+                                var b = wgWf.Hydrology.GetOrBuildBasin(new Vector2I(bx, by));
+                                foreach (var fb in b.ChunkFlatBuckets.Values)
+                                {
+                                    for (int i = 0; i < fb.Length; i += MacroHydrology.SegFlatStride)
+                                    {
+                                        float sl = fb[i + MacroHydrology.SegSlopeOffset];
+                                        float sa = fb[i + 9];
+                                        float sb = fb[i + 10];
+                                        float drop = sa - sb;
+                                        float wFull = fb[i + 7] + fb[i + 8];
+                                        var pEnd = new Vector2(fb[i] + fb[i + 2], fb[i + 1] + fb[i + 3]);
+                                        var fdir = new Vector2(fb[i + 5], fb[i + 6]);
+                                        // Favor tall visible waterfalls (large drop + good width, flowing southward/frontward toward camera)
+                                        if (sl >= 0.35f && drop >= 3.5f && sa >= 10.0f)
+                                        {
+                                            float score = drop * wFull * (fdir.Y > 0.15f ? 1.8f : 1.0f);
+                                            if (score > bestWfScore)
+                                            {
+                                                bestWfScore = score;
+                                                bestWfSlope = sl;
+                                                bestWfSurf = sa;
+                                                bestWfPos = pEnd; // Frame the landing pool & rising waterfall behind it!
+                                                bestWfDir = fdir.LengthSquared() > 0.01f ? fdir.Normalized() : Vector2.Down;
+                                            }
+                                        }
+                                        if (wFull > bestGrandW && MathF.Abs(pEnd.X) < 1600.0f && MathF.Abs(pEnd.Y) < 1600.0f)
+                                        {
+                                            bestGrandW = wFull;
+                                            bestGrandPos = pEnd;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        GD.Print($"WATERFALL_AND_GRAND_AUDIT bestWaterfallSlope={bestWfSlope:F2} surf={bestWfSurf:F1}m pos=({bestWfPos.X:F0},{bestWfPos.Y:F0}) dir=({bestWfDir.X:F2},{bestWfDir.Y:F2}) | grandRiverW={bestGrandW:F1}m pos=({bestGrandPos.X:F0},{bestGrandPos.Y:F0})");
+                        _wfTargetPos = bestWfPos;
+                        _grandTargetPos = bestGrandPos;
+                        _game.Camera3D.FocusOnMeters(_wfTargetPos);
+                        _game.Camera3D.SetDistanceImmediate(64.0f);
+                        // Orient camera directly facing the waterfall front so the cliff face never blocks the drop!
+                        float faceYaw = MathF.Atan2(bestWfDir.X, bestWfDir.Y);
+                        _game.Camera3D.SetYawImmediate(faceYaw);
+                        _game.TimeScale = 1.0f; // Animate waterfall streaks & plunge-pool splash foam!
+                    }
+                    break;
+                case 365:
+                    SaveFrame("b25d_waterfall_splash");
+                    _game.Camera3D.FocusOnMeters(_grandTargetPos);
+                    _game.Camera3D.SetDistanceImmediate(142.0f);
+                    _game.Camera3D.SetYawImmediate(-0.26f);
+                    break;
+                case 390:
+                    SaveFrame("b25d_grand_river");
+                    _game.TimeScale = 0.0f;
                     // Audit Capturable Roadside Flag Waystations: starts neutral -> captured by arriving player squad -> grants live vision under FoW!
                     if (_game.World.Waystations.Stations.Count > 0)
                     {
@@ -370,7 +487,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetDistanceImmediate(185.0f);
                     _game.Camera3D.SetYawImmediate(-0.22f);
                     break;
-                case 365:
+                case 415:
                     SaveFrame("b25d_mountain_pass");
                     // Live melee + cavalry charge clash closeup to verify blood splatters, hoofprints, slash arcs & knockback!
                     var clashOrigin = new Vector2(-28.0f, 2.0f);
@@ -385,7 +502,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetYawImmediate(-0.18f);
                     _game.TimeScale = 1.5f;
                     break;
-                case 550:
+                case 600:
                     // Capture while live melee is raging (freeze only AFTER capture so slashes/sparks are mid-swing!)
                     SaveFrame("b25d_combat_blood_vfx");
                     _game.TimeScale = 0.0f;
