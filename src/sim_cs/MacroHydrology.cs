@@ -5,50 +5,66 @@ using Godot;
 namespace Conquerer.Sim;
 
 /// <summary>
-/// True Mountain-First Macro Hydrology Engine (pure C# simulation, zero Node/render deps).
-/// - Samples the authoritative continuous mountain elevation field FIRST on a 32m overlapping watershed grid
-///   (zero artificial tilted-plane or hardcoded trunk/tributary templates!).
-/// - Priority-Flood seeded from all natural perimeter valley exits (zero artificial boundary walls).
-/// - Sparse, grand lowland main rivers + crisp highland creeks with strict DAG downhill monotonicity
-///   (water NEVER flows uphill!).
-/// - Graph-level &amp; Hermite spline Y-confluence alignment guaranteeing smooth downstream merge angles
-///   (25°~65°, ZERO hooked/barbed acute turns!).
-/// - Natural highland tarn lakes &amp; lowland basin lakes blended seamlessly into the water SDF.
+/// Stage 5.0 True Mountain-First L1 Hydrology Engine (pure C# simulation, zero Node/render deps).
+/// - Coupled to L0 MacroDrainageGrid for bit-exact cross-basin BoundaryPortals (0/N boundary dead-ends!).
+/// - Strict DAG topology stabilization: D8 -> Y-Confluence re-routing -> Lake truncation -> FULL accumFinal recomputation -> dead downstream pruning!
+/// - 5-tier tactical river hierarchy (Tier 1: 2.2~3.2m mountain creeks up to Tier 5: 22~34m grand rivers),
+///   modulated by discharge, slope, and valley confinement.
+/// - Tier-adaptive steep mountain slopes (up to 35% on Tier 1 creeks -> flows directly down mountain slopes
+///   without bulldozing flat trenches!).
+/// - Strictly monotonic downhill WaterSurfaceH across every segment AND every boundary portal.
+/// - Contour-fitted mirror-flat lakes stored in dedicated ChunkLakeBuckets (0.000m internal height variance, 0 flow!).
 /// </summary>
 public partial class MacroHydrology : RefCounted
 {
     public const float BasinSizeM = 1536.0f;
     public const float CoarseCellM = 64.0f;       // Chunk bucket key size (matches TerrainField.ChunkSizeM)
-    public const float HydroStepM = 32.0f;        // 2x finer hydrological resolution for true mountain valleys
+    public const float HydroStepM = 32.0f;        // 32m local hydrological resolution
     public const int CoreCells = 48;              // 48 * 32m = 1536m
-    public const int HydroPad = 4;                // 128m overlapping halo on all 4 sides for seamless basin transitions
-    public const int GridN = CoreCells + 1 + 2 * HydroPad; // 57x57 = 3249 cells (<0.5ms per basin)
+    public const int GridN = CoreCells + 1;       // 49x49 = 2401 cells (boundary cells lie EXACTLY on 1536m seams!)
     public const int MaxCachedBasins = 16;
 
     public const float OutletBaseH = 2.0f;
-    // Calibrated for 32m orographic grid -> sparse, grand main rivers + clean mountain tributaries (no cluttered twigs!)
-    public const float TributaryAccumThreshold = 92.0f;
-    public const float TrunkAccumThreshold = 260.0f;
-    public const float ValleyInfluencePadM = 116.0f;
-    public const int SegFlatStride = 19;
+    // 5-tier discharge thresholds (in 32m-cell orographic runoff units):
+    //   Tier 1 Mountain Creek (2.2~3.2m):   28 .. 75
+    //   Tier 2 Small Tributary (3.2~6.0m):  75 .. 190
+    //   Tier 3 Medium Tributary (6~12m):   190 .. 440
+    //   Tier 4 Main River (12~22m):        440 .. 980
+    //   Tier 5 Grand Trunk (22~34m):       980+
+    public const float MinCreekAccum = 28.0f;
+    public const float TributaryAccumThreshold = MinCreekAccum;
+    public const float TrunkAccumThreshold = 440.0f;
+    public const float ValleyInfluencePadM = 96.0f;
+    // Stride 21: pA(2), ab(2), invLsq(1), dir(2), hw(2), surf(2), ford(2), bbox(4), bias(2), chainId(1), slope(1)
+    public const int SegFlatStride = 21;
     public const int SegBiasStart = 17;
+    public const int SegChainIdOffset = 19;
+    public const int SegSlopeOffset = 20;
+    // Stride 13: cx, cy, surfH, depth, maxR, r0..r7 (8 polar contour radii every 45 deg)
+    public const int LakeFlatStride = 13;
 
     public const float SplineTargetSpacingM = 11.0f;
     public const float FordSpacingM = 310.0f;
     public const float FordMinDistM = 230.0f;
     public const float FordCoreHalfLenM = 7.0f;
     public const float FordRampLenM = 30.0f;
-    public const float FordWidenRatio = 0.15f;
+    public const float FordWidenRatio = 0.18f;
 
     private static readonly int[] D8Dx = { -1, 1, 0, 0, -1, 1, -1, 1 };
     private static readonly int[] D8Dy = { 0, 0, -1, 1, -1, -1, 1, 1 };
-    private static readonly float[] D8Dist = { HydroStepM, HydroStepM, HydroStepM, HydroStepM, HydroStepM * 1.41421356f, HydroStepM * 1.41421356f, HydroStepM * 1.41421356f, HydroStepM * 1.41421356f };
+    private static readonly float[] D8Dist =
+    {
+        HydroStepM, HydroStepM, HydroStepM, HydroStepM,
+        HydroStepM * 1.41421356f, HydroStepM * 1.41421356f, HydroStepM * 1.41421356f, HydroStepM * 1.41421356f,
+    };
 
     public sealed class LakeDef
     {
         public Vector2 Center;
         public float Radius;
         public float SurfaceH;
+        public float Depth;
+        public float[] Radii8 = new float[8];
         public bool IsHighland;
         public bool IsTerminal;
     }
@@ -58,13 +74,17 @@ public partial class MacroHydrology : RefCounted
         public Vector2I Coord;
         public Vector2 Origin;
         public readonly Dictionary<Vector2I, float[]> ChunkFlatBuckets = new();
+        public readonly Dictionary<Vector2I, float[]> ChunkLakeBuckets = new();
         public readonly List<Vector2> ConfluencePoints = new();
         public readonly List<Vector2> FordCenters = new();
         public readonly List<TerrainField.BridgeDef> Bridges = new();
         public readonly List<LakeDef> Lakes = new();
+        public readonly List<MacroDrainageGrid.BoundaryPortal> Portals = new();
         public int UphillSegments;
         public int HookedConfluences;
         public float MaxConfluenceAngleDeg;
+        public float MinWidthM = 999.0f;
+        public float MaxWidthM;
         public int LastAccessStamp;
     }
 
@@ -77,6 +97,7 @@ public partial class MacroHydrology : RefCounted
     private readonly FastNoiseLite _detailNoise;
     private readonly FastNoiseLite _meanderNoise;
     private readonly Func<Vector2, float> _drainageSampler;
+    private readonly MacroDrainageGrid _l0;
 
     public MacroHydrology(int seed = 303, Func<Vector2, float> drainageSampler = null)
     {
@@ -105,11 +126,13 @@ public partial class MacroHydrology : RefCounted
             Frequency = 0.0042f,
             FractalType = FastNoiseLite.FractalTypeEnum.None,
         };
+        _l0 = new MacroDrainageGrid(seed, drainageSampler, _macroNoise, _detailNoise);
     }
 
     public void ClearCache()
     {
         _basins.Clear();
+        _l0.ClearCache();
         _lastBasin = null;
         _lastBasinCoord = new Vector2I(999999, 999999);
         _accessClock = 0;
@@ -177,7 +200,7 @@ public partial class MacroHydrology : RefCounted
     {
         float cxM = (chunkCoord.X + 0.5f) * CoarseCellM;
         float cyM = (chunkCoord.Y + 0.5f) * CoarseCellM;
-        float pad = ValleyInfluencePadM + 52.0f + CoarseCellM * 0.5f;
+        float pad = ValleyInfluencePadM + 36.0f + CoarseCellM * 0.5f;
         var bMin = WorldToBasinCoord(new Vector2(cxM - pad, cyM - pad));
         var bMax = WorldToBasinCoord(new Vector2(cxM + pad, cyM + pad));
 
@@ -200,6 +223,33 @@ public partial class MacroHydrology : RefCounted
         return merged.Count > 0 ? merged.ToArray() : Array.Empty<float>();
     }
 
+    public float[] GetFlatLakesForChunk(Vector2I chunkCoord)
+    {
+        float cxM = (chunkCoord.X + 0.5f) * CoarseCellM;
+        float cyM = (chunkCoord.Y + 0.5f) * CoarseCellM;
+        float pad = 110.0f + CoarseCellM * 0.5f;
+        var bMin = WorldToBasinCoord(new Vector2(cxM - pad, cyM - pad));
+        var bMax = WorldToBasinCoord(new Vector2(cxM + pad, cyM + pad));
+
+        if (bMin == bMax)
+        {
+            var basin = GetOrBuildBasin(bMin);
+            return basin.ChunkLakeBuckets.TryGetValue(chunkCoord, out var lb) ? lb : Array.Empty<float>();
+        }
+
+        var merged = new List<float>();
+        for (int by = bMin.Y; by <= bMax.Y; by++)
+        {
+            for (int bx = bMin.X; bx <= bMax.X; bx++)
+            {
+                var basin = GetOrBuildBasin(new Vector2I(bx, by));
+                if (basin.ChunkLakeBuckets.TryGetValue(chunkCoord, out var lb))
+                    merged.AddRange(lb);
+            }
+        }
+        return merged.Count > 0 ? merged.ToArray() : Array.Empty<float>();
+    }
+
     private MacroBasin BuildBasin(Vector2I coord)
     {
         var basin = new MacroBasin
@@ -208,14 +258,15 @@ public partial class MacroHydrology : RefCounted
             Origin = BasinOrigin(coord),
         };
 
-        const int n = GridN;
+        const int n = GridN; // 49x49 -> cells 0..48 lie EXACTLY on [Origin, Origin + 1536m]
         const int total = n * n;
 
         // ---------------------------------------------------------------------
-        // 1. TRUE MOUNTAIN-FIRST DEM:
-        //    Sample the authoritative continuous mountain field FIRST!
-        //    Zero artificial tilted-plane, zero hardcoded trunk/tributary cuts, zero perimeter walls.
+        // 1. FETCH CANONICAL L0 CROSS-BASIN PORTALS + EVALUATE TRUE MOUNTAIN DEM
         // ---------------------------------------------------------------------
+        var portals = _l0.GetBasinPortals(coord);
+        basin.Portals.AddRange(portals);
+
         var trueUpland = new float[total];
         var dem = new float[total];
         var cellPos = new Vector2[total];
@@ -226,30 +277,61 @@ public partial class MacroHydrology : RefCounted
                 int idx = gy * n + gx;
                 var wp = GridToWorld(basin.Origin, gx, gy);
                 cellPos[idx] = wp;
+                float baseDem = _l0.EvalMacroDem(wp, out float up);
+                // On flat lowlands (up < 10m), gently guide L1 drainage along L0's strictly monotone continental
+                // water surface so lowland Entry Portals NEVER get diverted sideways to a higher Exit Portal!
+                float lowW = 1.0f - Mathf.SmoothStep(5.0f, 10.0f, up);
+                float l0Guide = lowW > 0.01f ? _l0.SampleContinentalSurfH(wp) : baseDem;
+                dem[idx] = Mathf.Lerp(baseDem, l0Guide + 1.2f, lowW * 0.55f);
+                trueUpland[idx] = up;
+            }
+        }
 
-                float upland = _drainageSampler != null ? _drainageSampler(wp) : 3.2f;
-                trueUpland[idx] = upland;
+        // Bind L0 Entry & Exit Portals strictly onto exact perimeter grid cells (zero seam offset!)
+        var isEntryPortal = new byte[total];
+        var isExitPortal = new byte[total];
+        var entryAccum = new float[total];
+        var exitPortalAccum = new float[total];
+        var portalSurfH = new float[total];
+        var portalFlowDir = new Vector2[total];
+        int exitPortalCount = 0;
 
-                // On flat open plains ONLY (upland < 10m), add a subtle long-wavelength drainage relief
-                // so lowland rivers form coherent sweeping valleys instead of flat-grid noise zigzags.
-                // Inside mountains (upland >= 10m), plainWeight == 0 -> 100% pure mountain topography!
-                float plainWeight = 1.0f - Mathf.SmoothStep(5.0f, 10.5f, upland);
-                float plainRelief = (_macroNoise.GetNoise2D(wp.X, wp.Y) * 1.45f + _detailNoise.GetNoise2D(wp.X, wp.Y) * 0.35f) * plainWeight;
-                float h = upland + plainRelief;
+        for (int pi = 0; pi < portals.Count; pi++)
+        {
+            var pt = portals[pi];
+            int gx = Math.Clamp((int)MathF.Round((pt.EdgePos.X - basin.Origin.X) / HydroStepM), 0, n - 1);
+            int gy = Math.Clamp((int)MathF.Round((pt.EdgePos.Y - basin.Origin.Y) / HydroStepM), 0, n - 1);
+            // Snap strictly onto the intended edge side
+            if (pt.EdgeSide == 0) gx = 0;
+            else if (pt.EdgeSide == 1) gx = n - 1;
+            else if (pt.EdgeSide == 2) gy = 0;
+            else gy = n - 1;
+            int idx = gy * n + gx;
 
-                // Gently keep the player's starting camp around (0, 0) slightly above nearby channels
-                float dOriginSq = wp.LengthSquared();
-                if (dOriginSq < 82.0f * 82.0f)
-                {
-                    float dOrigin = MathF.Sqrt(dOriginSq);
-                    h += (1.0f - Mathf.SmoothStep(24.0f, 82.0f, dOrigin)) * 1.85f;
-                }
-                dem[idx] = h;
+            if (pt.IsEntry)
+            {
+                if (isExitPortal[idx] != 0) continue; // Exit takes precedence if rare corner clash
+                isEntryPortal[idx] = 1;
+                entryAccum[idx] += pt.AccumL1;
+                portalSurfH[idx] = pt.WaterSurfaceH;
+                portalFlowDir[idx] = pt.FlowDir;
+            }
+            else
+            {
+                isEntryPortal[idx] = 0;
+                entryAccum[idx] = 0.0f;
+                isExitPortal[idx] = 1;
+                exitPortalAccum[idx] += pt.AccumL1;
+                portalSurfH[idx] = pt.WaterSurfaceH;
+                portalFlowDir[idx] = pt.FlowDir;
+                exitPortalCount++;
             }
         }
 
         // ---------------------------------------------------------------------
-        // 2. NATURAL PRIORITY-FLOOD (seeded from ALL real perimeter valley exits!)
+        // 2. PRIORITY-FLOOD SEEDED STRICTLY FROM L0 EXIT PORTALS
+        //    Guarantees EVERY river reaching a 1536m boundary exits through a canonical
+        //    L0 Portal shared identically with the downstream neighbor -> ZERO seam dead-ends!
         // ---------------------------------------------------------------------
         var filled = new float[total];
         var depressionDepth = new float[total];
@@ -258,16 +340,39 @@ public partial class MacroHydrology : RefCounted
         var heapVal = new float[total + 8];
         int heapSz = 0;
 
-        for (int gy = 0; gy < n; gy++)
+        if (exitPortalCount > 0)
         {
-            for (int gx = 0; gx < n; gx++)
+            for (int idx = 0; idx < total; idx++)
             {
-                if (gx != 0 && gx != n - 1 && gy != 0 && gy != n - 1) continue;
-                int idx = gy * n + gx;
+                if (isExitPortal[idx] == 0) continue;
                 visited[idx] = 1;
-                filled[idx] = dem[idx];
+                // Anchor exit portal at its L0 portal surface elevation, with tiny discharge preference so major trunks
+                // drain through major Exit Portals rather than being hijacked by a tiny adjacent Tier 1 creek portal.
+                float qBias = MathF.Log10(1.0f + exitPortalAccum[idx]) * 0.25f;
+                filled[idx] = portalSurfH[idx] - qBias;
                 heapSz = HeapPush(heapIdx, heapVal, heapSz, idx, filled[idx]);
             }
+        }
+        else
+        {
+            // Rare pure highland dome with zero L0 exit portals: seed lowest non-entry perimeter cell
+            int lowestP = 0;
+            float lowestH = float.PositiveInfinity;
+            for (int gy = 0; gy < n; gy++)
+            {
+                for (int gx = 0; gx < n; gx++)
+                {
+                    if (gx != 0 && gx != n - 1 && gy != 0 && gy != n - 1) continue;
+                    int idx = gy * n + gx;
+                    if (isEntryPortal[idx] != 0) continue;
+                    if (dem[idx] < lowestH) { lowestH = dem[idx]; lowestP = idx; }
+                }
+            }
+            visited[lowestP] = 1;
+            filled[lowestP] = dem[lowestP];
+            isExitPortal[lowestP] = 1;
+            portalSurfH[lowestP] = MathF.Max(OutletBaseH, trueUpland[lowestP] - 1.2f);
+            heapSz = HeapPush(heapIdx, heapVal, heapSz, lowestP, filled[lowestP]);
         }
 
         var orderAsc = new int[total];
@@ -279,77 +384,235 @@ public partial class MacroHydrology : RefCounted
             heapSz = HeapPop(heapIdx, heapVal, heapSz);
             orderAsc[orderCnt++] = u;
 
-            int ux = u % n;
-            int uy = u / n;
+            int ux = u % n, uy = u / n;
             for (int dI = 0; dI < 8; dI++)
             {
-                int nx = ux + D8Dx[dI];
-                int ny = uy + D8Dy[dI];
+                int nx = ux + D8Dx[dI], ny = uy + D8Dy[dI];
                 if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
                 int v = ny * n + nx;
                 if (visited[v] != 0) continue;
                 visited[v] = 1;
+                // Strictly keep interior creeks off non-portal perimeter edges so rivers ONLY touch 1536m borders at L0 Portals!
+                bool vNonPortalEdge = (nx == 0 || nx == n - 1 || ny == 0 || ny == n - 1) && isExitPortal[v] == 0 && isEntryPortal[v] == 0;
+                float edgeBias = vNonPortalEdge ? 250.0f : 0.0f;
                 float minH = uH + (dI < 4 ? 0.0025f : 0.00354f);
-                float vh = MathF.Max(dem[v], minH);
+                float vh = MathF.Max(dem[v] + edgeBias, minH);
                 filled[v] = vh;
-                depressionDepth[v] = MathF.Max(0.0f, vh - dem[v]);
+                depressionDepth[v] = MathF.Max(0.0f, vh - (dem[v] + edgeBias));
                 heapSz = HeapPush(heapIdx, heapVal, heapSz, v, vh);
             }
         }
 
         // ---------------------------------------------------------------------
-        // 3. D8 STEEPEST-DESCENT RECEIVER + FLOW ACCUMULATION
+        // 3. D8 STEEPEST-DESCENT RECEIVER + INITIAL ACCUMULATION (WITH L0 ENTRY INJECTION)
         // ---------------------------------------------------------------------
         var receiver = new int[total];
         Array.Fill(receiver, -1);
         for (int u = 0; u < total; u++)
         {
-            int ux = u % n;
-            int uy = u / n;
-            if (ux == 0 || ux == n - 1 || uy == 0 || uy == n - 1) continue;
+            if (isExitPortal[u] != 0) continue; // Exit portals terminate inside this basin and continue in neighbor!
+            int ux = u % n, uy = u / n;
+            bool uOnEdge = ux == 0 || ux == n - 1 || uy == 0 || uy == n - 1;
+            bool uIsEntry = isEntryPortal[u] != 0;
+            // Non-portal perimeter cells NEVER participate in river drainage
+            if (uOnEdge && !uIsEntry) continue;
             float uh = filled[u];
             float bestSlope = 0.0f;
             int bestV = -1;
             for (int dI = 0; dI < 8; dI++)
             {
-                int nx = ux + D8Dx[dI];
-                int ny = uy + D8Dy[dI];
+                int nx = ux + D8Dx[dI], ny = uy + D8Dy[dI];
                 if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
                 int v = ny * n + nx;
+                bool vOnEdge = nx == 0 || nx == n - 1 || ny == 0 || ny == n - 1;
+                // NO river cell may ever step onto a non-portal perimeter edge (rivers ONLY exit via canonical L0 Exit Portals!)
+                if (vOnEdge && isExitPortal[v] == 0) continue;
+                // Non-entry cells never flow backward into an entry portal
+                if (isEntryPortal[v] != 0 && !uIsEntry) continue;
                 float drop = uh - filled[v];
                 if (drop > 0.0f)
                 {
                     float sl = drop / D8Dist[dI];
-                    if (sl > bestSlope)
-                    {
-                        bestSlope = sl;
-                        bestV = v;
-                    }
+                    if (sl > bestSlope) { bestSlope = sl; bestV = v; }
+                }
+            }
+            // Fallback for entry portal if all strict-interior neighbors were slightly higher in filled: pick lowest interior neighbor!
+            if (bestV == -1 && uIsEntry)
+            {
+                float lowestH = float.PositiveInfinity;
+                for (int dI = 0; dI < 8; dI++)
+                {
+                    int nx = ux + D8Dx[dI], ny = uy + D8Dy[dI];
+                    if (nx <= 0 || nx >= n - 1 || ny <= 0 || ny >= n - 1) continue;
+                    int v = ny * n + nx;
+                    if (filled[v] < lowestH) { lowestH = filled[v]; bestV = v; }
                 }
             }
             receiver[u] = bestV;
         }
 
-        // Orographic precipitation / alpine snowmelt: high mountains generate up to 3.4x runoff per cell
-        // so crisp highland creeks originate naturally in mountain valleys (10..24m) and flow downhill
-        // into sparse, grand lowland rivers without turning flat plains into cluttered spiderwebs!
-        var accum = new float[total];
+        // Guarantee EVERY Entry Portal drains strictly to a LOWER Exit Portal (never a higher neighboring exit!):
+        // Process Entry Portals in ASCENDING portalSurfH order so lower portals establish valid paths first
+        // and higher portals can safely join them without ever creating a cycle or uphill jump.
+        var forcedTerminalLakeCells = new List<int>();
+        var entryPortalList = new List<int>();
         for (int u = 0; u < total; u++)
-            accum[u] = 1.0f + Mathf.SmoothStep(7.0f, 22.0f, trueUpland[u]) * 2.4f;
-        for (int k = orderCnt - 1; k >= 0; k--)
+            if (isEntryPortal[u] != 0) entryPortalList.Add(u);
+        entryPortalList.Sort((a, b) => portalSurfH[a].CompareTo(portalSurfH[b]));
+
+        var protectedPortalPath = new byte[total];
+        foreach (int u in entryPortalList)
         {
-            int u = orderAsc[k];
-            int r = receiver[u];
-            if (r != -1) accum[r] += accum[u];
+            float entryH = portalSurfH[u];
+            int cur = u, g = 0, exitNode = -1;
+            while (cur != -1 && g++ < total)
+            {
+                if (isExitPortal[cur] != 0) { exitNode = cur; break; }
+                cur = receiver[cur];
+            }
+            bool alreadyValid = (exitNode != -1 && portalSurfH[exitNode] <= entryH - 0.14f)
+                             || (exitNode == -1 && cur == -1); // Already reaches an interior terminal lake!
+            if (alreadyValid)
+            {
+                cur = u; g = 0;
+                while (cur != -1 && g++ < total) { protectedPortalPath[cur] = 1; cur = receiver[cur]; }
+                continue;
+            }
+
+            // Mark all cells currently draining cleanly to an Exit Portal strictly lower than entryH (and NOT via u)
+            var validDrain = new byte[total];
+            int validCount = 0;
+            for (int v = 0; v < total; v++)
+            {
+                if (v == u) continue;
+                int p = v, pg = 0, pExit = -1;
+                bool hitsU = false;
+                while (p != -1 && pg++ < total)
+                {
+                    if (p == u) { hitsU = true; break; }
+                    if (isExitPortal[p] != 0) { pExit = p; break; }
+                    p = receiver[p];
+                }
+                if (!hitsU && pExit != -1 && portalSurfH[pExit] <= entryH - 0.14f)
+                {
+                    validDrain[v] = 1;
+                    validCount++;
+                }
+            }
+
+            if (validCount > 0)
+            {
+                var dist = new float[total];
+                var parent = new int[total];
+                var seen = new byte[total];
+                Array.Fill(dist, float.PositiveInfinity);
+                Array.Fill(parent, -1);
+                var pqIdx = new int[total * 2 + 8];
+                var pqVal = new float[total * 2 + 8];
+                int pqSz = 0;
+                dist[u] = 0.0f;
+                pqSz = HeapPush(pqIdx, pqVal, pqSz, u, 0.0f);
+
+                int hitTarget = -1;
+                while (pqSz > 0)
+                {
+                    int a = pqIdx[0];
+                    float da = pqVal[0];
+                    pqSz = HeapPop(pqIdx, pqVal, pqSz);
+                    if (seen[a] != 0) continue;
+                    seen[a] = 1;
+                    if (a != u && validDrain[a] != 0) { hitTarget = a; break; }
+
+                    int ax = a % n, ay = a / n;
+                    for (int dI = 0; dI < 8; dI++)
+                    {
+                        int nx = ax + D8Dx[dI], ny = ay + D8Dy[dI];
+                        if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+                        int b = ny * n + nx;
+                        if (seen[b] != 0) continue;
+                        if (isEntryPortal[b] != 0) continue;
+                        if (protectedPortalPath[b] != 0 && validDrain[b] == 0) continue;
+                        bool bEdge = nx == 0 || nx == n - 1 || ny == 0 || ny == n - 1;
+                        if (bEdge && validDrain[b] == 0) continue;
+                        float elevPen = MathF.Max(0.0f, trueUpland[b] - entryH) * 2.5f;
+                        float l0Pen = MathF.Max(0.0f, _l0.SampleContinentalSurfH(cellPos[b]) - entryH) * 4.0f;
+                        float nd = da + D8Dist[dI] * (1.0f + elevPen * 0.06f + l0Pen * 0.08f);
+                        if (nd < dist[b])
+                        {
+                            dist[b] = nd;
+                            parent[b] = a;
+                            pqSz = HeapPush(pqIdx, pqVal, pqSz, b, nd);
+                        }
+                    }
+                }
+
+                if (hitTarget != -1)
+                {
+                    int node = hitTarget;
+                    int safety = 0;
+                    while (node != u && parent[node] != -1 && safety++ < total)
+                    {
+                        int prev = parent[node];
+                        receiver[prev] = node;
+                        node = prev;
+                    }
+                    cur = u; g = 0;
+                    while (cur != -1 && g++ < total) { protectedPortalPath[cur] = 1; cur = receiver[cur]; }
+                    continue;
+                }
+            }
+
+            // No lower Exit Portal exists in this basin -> terminate gracefully at lowest interior basin cell as a lowland lake
+            int bestSink = -1;
+            float bestSinkDem = float.PositiveInfinity;
+            cur = u; g = 0;
+            while (cur != -1 && g++ < 36)
+            {
+                int cx = cur % n, cy = cur / n;
+                if (cx >= 4 && cx <= n - 5 && cy >= 4 && cy <= n - 5 && trueUpland[cur] < bestSinkDem)
+                {
+                    bestSinkDem = trueUpland[cur];
+                    bestSink = cur;
+                }
+                cur = receiver[cur];
+            }
+            // Fallback for corner entry portals whose short path exits before reaching [4..n-5]: allow [1..n-2]
+            if (bestSink == -1)
+            {
+                cur = receiver[u]; g = 0;
+                while (cur != -1 && g++ < 36)
+                {
+                    int cx = cur % n, cy = cur / n;
+                    if (cx >= 1 && cx <= n - 2 && cy >= 1 && cy <= n - 2 && trueUpland[cur] < bestSinkDem)
+                    {
+                        bestSinkDem = trueUpland[cur];
+                        bestSink = cur;
+                    }
+                    cur = receiver[cur];
+                }
+            }
+            if (bestSink != -1)
+            {
+                receiver[bestSink] = -1;
+                forcedTerminalLakeCells.Add(bestSink);
+                cur = u; g = 0;
+                while (cur != -1 && g++ < total) { protectedPortalPath[cur] = 1; cur = receiver[cur]; }
+            }
         }
+
+        var localRunoff = new float[total];
+        for (int u = 0; u < total; u++)
+            localRunoff[u] = 1.0f + Mathf.SmoothStep(7.0f, 22.0f, trueUpland[u]) * 2.4f;
+
+        // First accumulation pass (for topology selection & Y-merge primary stem detection)
+        var accum = new float[total];
+        RecomputeAccumulation(total, receiver, localRunoff, entryAccum, filled, accum);
 
         var isRiver = new byte[total];
         for (int u = 0; u < total; u++)
-        {
-            if (accum[u] >= TributaryAccumThreshold) isRiver[u] = 1;
-        }
+            if (accum[u] >= MinCreekAccum || isEntryPortal[u] != 0) isRiver[u] = 1;
 
-        // Compute organic micro-jittered positions (gentle +-4.5m so we never distort valley paths or angles!)
+        // Subtle organic interior jitter (+-4.2m); ZERO jitter on boundary perimeter & portal cells!
         var nodePos = new Vector2[total];
         for (int gy = 0; gy < n; gy++)
         {
@@ -357,13 +620,12 @@ public partial class MacroHydrology : RefCounted
             {
                 int idx = gy * n + gx;
                 var baseP = cellPos[idx];
-                if (gx > HydroPad && gx < n - 1 - HydroPad && gy > HydroPad && gy < n - 1 - HydroPad)
+                if (gx > 0 && gx < n - 1 && gy > 0 && gy < n - 1)
                 {
-                    // Use global quantized world coordinates for jitter hash so adjacent basins agree 100% on seam nodes!
                     int wqx = (int)MathF.Round(baseP.X / HydroStepM);
                     int wqy = (int)MathF.Round(baseP.Y / HydroStepM);
-                    float jx = (HashWorldUnit(wqx, wqy, 17) - 0.5f) * 9.0f;
-                    float jy = (HashWorldUnit(wqx, wqy, 31) - 0.5f) * 9.0f;
+                    float jx = (HashWorldUnit(wqx, wqy, 17) - 0.5f) * 8.4f;
+                    float jy = (HashWorldUnit(wqx, wqy, 31) - 0.5f) * 8.4f;
                     baseP += new Vector2(jx, jy);
                 }
                 nodePos[idx] = baseP;
@@ -371,47 +633,28 @@ public partial class MacroHydrology : RefCounted
         }
 
         // ---------------------------------------------------------------------
-        // 4. GRAPH-LEVEL CONFLUENCE RE-ROUTING:
-        //    Eliminate barbed / backwards (> 75°) D8 confluences BEFORE spline extraction!
+        // 4. TOPOLOGY STABILIZATION PHASE:
+        //    (A) Y-Confluence Graph Re-Routing (eliminates barbed >75° angles)
+        //    (B) Natural Lake Detection & Safe Terminal Truncation
+        //    (C) MANDATORY FULL RECOMPUTATION of accum[] & isRiver[] on the FINAL DAG!
         // ---------------------------------------------------------------------
         var inDeg = new int[total];
-        for (int u = 0; u < total; u++)
-        {
-            if (isRiver[u] == 1)
-            {
-                int r = receiver[u];
-                if (r != -1 && isRiver[r] == 1) inDeg[r]++;
-            }
-        }
-
-        // Re-route any incoming tributary whose D8 segment opposes the downstream trunk direction
         var mainIncoming = new int[total];
-        Array.Fill(mainIncoming, -1);
-        for (int u = 0; u < total; u++)
-        {
-            if (isRiver[u] == 0) continue;
-            int r = receiver[u];
-            if (r == -1 || isRiver[r] == 0) continue;
-            if (mainIncoming[r] == -1 || accum[u] > accum[mainIncoming[r]])
-                mainIncoming[r] = u;
-        }
+        RebuildInDegreeAndMainStem(total, receiver, isRiver, accum, inDeg, mainIncoming);
 
         for (int u = 0; u < total; u++)
         {
-            if (isRiver[u] == 0) continue;
+            if (isRiver[u] == 0 || isEntryPortal[u] != 0 || isExitPortal[u] != 0 || protectedPortalPath[u] != 0) continue;
             int c = receiver[u];
-            if (c == -1 || isRiver[c] == 0 || inDeg[c] < 2) continue;
-            if (mainIncoming[c] == u) continue; // Keep primary main stem intact
+            if (c == -1 || isRiver[c] == 0 || inDeg[c] < 2 || mainIncoming[c] == u) continue;
 
             var trunkDir = ComputeDownstreamDir(c, receiver, isRiver, nodePos, 3);
             if (trunkDir.LengthSquared() < 0.01f) continue;
-
             var inDir = nodePos[c] - nodePos[u];
             if (inDir.LengthSquared() < 1.0f) continue;
             float dot = inDir.Normalized().Dot(trunkDir);
-            if (dot >= 0.34f) continue; // Already a natural <= 70° downstream Y-merge
+            if (dot >= 0.34f) continue;
 
-            // Walk 1..3 cells further downstream along the trunk until the tributary meets at a smooth downstream Y angle!
             int bestTarget = c;
             float bestDot = dot;
             int probe = c;
@@ -425,7 +668,7 @@ public partial class MacroHydrology : RefCounted
                 var outD = ComputeDownstreamDir(probe, receiver, isRiver, nodePos, 2);
                 if (outD.LengthSquared() < 0.01f) outD = trunkDir;
                 float candDot = dVec.Normalized().Dot(outD);
-                if (candDot > bestDot && filled[u] > filled[probe] - 0.15f)
+                if (candDot > bestDot && filled[u] > filled[probe] - 0.15f && !WouldCreateCycle(u, probe, receiver))
                 {
                     bestDot = candDot;
                     bestTarget = probe;
@@ -440,39 +683,60 @@ public partial class MacroHydrology : RefCounted
             }
         }
 
-        // ---------------------------------------------------------------------
-        // 5. NATURAL HIGHLAND TARN & LOWLAND BASIN LAKES:
-        //    Select 1-2 genuine topographic bowls/depressions per 1536m basin!
-        //    Terminal endorheic basins absorb inflowing creeks directly into the lake.
-        // ---------------------------------------------------------------------
-        var lakeCells = new List<(int Cell, float Radius, bool IsHighland, bool IsTerminal)>();
-        float coreMinX = basin.Origin.X + 115.0f;
-        float coreMaxX = basin.Origin.X + BasinSizeM - 115.0f;
-        float coreMinY = basin.Origin.Y + 115.0f;
-        float coreMaxY = basin.Origin.Y + BasinSizeM - 115.0f;
+        // Recompute accumulation immediately after Y-merge re-routing BEFORE lake selection!
+        RecomputeAccumulation(total, receiver, localRunoff, entryAccum, filled, accum);
 
-        // Candidate 1: Highland Tarn Lake (Alpine bowl surrounded by higher mountains)
+        // Identify cells that carry cross-basin portal flow so we NEVER truncate a cross-basin river!
+        var onPortalPath = new byte[total];
+        for (int u = 0; u < total; u++)
+        {
+            if (isEntryPortal[u] == 0) continue;
+            int cur = u, g = 0;
+            while (cur != -1 && g++ < total)
+            {
+                onPortalPath[cur] = 1;
+                cur = receiver[cur];
+            }
+        }
+        // Also protect direct feeders of major Exit Portals (accum >= 80) from terminal starvation
+        var feedsExitPortal = new byte[total];
+        for (int u = 0; u < total; u++)
+        {
+            if (isRiver[u] == 0) continue;
+            int cur = u, g = 0;
+            while (cur != -1 && g++ < total)
+            {
+                if (isExitPortal[cur] != 0) { feedsExitPortal[u] = 1; break; }
+                cur = receiver[cur];
+            }
+        }
+
+        // Select 0-2 natural lakes per basin (contour-fitted Highland Tarn & Lowland Basin Lake)
+        var lakeCells = new List<(int Cell, float BaseRadius, bool IsHighland, bool IsTerminal)>();
+        float coreMinX = basin.Origin.X + 145.0f;
+        float coreMaxX = basin.Origin.X + BasinSizeM - 145.0f;
+        float coreMinY = basin.Origin.Y + 145.0f;
+        float coreMaxY = basin.Origin.Y + BasinSizeM - 145.0f;
+
         int bestHighCell = -1;
         float bestHighScore = 0.0f;
-        // Candidate 2: Lowland Basin Lake (Broad depression / natural river basin)
         int bestLowCell = -1;
         float bestLowScore = 0.0f;
 
-        for (int gy = HydroPad + 3; gy < n - HydroPad - 3; gy++)
+        for (int gy = 4; gy < n - 4; gy++)
         {
-            for (int gx = HydroPad + 3; gx < n - HydroPad - 3; gx++)
+            for (int gx = 4; gx < n - 4; gx++)
             {
                 int idx = gy * n + gx;
                 var wp = nodePos[idx];
                 if (wp.X < coreMinX || wp.X > coreMaxX || wp.Y < coreMinY || wp.Y > coreMaxY) continue;
-                if (wp.LengthSquared() < 185.0f * 185.0f) continue; // Keep origin camp clear
+                if (wp.LengthSquared() < 190.0f * 190.0f) continue;
 
                 float uh = trueUpland[idx];
                 float dep = depressionDepth[idx];
                 float acc = accum[idx];
-                if (acc < 26.0f) continue;
+                if (acc < 32.0f) continue;
 
-                // Measure surrounding rim relief (8 neighbors at 2-cell radius = 64m)
                 float rimSum = 0.0f;
                 int rimHigher = 0;
                 for (int dI = 0; dI < 8; dI++)
@@ -483,35 +747,26 @@ public partial class MacroHydrology : RefCounted
                     rimSum += rh;
                     if (rh > uh + 1.4f) rimHigher++;
                 }
-                float rimMean = rimSum * 0.125f;
-                float bowlRelief = rimMean - uh;
+                float bowlRelief = rimSum * 0.125f - uh;
 
                 if (uh >= 8.5f && uh <= 28.0f && rimHigher >= 5 && (dep >= 0.12f || bowlRelief >= 2.2f))
                 {
                     float score = dep * 3.0f + bowlRelief * 0.85f + MathF.Min(acc, 140.0f) * 0.015f;
-                    if (score > bestHighScore)
-                    {
-                        bestHighScore = score;
-                        bestHighCell = idx;
-                    }
+                    if (score > bestHighScore) { bestHighScore = score; bestHighCell = idx; }
                 }
-                else if (uh < 7.8f && acc >= 85.0f && (dep >= 0.06f || (inDeg[idx] >= 2 && bowlRelief >= 0.35f)))
+                else if (uh < 7.8f && acc >= 95.0f && (dep >= 0.06f || (inDeg[idx] >= 2 && bowlRelief >= 0.35f)))
                 {
                     float score = dep * 4.0f + MathF.Min(acc, 360.0f) * 0.012f + (inDeg[idx] >= 2 ? 1.2f : 0.0f) + bowlRelief * 0.6f;
-                    if (score > bestLowScore)
-                    {
-                        bestLowScore = score;
-                        bestLowCell = idx;
-                    }
+                    if (score > bestLowScore) { bestLowScore = score; bestLowCell = idx; }
                 }
             }
         }
 
         if (bestHighCell != -1 && bestHighScore > 2.0f)
         {
-            float r = 22.0f + HashUnit(coord, bestHighCell * 13 + 5) * 11.0f;
-            bool isTerm = depressionDepth[bestHighCell] >= 0.55f && accum[bestHighCell] < TrunkAccumThreshold;
-            lakeCells.Add((bestHighCell, r, true, isTerm));
+            float r = 20.0f + HashUnit(coord, bestHighCell * 13 + 5) * 10.0f;
+            bool canTerm = onPortalPath[bestHighCell] == 0 && feedsExitPortal[bestHighCell] == 0 && depressionDepth[bestHighCell] >= 0.55f;
+            lakeCells.Add((bestHighCell, r, true, canTerm));
         }
         if (bestLowCell != -1 && bestLowScore > 1.35f)
         {
@@ -520,92 +775,338 @@ public partial class MacroHydrology : RefCounted
                 if (nodePos[lc.Cell].DistanceSquaredTo(nodePos[bestLowCell]) < 460.0f * 460.0f) { farEnough = false; break; }
             if (farEnough)
             {
-                float r = 30.0f + HashUnit(coord, bestLowCell * 19 + 11) * 14.0f;
-                bool isTerm = depressionDepth[bestLowCell] >= 0.45f && accum[bestLowCell] < TrunkAccumThreshold * 1.6f;
-                lakeCells.Add((bestLowCell, r, false, isTerm));
+                float r = 28.0f + HashUnit(coord, bestLowCell * 19 + 11) * 12.0f;
+                bool canTerm = onPortalPath[bestLowCell] == 0 && feedsExitPortal[bestLowCell] == 0 && depressionDepth[bestLowCell] >= 0.45f;
+                lakeCells.Add((bestLowCell, r, false, canTerm));
             }
         }
 
-        // If a lake is an endorheic terminal basin, terminate outflow at that lake cell
         var isTerminalLakeCell = new byte[total];
+        var isAnyLakeCell = new byte[total];
+        foreach (int fc in forcedTerminalLakeCells)
+        {
+            bool dup = false;
+            foreach (var lc in lakeCells) if (lc.Cell == fc) { dup = true; break; }
+            if (!dup) lakeCells.Add((fc, 28.0f, trueUpland[fc] >= 8.5f, true));
+        }
         foreach (var lc in lakeCells)
         {
+            isAnyLakeCell[lc.Cell] = 1;
             if (lc.IsTerminal)
             {
                 isTerminalLakeCell[lc.Cell] = 1;
-                int oldR = receiver[lc.Cell];
-                if (oldR != -1 && isRiver[oldR] == 1) inDeg[oldR] = Math.Max(0, inDeg[oldR] - 1);
                 receiver[lc.Cell] = -1;
             }
         }
 
+        // MANDATORY FINAL ACCUMULATION & RIVER MASK RECOMPUTATION AFTER ALL RE-ROUTING & LAKE TRUNCATIONS!
+        RecomputeAccumulation(total, receiver, localRunoff, entryAccum, filled, accum);
+        Array.Clear(isRiver);
+        for (int u = 0; u < total; u++)
+        {
+            if (accum[u] >= MinCreekAccum || isEntryPortal[u] != 0)
+                isRiver[u] = 1;
+        }
+        // Ensure every active river cell propagates isRiver=1 all the way to its exit/terminal lake
+        for (int u = 0; u < total; u++)
+        {
+            if (isRiver[u] == 0) continue;
+            int cur = receiver[u], g = 0;
+            while (cur != -1 && g++ < total)
+            {
+                if (isRiver[cur] == 1) break;
+                isRiver[cur] = 1;
+                cur = receiver[cur];
+            }
+        }
+        // Prune enclosed mountain ridge-tunneling headwaters (where Priority-Flood had to flood >4m deep
+        // to spill over a high mountain barrier -> real creeks originate on open slopes, never boring through 60m peaks!)
+        for (int u = 0; u < total; u++)
+        {
+            if (isRiver[u] == 0 || onPortalPath[u] != 0 || isEntryPortal[u] != 0) continue;
+            if (accum[u] < 110.0f && depressionDepth[u] > 4.0f)
+                isRiver[u] = 0;
+        }
+        // Re-propagate isRiver from active headwaters/entry portals downstream
+        var activeRiver = new byte[total];
+        for (int u = 0; u < total; u++)
+        {
+            if (isRiver[u] == 0) continue;
+            int cur = u, g = 0;
+            while (cur != -1 && g++ < total)
+            {
+                if (activeRiver[cur] == 1) break;
+                activeRiver[cur] = 1;
+                cur = receiver[cur];
+            }
+        }
+        Array.Copy(activeRiver, isRiver, total);
+        RebuildInDegreeAndMainStem(total, receiver, isRiver, accum, inDeg, mainIncoming);
+
         // ---------------------------------------------------------------------
-        // 6. GLOBAL TOPOLOGICAL STRICT DOWNHILL WATER SURFACE ELEVATION:
-        //    Walk the river DAG from lowest outlets upward (topo order) so EVERY
-        //    edge strictly decreases downstream & matches true valley ground height!
+        // 5. AUTHORITATIVE MONOTONE WATER SURFACE ELEVATION (anchored to BOTH Exit & Entry L0 Portals!)
+        //    - First propagate strict downstream ceiling from every Entry Portal so L1 NEVER climbs above
+        //      an upstream neighbor's Exit Portal surface height (eliminates ALL cross-seam uphill jumps!).
+        //    - Then climb strictly upstream from Exit Portals hugging true mountain slopes (allowing waterfalls!).
         // ---------------------------------------------------------------------
         var surfH = new float[total];
         Array.Fill(surfH, OutletBaseH);
-        // Compute topological order over the final (possibly re-routed) receiver pointers
         var outOrder = BuildDownstreamToUpstreamOrder(total, receiver, isRiver, filled);
+
+        var surfCeiling = new float[total];
+        Array.Fill(surfCeiling, float.PositiveInfinity);
+        for (int u = 0; u < total; u++)
+            if (isEntryPortal[u] != 0 && isRiver[u] != 0)
+                surfCeiling[u] = portalSurfH[u];
+        // Propagate Entry Portal ceilings strictly downstream (upstream -> downstream = reverse of outOrder)
+        for (int k = outOrder.Count - 1; k >= 0; k--)
+        {
+            int u = outOrder[k];
+            if (float.IsPositiveInfinity(surfCeiling[u])) continue;
+            int r = receiver[u];
+            if (r == -1 || isRiver[r] == 0) continue;
+            float stepM = MathF.Max(16.0f, nodePos[u].DistanceTo(nodePos[r]));
+            float minDrop = stepM * MacroDrainageGrid.TierMinSlopeL1(accum[u]);
+            float childCap = surfCeiling[u] - minDrop;
+            if (childCap < surfCeiling[r]) surfCeiling[r] = childCap;
+        }
+
+        // First assign Exit Portal base elevations, then climb upstream respecting surfCeiling!
         for (int k = 0; k < outOrder.Count; k++)
         {
             int u = outOrder[k];
             int r = receiver[u];
-            float localUpland = trueUpland[u];
-            float accNorm = Math.Clamp((accum[u] - TributaryAccumThreshold) / 220.0f, 0.0f, 1.0f);
-            float cutDepth = Mathf.Lerp(1.65f, 2.75f, accNorm);
-            float targetSurf = MathF.Max(OutletBaseH, localUpland - cutDepth);
+            float acc = accum[u];
+            float cutDepth = MacroDrainageGrid.TierCutDepth(acc);
+            float targetSurf = MathF.Max(OutletBaseH, trueUpland[u] - cutDepth);
+            if (!float.IsPositiveInfinity(surfCeiling[u]))
+                targetSurf = MathF.Min(targetSurf, surfCeiling[u]);
 
-            if (r == -1 || isRiver[r] == 0)
+            if (isExitPortal[u] != 0)
+            {
+                surfH[u] = portalSurfH[u];
+            }
+            else if (r == -1 || isRiver[r] == 0)
             {
                 surfH[u] = targetSurf;
             }
             else
             {
                 float stepM = MathF.Max(16.0f, nodePos[u].DistanceTo(nodePos[r]));
-                float minRise = stepM * Mathf.Lerp(0.0040f, 0.0018f, accNorm);
-                float maxRise = stepM * Mathf.Lerp(0.110f, 0.055f, accNorm);
+                float minRise = stepM * MacroDrainageGrid.TierMinSlopeL1(acc);
+                float maxRise = stepM * MacroDrainageGrid.TierMaxSlope(acc);
                 float rise = Math.Clamp(targetSurf - surfH[r], minRise, maxRise);
-                surfH[u] = surfH[r] + rise;
+                float h = surfH[r] + rise;
+                if (!float.IsPositiveInfinity(surfCeiling[u]))
+                    h = MathF.Min(h, MathF.Max(surfH[r] + 0.005f, surfCeiling[u]));
+                surfH[u] = h;
             }
         }
 
-        // Record true confluence points for bank shaping & audits
+        // Exact Entry Portal seam reconciliation:
+        // Every Entry Portal is guaranteed to drain to a strictly lower Exit Portal (delta >= 0.14m) or terminal lake.
+        // Using a gentle 0.0015m/cell floor (<=0.12m across 80 cells) ensures 100% strict monotonicity without
+        // ever overshooting the Exit Portal elevation -> 0 graphUphill, 0.000m seam jump!
+        const float minCellDrop = 0.0015f;
         for (int u = 0; u < total; u++)
         {
-            if (isRiver[u] == 1 && inDeg[u] >= 2)
-                basin.ConfluencePoints.Add(nodePos[u]);
+            if (isEntryPortal[u] == 0 || isRiver[u] == 0) continue;
+            float entryCap = portalSurfH[u];
+            if (surfH[u] <= entryCap + 0.005f)
+            {
+                int r0 = receiver[u];
+                if (r0 != -1 && isRiver[r0] == 1 && entryCap >= surfH[r0] + minCellDrop)
+                    surfH[u] = entryCap;
+                continue;
+            }
+            var path = new List<int> { u };
+            int cur = receiver[u], g = 0;
+            while (cur != -1 && isRiver[cur] == 1 && g++ < total)
+            {
+                path.Add(cur);
+                if (surfH[cur] < entryCap - minCellDrop * (path.Count + 2) || isExitPortal[cur] != 0) break;
+                cur = receiver[cur];
+            }
+            int endIdx = path[^1];
+            float endH = isExitPortal[endIdx] != 0
+                ? surfH[endIdx]
+                : MathF.Min(surfH[endIdx], MathF.Max(OutletBaseH * 0.9f, entryCap - minCellDrop * (path.Count - 1)));
+            for (int pi = 0; pi < path.Count - 1; pi++)
+            {
+                float t = (float)pi / Math.Max(1, path.Count - 1);
+                float targetH = Mathf.Lerp(entryCap, endH, t);
+                if (surfH[path[pi]] > targetH) surfH[path[pi]] = targetH;
+            }
+            surfH[u] = entryCap;
+        }
+        // Final strict monotone guarantee on the DAG (upstream-to-downstream ceiling + downstream-to-upstream floor):
+        for (int pass = 0; pass < 4; pass++)
+        {
+            for (int k = outOrder.Count - 1; k >= 0; k--)
+            {
+                int u = outOrder[k];
+                int r = receiver[u];
+                if (r == -1 || isRiver[r] == 0) continue;
+                if (surfH[r] > surfH[u] - minCellDrop && isExitPortal[r] == 0)
+                    surfH[r] = MathF.Max(OutletBaseH * 0.85f, surfH[u] - minCellDrop);
+            }
+            for (int k = 0; k < outOrder.Count; k++)
+            {
+                int u = outOrder[k];
+                int r = receiver[u];
+                if (r == -1 || isRiver[r] == 0) continue;
+                if (surfH[u] < surfH[r] + minCellDrop && isEntryPortal[u] == 0)
+                    surfH[u] = surfH[r] + minCellDrop;
+            }
+        }
+        // Final exact pass: if any non-portal cell right before an Exit Portal dipped below Exit Portal, pull linearly from nearest upstream anchor
+        for (int u = 0; u < total; u++)
+        {
+            if (isRiver[u] == 0) continue;
+            int r = receiver[u];
+            if (r == -1 || isRiver[r] == 0) continue;
+            if (surfH[u] < surfH[r] + 0.0005f)
+            {
+                if (isEntryPortal[u] == 0) surfH[u] = surfH[r] + minCellDrop;
+                else if (isExitPortal[r] == 0) surfH[r] = surfH[u] - minCellDrop;
+            }
         }
 
-        var bucketBuilders = new Dictionary<Vector2I, List<float>>();
+        // Precompute cell half-width from FINAL accum, real slope, and valley confinement,
+        // then enforce confluence non-narrowing invariant (downstream hw >= max incoming hw * 1.03)!
+        var cellHw = new float[total];
+        var cellSlope = new float[total];
+        for (int k = outOrder.Count - 1; k >= 0; k--)
+        {
+            int u = outOrder[k];
+            int r = receiver[u];
+            float sl = 0.004f;
+            if (r != -1 && isRiver[r] == 1)
+            {
+                float dist = MathF.Max(12.0f, nodePos[u].DistanceTo(nodePos[r]));
+                sl = MathF.Max(0.001f, (surfH[u] - surfH[r]) / dist);
+            }
+            cellSlope[u] = sl;
+            float canyonConfine = Mathf.SmoothStep(4.5f, 16.0f, MathF.Max(0.0f, trueUpland[u] - surfH[u]));
+            cellHw[u] = ComputeHalfWidth(accum[u], sl, canyonConfine);
+        }
+        // Upstream-to-downstream pass enforcing strict non-narrowing across merges & along reaches
+        for (int k = outOrder.Count - 1; k >= 0; k--)
+        {
+            int u = outOrder[k];
+            int r = receiver[u];
+            if (r != -1 && isRiver[r] == 1)
+            {
+                float mult = inDeg[r] >= 2 ? 1.04f : 1.0f;
+                float req = MathF.Min(17.0f, cellHw[u] * mult);
+                if (cellHw[r] < req) cellHw[r] = req;
+            }
+        }
 
-        // Register natural lakes into basin & SDF buckets (3-4 organic overlapping smooth lobes at exact mirror-flat SurfaceH!)
+        // Identify cells whose 32m neighbor carries a different/parallel river channel so meander & jitter
+        // NEVER swing one river channel into an adjacent channel at a different elevation!
+        var nearParallelChannel = new byte[total];
+        for (int gy = 1; gy < n - 1; gy++)
+        {
+            for (int gx = 1; gx < n - 1; gx++)
+            {
+                int u = gy * n + gx;
+                if (isRiver[u] == 0) continue;
+                for (int dI = 0; dI < 8; dI++)
+                {
+                    int v = (gy + D8Dy[dI]) * n + (gx + D8Dx[dI]);
+                    if (isRiver[v] == 0) continue;
+                    if (receiver[u] == v || receiver[v] == u) continue;
+                    if (MathF.Abs(surfH[u] - surfH[v]) > 0.20f || cellHw[u] + cellHw[v] > 15.0f)
+                    {
+                        nearParallelChannel[u] = 1;
+                        nodePos[u] = cellPos[u];
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Record true confluence points
+        for (int u = 0; u < total; u++)
+            if (isRiver[u] == 1 && inDeg[u] >= 2) basin.ConfluencePoints.Add(nodePos[u]);
+
+        var bucketBuilders = new Dictionary<Vector2I, List<float>>();
+        var lakeBucketBuilders = new Dictionary<Vector2I, List<float>>();
+
+        // Build contour-fitted mirror-flat lakes into dedicated ChunkLakeBuckets (0.000m variance, 0 flow!)
+        // Clamp each lake's polar contour away from any unrelated nearby river cell at a different elevation
+        // so a lake disk NEVER overlaps and drags down an adjacent passing stream!
         foreach (var lc in lakeCells)
         {
+            if (isRiver[lc.Cell] == 0) continue; // Skip lakes whose headwater was pruned (prevents ghost OutletBaseH=2.0m lakes on mountains!)
             var center = nodePos[lc.Cell];
             float lakeSurf = surfH[lc.Cell];
+            float lakeDepth = lc.IsHighland ? 2.15f : 2.65f;
+            var radii8 = FitLakeContourRadii(center, lc.BaseRadius, lakeSurf);
+            int lcx = lc.Cell % n, lcy = lc.Cell / n;
+            for (int dy = -3; dy <= 3; dy++)
+            {
+                for (int dx = -3; dx <= 3; dx++)
+                {
+                    int nx = lcx + dx, ny = lcy + dy;
+                    if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+                    int nb = ny * n + nx;
+                    if (nb == lc.Cell || isRiver[nb] == 0) continue;
+                    if (MathF.Abs(surfH[nb] - lakeSurf) <= 0.35f) continue;
+                    // Check if nb drains directly into lc.Cell (an inflow creek is allowed to enter the lake cleanly!)
+                    int tr = receiver[nb], tg = 0;
+                    bool feedsLake = false;
+                    while (tr != -1 && tg++ < 4) { if (tr == lc.Cell) { feedsLake = true; break; } tr = receiver[tr]; }
+                    if (feedsLake) continue;
+                    var delta = nodePos[nb] - center;
+                    float dist = delta.Length();
+                    float maxAllowed = MathF.Max(8.0f, dist - cellHw[nb] - 10.0f);
+                    float ang = MathF.Atan2(delta.Y, delta.X);
+                    if (ang < 0.0f) ang += MathF.Tau;
+                    int sec = ((int)MathF.Round(ang * (8.0f / MathF.Tau))) & 7;
+                    radii8[sec] = MathF.Min(radii8[sec], maxAllowed);
+                    radii8[(sec + 7) & 7] = MathF.Min(radii8[(sec + 7) & 7], maxAllowed + 4.0f);
+                    radii8[(sec + 1) & 7] = MathF.Min(radii8[(sec + 1) & 7], maxAllowed + 4.0f);
+                }
+            }
+            float maxR = 0.0f;
+            float minR = float.PositiveInfinity;
+            for (int ri = 0; ri < 8; ri++)
+            {
+                if (radii8[ri] > maxR) maxR = radii8[ri];
+                if (radii8[ri] < minR) minR = radii8[ri];
+            }
+            // Also keep lake compact enough so all 8 sectors stay organic (no thin slivers pinched by nearby rivers)
+            if (minR < 11.0f && !lc.IsTerminal) continue;
+            for (int ri = 0; ri < 8; ri++)
+                radii8[ri] = MathF.Min(radii8[ri], minR * 1.85f);
+            maxR = 0.0f;
+            for (int ri = 0; ri < 8; ri++) if (radii8[ri] > maxR) maxR = radii8[ri];
+
             var lakeDef = new LakeDef
             {
                 Center = center,
-                Radius = lc.Radius,
+                Radius = maxR,
                 SurfaceH = lakeSurf,
+                Depth = lakeDepth,
+                Radii8 = radii8,
                 IsHighland = lc.IsHighland,
                 IsTerminal = lc.IsTerminal,
             };
             basin.Lakes.Add(lakeDef);
-            RegisterOrganicLake(bucketBuilders, coord, lc.Cell, center, lc.Radius, lakeSurf);
+            RegisterFlatLake(lakeBucketBuilders, lakeDef);
         }
 
         // ---------------------------------------------------------------------
-        // 7. EXTRACT CHAINS, HERMITE Y-MERGE SMOOTHING, STRICT MONOTONICITY & BRIDGES/FORDS
+        // 6. EXTRACT CHAINS, HERMITE Y-MERGE, STRICT MONOTONICITY & BRIDGES/FORDS
         // ---------------------------------------------------------------------
-        float bMinX = basin.Origin.X, bMaxX = basin.Origin.X + BasinSizeM;
-        float bMinY = basin.Origin.Y, bMaxY = basin.Origin.Y + BasinSizeM;
-
+        int nextChainId = 1;
         for (int u = 0; u < total; u++)
         {
-            if (isRiver[u] == 0 || (inDeg[u] != 0 && inDeg[u] < 2)) continue;
+            if (isRiver[u] == 0) continue;
+            bool isChainStart = (inDeg[u] == 0) || (inDeg[u] >= 2) || (isEntryPortal[u] != 0) || (isAnyLakeCell[u] != 0);
+            if (!isChainStart) continue;
             int r = receiver[u];
             if (r == -1 || isRiver[r] == 0) continue;
 
@@ -613,23 +1114,26 @@ public partial class MacroHydrology : RefCounted
             var hws = new List<float>();
             var surfs = new List<float>();
             var accs = new List<float>();
+            bool hasParallelNeighbor = nearParallelChannel[u] != 0;
             int curr = u;
             int endNode = u;
             int guard = 0;
             while (curr != -1 && isRiver[curr] == 1 && guard++ < total)
             {
+                if (nearParallelChannel[curr] != 0) hasParallelNeighbor = true;
                 pts.Add(nodePos[curr]);
-                hws.Add(AccumToHalfWidth(accum[curr]));
+                hws.Add(cellHw[curr]);
                 surfs.Add(surfH[curr]);
                 accs.Add(accum[curr]);
                 endNode = curr;
                 int nxt = receiver[curr];
                 if (nxt == -1 || isRiver[nxt] == 0) break;
                 curr = nxt;
-                if (inDeg[curr] >= 2 || isTerminalLakeCell[curr] != 0)
+                if (inDeg[curr] >= 2 || isAnyLakeCell[curr] != 0 || isExitPortal[curr] != 0)
                 {
+                    if (nearParallelChannel[curr] != 0) hasParallelNeighbor = true;
                     pts.Add(nodePos[curr]);
-                    hws.Add(AccumToHalfWidth(accum[curr]));
+                    hws.Add(cellHw[curr]);
                     surfs.Add(surfH[curr]);
                     accs.Add(accum[curr]);
                     endNode = curr;
@@ -638,12 +1142,12 @@ public partial class MacroHydrology : RefCounted
             }
             if (pts.Count < 2) continue;
 
-            // Prune tiny noisy stub creeks (< 88m)
+            // Prune ultra-short interior stub twigs (< 64m), NEVER pruning cross-basin portal chains!
             float rawLen = 0.0f;
             for (int i = 1; i < pts.Count; i++) rawLen += pts[i - 1].DistanceTo(pts[i]);
-            if (inDeg[u] == 0 && rawLen < 88.0f) continue;
+            bool touchesPortal = isEntryPortal[u] != 0 || isExitPortal[endNode] != 0;
+            if (!touchesPortal && inDeg[u] == 0 && rawLen < 64.0f) continue;
 
-            // Check if this chain merges into a downstream confluence so we enforce a clean Y-junction tangent!
             bool endsAtConfluence = inDeg[endNode] >= 2 && receiver[endNode] != -1 && isRiver[receiver[endNode]] == 1;
             Vector2? mergeTrunkDir = null;
             if (endsAtConfluence)
@@ -651,22 +1155,58 @@ public partial class MacroHydrology : RefCounted
                 var td = ComputeDownstreamDir(endNode, receiver, isRiver, nodePos, 3);
                 if (td.LengthSquared() > 0.01f) mergeTrunkDir = td;
             }
+            bool lockStart = isEntryPortal[u] != 0;
+            bool lockEnd = isExitPortal[endNode] != 0;
+            Vector2? startPortalDir = lockStart && portalFlowDir[u].LengthSquared() > 0.01f ? portalFlowDir[u] : null;
+            Vector2? endPortalDir = lockEnd && portalFlowDir[endNode].LengthSquared() > 0.01f ? portalFlowDir[endNode] : null;
 
-            SmoothAndMeanderChain(ref pts, ref hws, ref surfs, ref accs, mergeTrunkDir);
+            SmoothAndMeanderChain(ref pts, ref hws, ref surfs, ref accs, mergeTrunkDir, lockStart, lockEnd, startPortalDir, endPortalDir, hasParallelNeighbor);
             int m = pts.Count;
             if (m < 2) continue;
 
-            // Enforce strict downhill monotonicity anchored to the exact endNode surfH (ZERO uphill reversals!)
+            // Enforce EXACT start/end surface heights anchored to the strictly monotone DAG surfH[]
+            // (so ALL chains meeting at any confluence or portal share the EXACT SAME elevation to the mm!)
+            surfs[0] = surfH[u];
             surfs[m - 1] = surfH[endNode];
-            for (int i = m - 2; i >= 0; i--)
+            float totalDrop = surfs[0] - surfs[m - 1];
+            if (totalDrop <= 0.002f)
             {
-                float segDist = pts[i].DistanceTo(pts[i + 1]);
-                float minDrop = MathF.Max(0.012f, segDist * 0.0018f);
-                if (surfs[i] < surfs[i + 1] + minDrop)
-                    surfs[i] = surfs[i + 1] + minDrop;
+                // Degenerate flat reach: exact linear monotone fall from surfs[0] to surfs[m-1]
+                for (int i = 1; i < m - 1; i++)
+                    surfs[i] = Mathf.Lerp(surfs[0], surfs[m - 1], (float)i / (m - 1));
             }
+            else
+            {
+                float avgStepDrop = totalDrop / (m - 1);
+                float floorStep = MathF.Min(0.004f, avgStepDrop * 0.5f);
+                for (int i = m - 2; i >= 1; i--)
+                {
+                    float segDist = pts[i].DistanceTo(pts[i + 1]);
+                    float minDrop = MathF.Min(MathF.Max(floorStep, segDist * MacroDrainageGrid.TierMinSlopeL1(accs[i])), avgStepDrop * 0.85f);
+                    if (surfs[i] < surfs[i + 1] + minDrop)
+                        surfs[i] = surfs[i + 1] + minDrop;
+                }
+                if (surfs[1] >= surfs[0] - floorStep * 0.5f)
+                {
+                    for (int i = 1; i < m - 1; i++)
+                        surfs[i] = Mathf.Lerp(surfs[0], surfs[m - 1], (float)i / (m - 1));
+                }
+                else
+                {
+                    for (int i = 1; i < m - 1; i++)
+                    {
+                        float maxAllowed = surfs[i - 1] - floorStep * 0.5f;
+                        if (surfs[i] > maxAllowed) surfs[i] = maxAllowed;
+                        if (surfs[i] < surfs[m - 1] + floorStep * 0.5f * (m - 1 - i))
+                            surfs[i] = Mathf.Lerp(surfs[0], surfs[m - 1], (float)i / (m - 1));
+                    }
+                }
+            }
+            // Enforce non-decreasing width downstream along chain
+            for (int i = 1; i < m; i++)
+                if (hws[i] < hws[i - 1] * 0.98f) hws[i] = hws[i - 1];
 
-            // Record confluence alignment telemetry for audit verification
+            // Record confluence alignment telemetry
             if (mergeTrunkDir.HasValue && m >= 2)
             {
                 var endSeg = pts[m - 1] - pts[m - 2];
@@ -685,33 +1225,27 @@ public partial class MacroHydrology : RefCounted
                 arcLen[i] = arcLen[i - 1] + pts[i - 1].DistanceTo(pts[i]);
             float totalLen = arcLen[m - 1];
 
-            // Sparse strategic fords (never inside lakes!)
+            // Strategic fords ONLY on Tier 3+ rivers (Tier 1-2 are already shallowly wadeable!)
             var fordArcs = new List<float>();
             float maxAcc = accs[m - 1];
-            if (totalLen >= 100.0f && maxAcc >= TributaryAccumThreshold)
+            if (totalLen >= 110.0f && maxAcc >= 190.0f)
             {
-                var candidatesArc = new List<float>();
                 float cursor = MathF.Min(totalLen * 0.48f, 115.0f + HashUnit(coord, ((int)pts[0].X) ^ ((int)pts[0].Y)) * 95.0f);
-                while (cursor < totalLen - 38.0f)
+                while (cursor < totalLen - 42.0f)
                 {
-                    candidatesArc.Add(cursor);
+                    var fp = InterpChainPos(pts, arcLen, cursor);
+                    if (!IsNearAnyLake(basin.Lakes, fp, 24.0f))
+                    {
+                        bool tooClose = false;
+                        foreach (var existingFc in basin.FordCenters)
+                            if (fp.DistanceTo(existingFc) < FordMinDistM) { tooClose = true; break; }
+                        if (!tooClose)
+                        {
+                            fordArcs.Add(cursor);
+                            basin.FordCenters.Add(fp);
+                        }
+                    }
                     cursor += FordSpacingM * (0.88f + 0.28f * HashUnit(coord, (int)cursor * 13));
-                }
-                foreach (float fa in candidatesArc)
-                {
-                    var fp = InterpChainPos(pts, arcLen, fa);
-                    if (fp.X < bMinX || fp.X >= bMaxX || fp.Y < bMinY || fp.Y >= bMaxY) continue;
-                    if (IsNearAnyLake(basin.Lakes, fp, 24.0f)) continue;
-                    bool tooClose = false;
-                    foreach (var existingFc in basin.FordCenters)
-                    {
-                        if (fp.DistanceTo(existingFc) < FordMinDistM) { tooClose = true; break; }
-                    }
-                    if (!tooClose)
-                    {
-                        fordArcs.Add(fa);
-                        basin.FordCenters.Add(fp);
-                    }
                 }
             }
 
@@ -731,22 +1265,21 @@ public partial class MacroHydrology : RefCounted
                 }
                 vFord[i] = ft;
                 if (ft > 0.001f)
-                    hws[i] *= 1.0f + FordWidenRatio * ft;
+                    hws[i] = MathF.Min(17.0f, hws[i] * (1.0f + FordWidenRatio * ft));
             }
 
-            // Sparse wilderness fallback bridges (core basin only, away from lakes & steep cascades)
-            const float bridgeSpacing = 215.0f;
-            const float bridgeMinFromFord = 58.0f;
-            const float bridgeMinFromBridge = 140.0f;
-            if (totalLen >= 110.0f)
+            // Sparse wilderness fallback bridges ONLY on Tier 3~5 rivers (hw >= 2.8m) on gentle reaches!
+            const float bridgeSpacing = 240.0f;
+            const float bridgeMinFromFord = 60.0f;
+            const float bridgeMinFromBridge = 155.0f;
+            if (totalLen >= 120.0f && maxAcc >= 165.0f)
             {
-                float bCursor = 62.0f + ((uint)GD.Hash(new Vector2I(coord.X * 19 + (int)totalLen, coord.Y * 31 + SeedValue)) % 40u);
-                for (float ba = bCursor; ba < totalLen - 45.0f; ba += bridgeSpacing)
+                float bCursor = 66.0f + ((uint)GD.Hash(new Vector2I(coord.X * 19 + (int)totalLen, coord.Y * 31 + SeedValue)) % 42u);
+                for (float ba = bCursor; ba < totalLen - 48.0f; ba += bridgeSpacing)
                 {
                     var bp = InterpChainPos(pts, arcLen, ba);
-                    if (bp.X < bMinX || bp.X >= bMaxX || bp.Y < bMinY || bp.Y >= bMaxY) continue;
-                    if (bp.LengthSquared() < 46.0f * 46.0f) continue;
-                    if (IsNearAnyLake(basin.Lakes, bp, 28.0f)) continue;
+                    if (bp.LengthSquared() < 48.0f * 48.0f) continue;
+                    if (IsNearAnyLake(basin.Lakes, bp, 30.0f)) continue;
                     bool tooClose = false;
                     foreach (var fc in basin.FordCenters)
                         if (bp.DistanceSquaredTo(fc) < bridgeMinFromFord * bridgeMinFromFord) { tooClose = true; break; }
@@ -760,7 +1293,7 @@ public partial class MacroHydrology : RefCounted
                     float segSpan = MathF.Max(0.001f, arcLen[segI + 1] - arcLen[segI]);
                     float st = Math.Clamp((ba - arcLen[segI]) / segSpan, 0.0f, 1.0f);
                     float hw = Mathf.Lerp(hws[segI], hws[segI + 1], st);
-                    if (hw < 2.6f || hw > 11.5f) continue;
+                    if (hw < 2.8f || hw > 17.5f) continue;
                     float reachSlope = MathF.Abs(surfs[segI] - surfs[segI + 1]) / segSpan;
                     if (reachSlope > 0.075f) continue;
                     float surf = Mathf.Lerp(surfs[segI], surfs[segI + 1], st);
@@ -771,35 +1304,192 @@ public partial class MacroHydrology : RefCounted
                     basin.Bridges.Add(new TerrainField.BridgeDef
                     {
                         Center = bp,
-                        HalfLength = hw + 6.0f,
-                        HalfWidth = hw >= 4.2f ? 5.0f : 4.2f,
+                        HalfLength = Math.Clamp(hw + 6.5f, 8.5f, 24.5f),
+                        HalfWidth = hw >= 5.5f ? 5.2f : 4.4f,
                         Axis = crossAxis,
                         Normal = tan,
-                        DeckHeight = surf + 0.56f,
-                        IsStone = hw >= 4.0f,
+                        DeckHeight = surf + 0.62f,
+                        IsStone = hw >= 4.2f,
                     });
                 }
             }
 
+            int chainId = nextChainId++;
             var bendBias = BuildThalwegBias(pts, arcLen, basin.ConfluencePoints);
             for (int i = 0; i < m - 1; i++)
             {
-                // Partition ownership strictly by segment midpoint so overlapping basin halos emit ZERO duplicate segments!
-                var mid = (pts[i] + pts[i + 1]) * 0.5f;
-                if (mid.X < bMinX || mid.X >= bMaxX || mid.Y < bMinY || mid.Y >= bMaxY) continue;
-
                 float s0 = surfs[i];
                 float s1 = surfs[i + 1];
                 if (s1 > s0 + 0.001f) basin.UphillSegments++;
                 s1 = MathF.Min(s0, s1);
-                RegisterFlatSegment(bucketBuilders, pts[i], pts[i + 1], hws[i], hws[i + 1], s0, s1, vFord[i], vFord[i + 1], bendBias[i], bendBias[i + 1]);
+                float segLen = MathF.Max(0.5f, pts[i].DistanceTo(pts[i + 1]));
+                float slope = MathF.Max(0.001f, (s0 - s1) / segLen);
+                float fullW0 = hws[i] * 2.0f;
+                if (fullW0 < basin.MinWidthM) basin.MinWidthM = fullW0;
+                if (fullW0 > basin.MaxWidthM) basin.MaxWidthM = fullW0;
+
+                RegisterFlatSegment(bucketBuilders, pts[i], pts[i + 1], hws[i], hws[i + 1], s0, s1, vFord[i], vFord[i + 1], bendBias[i], bendBias[i + 1], chainId, slope);
             }
         }
 
         foreach (var (cc, list) in bucketBuilders)
             basin.ChunkFlatBuckets[cc] = list.ToArray();
+        foreach (var (cc, list) in lakeBucketBuilders)
+            basin.ChunkLakeBuckets[cc] = list.ToArray();
 
         return basin;
+    }
+
+    /// <summary>
+    /// 5-tier hydraulic half-width (total width 2.2m .. 34.0m):
+    ///   Tier 1 Mountain Creek (28..75):    2.2 ~ 3.2m
+    ///   Tier 2 Small Tributary (75..190):  3.2 ~ 6.0m
+    ///   Tier 3 Medium Tributary (190..440): 6.0 ~ 12.0m
+    ///   Tier 4 Main River (440..980):      12.0 ~ 22.0m
+    ///   Tier 5 Grand Trunk (980..2400+):   22.0 ~ 34.0m (locked at ~34m!)
+    /// Modulated by local slope &amp; canyon confinement so the same discharge flows narrower &amp; deeper
+    /// through mountain gorges and spreads wider &amp; gentler across plains.
+    /// </summary>
+    public static float ComputeHalfWidth(float accL1, float localSlope, float canyonConfine)
+    {
+        float baseHw;
+        if (accL1 <= 95.0f)
+            baseHw = Mathf.Lerp(1.10f, 1.60f, Math.Clamp((accL1 - MinCreekAccum) / (95.0f - MinCreekAccum), 0.0f, 1.0f));
+        else if (accL1 <= 260.0f)
+            baseHw = Mathf.Lerp(1.60f, 3.00f, (accL1 - 95.0f) / 165.0f);
+        else if (accL1 <= 720.0f)
+            baseHw = Mathf.Lerp(3.00f, 6.00f, (accL1 - 260.0f) / 460.0f);
+        else if (accL1 <= 2200.0f)
+            baseHw = Mathf.Lerp(6.00f, 11.00f, (accL1 - 720.0f) / 1480.0f);
+        else
+            baseHw = Mathf.Lerp(11.00f, 17.00f, Math.Clamp((accL1 - 2200.0f) / 4500.0f, 0.0f, 1.0f));
+
+        float slopeMod = MathF.Pow(1.0f + 4.2f * MathF.Max(0.0f, localSlope), -0.22f);
+        float canyonMod = Mathf.Lerp(1.0f, 0.76f, Math.Clamp(canyonConfine, 0.0f, 1.0f));
+        return Math.Clamp(baseHw * slopeMod * canyonMod, 1.10f, 17.0f);
+    }
+
+    private float[] FitLakeContourRadii(Vector2 center, float baseR, float lakeSurfH)
+    {
+        var r8 = new float[8];
+        for (int i = 0; i < 8; i++)
+        {
+            float ang = i * (MathF.PI * 0.25f);
+            var dir = new Vector2(MathF.Cos(ang), MathF.Sin(ang));
+            float bestR = baseR * 0.62f;
+            float maxR = baseR * 1.32f;
+            for (float d = baseR * 0.55f; d <= maxR; d += 4.5f)
+            {
+                float h = _drainageSampler != null ? _drainageSampler(center + dir * d) : lakeSurfH + 2.0f;
+                if (h > lakeSurfH + 2.4f) break;
+                bestR = d;
+            }
+            r8[i] = Math.Clamp(bestR, baseR * 0.55f, maxR);
+        }
+        // Smooth circularly so lake shoreline is graceful and organic
+        var sm = new float[8];
+        for (int i = 0; i < 8; i++)
+            sm[i] = r8[(i + 7) & 7] * 0.25f + r8[i] * 0.50f + r8[(i + 1) & 7] * 0.25f;
+        return sm;
+    }
+
+    private static void RegisterFlatLake(Dictionary<Vector2I, List<float>> buckets, LakeDef lake)
+    {
+        float pad = lake.Radius + 46.0f;
+        int minCx = (int)MathF.Floor((lake.Center.X - pad) / CoarseCellM);
+        int maxCx = (int)MathF.Floor((lake.Center.X + pad) / CoarseCellM);
+        int minCy = (int)MathF.Floor((lake.Center.Y - pad) / CoarseCellM);
+        int maxCy = (int)MathF.Floor((lake.Center.Y + pad) / CoarseCellM);
+        for (int cy = minCy; cy <= maxCy; cy++)
+        {
+            for (int cx = minCx; cx <= maxCx; cx++)
+            {
+                var cc = new Vector2I(cx, cy);
+                if (!buckets.TryGetValue(cc, out var lb))
+                {
+                    lb = new List<float>(LakeFlatStride * 2);
+                    buckets[cc] = lb;
+                }
+                lb.Add(lake.Center.X);
+                lb.Add(lake.Center.Y);
+                lb.Add(lake.SurfaceH);
+                lb.Add(lake.Depth);
+                lb.Add(lake.Radius);
+                for (int i = 0; i < 8; i++) lb.Add(lake.Radii8[i]);
+            }
+        }
+    }
+
+    private static void RecomputeAccumulation(
+        int total, int[] receiver, float[] localRunoff, float[] entryAccum, float[] filled, float[] outAccum)
+    {
+        var order = BuildAllDownstreamToUpstreamOrder(total, receiver, filled);
+        for (int u = 0; u < total; u++)
+            outAccum[u] = localRunoff[u] + entryAccum[u];
+        // Propagate strictly from upstream -> downstream (reverse of downstream-to-upstream order!)
+        for (int k = order.Count - 1; k >= 0; k--)
+        {
+            int u = order[k];
+            int r = receiver[u];
+            if (r != -1) outAccum[r] += outAccum[u];
+        }
+    }
+
+    private static List<int> BuildAllDownstreamToUpstreamOrder(int total, int[] receiver, float[] filled)
+    {
+        var inDegAll = new int[total];
+        for (int u = 0; u < total; u++)
+        {
+            int r = receiver[u];
+            if (r != -1) inDegAll[r]++;
+        }
+        // Kahn's topological sort from upstream sources -> downstream sinks, then reverse!
+        var queue = new int[total];
+        int head = 0, tail = 0;
+        for (int u = 0; u < total; u++)
+            if (inDegAll[u] == 0) queue[tail++] = u;
+
+        var upToDown = new List<int>(total);
+        while (head < tail)
+        {
+            int u = queue[head++];
+            upToDown.Add(u);
+            int r = receiver[u];
+            if (r != -1)
+            {
+                inDegAll[r]--;
+                if (inDegAll[r] == 0) queue[tail++] = r;
+            }
+        }
+        upToDown.Reverse();
+        return upToDown;
+    }
+
+    private static void RebuildInDegreeAndMainStem(
+        int total, int[] receiver, byte[] isRiver, float[] accum, int[] inDeg, int[] mainIncoming)
+    {
+        Array.Clear(inDeg);
+        Array.Fill(mainIncoming, -1);
+        for (int u = 0; u < total; u++)
+        {
+            if (isRiver[u] == 0) continue;
+            int r = receiver[u];
+            if (r == -1 || isRiver[r] == 0) continue;
+            inDeg[r]++;
+            if (mainIncoming[r] == -1 || accum[u] > accum[mainIncoming[r]])
+                mainIncoming[r] = u;
+        }
+    }
+
+    private static bool WouldCreateCycle(int u, int candidateReceiver, int[] receiver)
+    {
+        int cur = candidateReceiver, guard = 0;
+        while (cur != -1 && guard++ < receiver.Length)
+        {
+            if (cur == u) return true;
+            cur = receiver[cur];
+        }
+        return false;
     }
 
     private static List<int> BuildDownstreamToUpstreamOrder(int total, int[] receiver, byte[] isRiver, float[] filled)
@@ -808,7 +1498,6 @@ public partial class MacroHydrology : RefCounted
         for (int u = 0; u < total; u++)
             if (isRiver[u] == 1) nodes.Add(u);
 
-        // Sort lowest filled elevation first, then run topological fixup for any re-routed edges
         nodes.Sort((a, b) => filled[a].CompareTo(filled[b]));
         var inStack = new byte[total];
         var done = new byte[total];
@@ -853,34 +1542,6 @@ public partial class MacroHydrology : RefCounted
         return false;
     }
 
-    /// <summary>
-    /// Emits 3-4 overlapping organic smooth lobes at mirror-flat lakeSurfH into the river SDF bucket
-    /// so highland tarns and lowland basin lakes seamlessly blend with inflow streams &amp; B-style water optics.
-    /// </summary>
-    private void RegisterOrganicLake(
-        Dictionary<Vector2I, List<float>> buckets,
-        Vector2I coord, int salt, Vector2 center, float baseRadius, float lakeSurfH)
-    {
-        float mainAng = HashUnit(coord, salt * 37 + 1) * Mathf.Tau;
-        var axis = new Vector2(MathF.Cos(mainAng), MathF.Sin(mainAng));
-        var perp = new Vector2(-axis.Y, axis.X);
-
-        // Core elongated lake body
-        var p0 = center - axis * (baseRadius * 0.48f);
-        var p1 = center + axis * (baseRadius * 0.52f);
-        RegisterFlatSegment(buckets, p0, p1, baseRadius * 0.86f, baseRadius * 0.78f, lakeSurfH, lakeSurfH, 0.0f, 0.0f, 0.0f, 0.0f, zeroFlow: true);
-
-        // Two natural coves / lobes offset organically to avoid looking like a geometric circle
-        float sideA = (HashUnit(coord, salt * 53 + 7) - 0.5f) * 2.0f;
-        var c1a = center + axis * (baseRadius * 0.15f) + perp * (baseRadius * 0.36f * MathF.Sign(sideA == 0 ? 1 : sideA));
-        var c1b = c1a + axis * (baseRadius * 0.42f) + perp * (baseRadius * 0.16f * MathF.Sign(sideA == 0 ? 1 : sideA));
-        RegisterFlatSegment(buckets, c1a, c1b, baseRadius * 0.64f, baseRadius * 0.52f, lakeSurfH, lakeSurfH, 0.0f, 0.0f, 0.0f, 0.0f, zeroFlow: true);
-
-        var c2a = center - axis * (baseRadius * 0.22f) - perp * (baseRadius * 0.28f * MathF.Sign(sideA == 0 ? 1 : sideA));
-        var c2b = c2a - axis * (baseRadius * 0.36f);
-        RegisterFlatSegment(buckets, c2a, c2b, baseRadius * 0.58f, baseRadius * 0.48f, lakeSurfH, lakeSurfH, 0.0f, 0.0f, 0.0f, 0.0f, zeroFlow: true);
-    }
-
     private static float[] BuildThalwegBias(List<Vector2> pts, float[] arcLen, List<Vector2> confluences)
     {
         int count = pts.Count;
@@ -911,7 +1572,8 @@ public partial class MacroHydrology : RefCounted
 
     private void SmoothAndMeanderChain(
         ref List<Vector2> pts, ref List<float> hws, ref List<float> surfs, ref List<float> accs,
-        Vector2? mergeTrunkDir)
+        Vector2? mergeTrunkDir, bool lockStart, bool lockEnd,
+        Vector2? startPortalDir = null, Vector2? endPortalDir = null, bool dampMeander = false)
     {
         if (pts.Count == 2)
         {
@@ -921,26 +1583,25 @@ public partial class MacroHydrology : RefCounted
             accs = new List<float> { accs[0], Mathf.Lerp(accs[0], accs[1], 0.5f), accs[1] };
         }
 
-        // Pre-relax any sharp 90° D8 grid kinks before Chaikin
         RelaxSharpBends(pts, passes: 2);
         ChaikinPass(ref pts, ref hws, ref surfs, ref accs, 3);
         ResampleChainUniform(ref pts, ref hws, ref surfs, ref accs, SplineTargetSpacingM);
 
         int m = pts.Count;
-        if (m >= 5)
+        if (m >= 5 && !dampMeander)
         {
             var arc = new float[m];
             for (int i = 1; i < m; i++)
                 arc[i] = arc[i - 1] + pts[i - 1].DistanceTo(pts[i]);
             float totalLen = arc[m - 1];
-            if (totalLen > 40.0f)
+            if (totalLen > 45.0f)
             {
                 var perturbed = new List<Vector2>(pts);
-                float baseMaxAmp = Math.Clamp(totalLen * 0.085f, 5.5f, 18.0f);
-                float taperStart = MathF.Min(45.0f, totalLen * 0.30f);
-                float taperEnd = mergeTrunkDir.HasValue ? MathF.Min(72.0f, totalLen * 0.42f) : taperStart;
+                float baseMaxAmp = Math.Clamp(totalLen * 0.055f, 3.2f, 10.5f);
+                float taperStart = lockStart ? MathF.Min(60.0f, totalLen * 0.35f) : MathF.Min(42.0f, totalLen * 0.30f);
+                float taperEnd = (mergeTrunkDir.HasValue || lockEnd) ? MathF.Min(72.0f, totalLen * 0.42f) : taperStart;
                 float phaseS = HashWorldUnit((int)MathF.Round(pts[0].X * 0.1f), (int)MathF.Round(pts[0].Y * 0.1f), 7919) * Mathf.Tau;
-                float waveK = Mathf.Tau / Math.Clamp(totalLen * 0.65f, 125.0f, 230.0f);
+                float waveK = Mathf.Tau / Math.Clamp(totalLen * 0.65f, 130.0f, 240.0f);
 
                 for (int i = 1; i < m - 1; i++)
                 {
@@ -950,10 +1611,9 @@ public partial class MacroHydrology : RefCounted
                     var nrm = new Vector2(-tVec.Y / tLen, tVec.X / tLen);
                     float env = Mathf.SmoothStep(0.0f, taperStart, arc[i])
                               * Mathf.SmoothStep(0.0f, taperEnd, totalLen - arc[i]);
-                    // Mountain-adaptive meander: rivers hug true valley bottoms tightly in mountains
-                    // and sweep into wide graceful curves ONLY out on alluvial plains!
                     float localH = _drainageSampler != null ? _drainageSampler(pts[i]) : 4.0f;
-                    float plainAllow = 1.0f - Mathf.SmoothStep(6.0f, 14.5f, localH) * 0.88f;
+                    // Mountain creeks stay strictly locked to real valley slope lines; plains develop graceful river bends
+                    float plainAllow = 1.0f - Mathf.SmoothStep(5.8f, 13.5f, localH) * 0.92f;
                     float nVal = _meanderNoise.GetNoise2D(pts[i].X, pts[i].Y);
                     float sVal = MathF.Sin(arc[i] * waveK + phaseS) * 0.50f + nVal * 0.65f;
                     perturbed[i] = pts[i] + nrm * (sVal * baseMaxAmp * env * plainAllow);
@@ -964,21 +1624,73 @@ public partial class MacroHydrology : RefCounted
             }
         }
 
-        // Final gentle bend relaxation on interior vertices BEFORE confluence Y-merge so we never undo the tangent!
         RelaxSharpBends(pts, passes: 2);
-
-        // Hermite Y-Junction Confluence Alignment:
-        // Guarantee the final ~45-65m entering a confluence aligns smoothly with the downstream trunk (22°~58° Y-merge, NEVER hooked!)
-        if (mergeTrunkDir.HasValue && pts.Count >= 3)
+        // On steep mountain slopes, gently pull smoothed creek interior points downhill toward the true valley thalweg
+        // so spline smoothing never cuts sideways across a steep cliff spur!
+        if (_drainageSampler != null && pts.Count >= 4)
         {
-            ApplySmoothConfluenceMerge(pts, mergeTrunkDir.Value);
+            for (int i = 1; i < pts.Count - 1; i++)
+            {
+                if (hws[i] > 2.6f) continue;
+                float h0 = _drainageSampler(pts[i]);
+                if (h0 < 10.0f) continue;
+                var tan = pts[i + 1] - pts[i - 1];
+                if (tan.LengthSquared() < 0.01f) continue;
+                var nrm = new Vector2(-tan.Y, tan.X).Normalized();
+                float bestOff = 0.0f, bestH = h0;
+                for (float off = -8.0f; off <= 8.0f; off += 2.0f)
+                {
+                    if (MathF.Abs(off) < 0.5f) continue;
+                    float hc = _drainageSampler(pts[i] + nrm * off);
+                    if (hc < bestH - 0.35f) { bestH = hc; bestOff = off; }
+                }
+                if (MathF.Abs(bestOff) > 0.5f)
+                    pts[i] += nrm * (bestOff * 0.65f);
+            }
+        }
+        // Align cross-basin Entry & Exit Portal tangents cleanly with canonical L0 Portal.FlowDir FIRST
+        // (exact 1.0 tangent lock on the first/last step so rivers cross every 1536m seam collinearly with ZERO kink!)
+        if (startPortalDir.HasValue && pts.Count >= 3)
+        {
+            var p0 = pts[0];
+            float d1 = p0.DistanceTo(pts[1]);
+            pts[1] = p0 + startPortalDir.Value * d1;
+            if (pts.Count >= 5)
+            {
+                float d2 = p0.DistanceTo(pts[2]);
+                pts[2] = pts[2].Lerp(p0 + startPortalDir.Value * d2, 0.50f);
+            }
+        }
+        if (endPortalDir.HasValue && pts.Count >= 3)
+        {
+            int last = pts.Count - 1;
+            var pEnd = pts[last];
+            float d1 = pEnd.DistanceTo(pts[last - 1]);
+            pts[last - 1] = pEnd - endPortalDir.Value * d1;
+            if (pts.Count >= 5)
+            {
+                float d2 = pEnd.DistanceTo(pts[last - 2]);
+                pts[last - 2] = pts[last - 2].Lerp(pEnd - endPortalDir.Value * d2, 0.50f);
+            }
+        }
+        if (mergeTrunkDir.HasValue)
+        {
+            if (pts.Count == 2)
+            {
+                pts.Insert(1, pts[0].Lerp(pts[1], 0.5f));
+                hws.Insert(1, Mathf.Lerp(hws[0], hws[1], 0.5f));
+                surfs.Insert(1, Mathf.Lerp(surfs[0], surfs[1], 0.5f));
+                accs.Insert(1, Mathf.Lerp(accs[0], accs[1], 0.5f));
+            }
+            if (pts.Count >= 3)
+                ApplySmoothConfluenceMerge(pts, mergeTrunkDir.Value);
         }
     }
 
     private static void ApplySmoothConfluenceMerge(List<Vector2> pts, Vector2 trunkDir)
     {
         int m = pts.Count;
-        int spanIdx = Math.Min(5, m - 2); // ~55m approach zone
+        int spanIdx = Math.Min(3, m - 2);
         int startIdx = m - 1 - spanIdx;
         if (startIdx < 0) return;
 
@@ -991,17 +1703,16 @@ public partial class MacroHydrology : RefCounted
         var inTan = startIdx >= 1 ? (pts[startIdx] - pts[startIdx - 1]) : chord;
         inTan = inTan.LengthSquared() > 0.01f ? inTan.Normalized() : chord.Normalized();
 
-        // Compute ideal downstream-aligned merge tangent (32° off trunkDir on the tributary's approach side -> natural Y-junction!)
         var chordDir = chord / chordLen;
         float cross = trunkDir.Cross(chordDir);
         float side = cross >= 0.0f ? 1.0f : -1.0f;
         var perp = new Vector2(-trunkDir.Y * side, trunkDir.X * side);
-        var idealEndTan = (trunkDir * 0.85f + perp * 0.53f).Normalized();
+        // Target crisp ~52° downstream Y-junction so branches unite cleanly without parallel pre-merge ballooning!
+        var idealEndTan = (trunkDir * 0.62f + perp * 0.785f).Normalized();
 
-        // Always enforce smooth Y-alignment whenever natural incoming tangent exceeds ~50° (dot < 0.64)
         var currentEndTan = pEnd - pts[m - 2];
         float curDot = currentEndTan.LengthSquared() > 0.01f ? currentEndTan.Normalized().Dot(trunkDir) : 0.0f;
-        if (curDot >= 0.64f) return;
+        if (curDot >= 0.50f && curDot <= 0.78f) return;
 
         var m0 = inTan * (chordLen * 0.82f);
         var m1 = idealEndTan * (chordLen * 0.96f);
@@ -1017,7 +1728,6 @@ public partial class MacroHydrology : RefCounted
             float h11 = t3 - t2;
             pts[startIdx + k] = h00 * pStart + h10 * m0 + h01 * pEnd + h11 * m1;
         }
-        // Final safety clamp on penultimate vertex so even very short chains strictly meet trunk at <= 58°!
         var finalSeg = pEnd - pts[m - 2];
         float finalLen = finalSeg.Length();
         if (finalLen > 0.1f && (finalSeg / finalLen).Dot(trunkDir) < 0.55f)
@@ -1037,7 +1747,6 @@ public partial class MacroHydrology : RefCounted
                 float l0 = v0.Length(), l1 = v1.Length();
                 if (l0 < 0.1f || l1 < 0.1f) continue;
                 float dot = (v0 / l0).Dot(v1 / l1);
-                // Relax any bend sharper than ~35° (dot < 0.82), strongly smoothing acute kinks!
                 if (dot < 0.82f)
                 {
                     float w = Mathf.Lerp(0.18f, 0.45f, Mathf.SmoothStep(0.82f, 0.10f, dot));
@@ -1136,10 +1845,6 @@ public partial class MacroHydrology : RefCounted
         return pts[m - 1];
     }
 
-    // Calibrated for 32m grid (accum ~58 mountain creek -> 2.4m half-width; accum ~600+ grand river -> 9.4m half-width)
-    private static float AccumToHalfWidth(float acc) =>
-        Math.Clamp(0.65f + 0.44f * MathF.Pow(MathF.Max(acc, 1.0f), 0.43f), 2.3f, 9.4f);
-
     private static void RegisterFlatSegment(
         Dictionary<Vector2I, List<float>> buckets,
         Vector2 pA, Vector2 pB,
@@ -1147,7 +1852,7 @@ public partial class MacroHydrology : RefCounted
         float surf0, float surf1,
         float ford0, float ford1,
         float bias0, float bias1,
-        bool zeroFlow = false)
+        int chainId, float slope)
     {
         float abx = pB.X - pA.X;
         float aby = pB.Y - pA.Y;
@@ -1155,8 +1860,8 @@ public partial class MacroHydrology : RefCounted
         float segLen = MathF.Sqrt(lsq);
         if (segLen < 0.25f) return;
         float invLsq = 1.0f / MathF.Max(lsq, 1e-6f);
-        float dirX = zeroFlow ? 0.0f : (abx / segLen);
-        float dirY = zeroFlow ? 0.0f : (aby / segLen);
+        float dirX = abx / segLen;
+        float dirY = aby / segLen;
         float minX = MathF.Min(pA.X, pB.X);
         float maxX = MathF.Max(pA.X, pB.X);
         float minY = MathF.Min(pA.Y, pB.Y);
@@ -1187,12 +1892,14 @@ public partial class MacroHydrology : RefCounted
                 fb.Add(ford0); fb.Add(ford1);
                 fb.Add(minX); fb.Add(maxX); fb.Add(minY); fb.Add(maxY);
                 fb.Add(bias0); fb.Add(bias1);
+                fb.Add(chainId);
+                fb.Add(slope);
             }
         }
     }
 
     private static Vector2 GridToWorld(Vector2 bOrigin, int gx, int gy) =>
-        new(bOrigin.X + (gx - HydroPad) * HydroStepM, bOrigin.Y + (gy - HydroPad) * HydroStepM);
+        new(bOrigin.X + gx * HydroStepM, bOrigin.Y + gy * HydroStepM);
 
     private static int HeapPush(int[] hIdx, float[] hVal, int sz, int idx, float val)
     {

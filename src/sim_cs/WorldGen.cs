@@ -49,6 +49,7 @@ public partial class WorldGen : RefCounted
     private sealed class ChunkSampleContext
     {
         public readonly float[][] Quadrants = new float[4][];
+        public float[] Lakes = Array.Empty<float>();
         public readonly List<MacroWorldPlanner.FortressSpec> FortressSpecs = new();
         public WeakReference<TerrainField.TerrainChunk> SourceChunk;
     }
@@ -118,8 +119,9 @@ public partial class WorldGen : RefCounted
     {
         var cc = new Vector2I((int)MathF.Floor(pos.X / MacroHydrology.CoarseCellM), (int)MathF.Floor(pos.Y / MacroHydrology.CoarseCellM));
         var segs = Hydrology.GetFlatSegmentsForChunk(cc);
+        var lakes = Hydrology.GetFlatLakesForChunk(cc);
         var sites = CollectLandformSitesForPoint(pos);
-        _cs.EvalNaturalPointInternal(pos.X, pos.Y, segs, sites, _ptBuf);
+        _cs.EvalNaturalPointInternal(pos.X, pos.Y, segs, lakes, sites, _ptBuf);
         return new Vector3((float)_ptBuf[0], (float)_ptBuf[1], (float)_ptBuf[8]);
     }
 
@@ -127,8 +129,9 @@ public partial class WorldGen : RefCounted
     {
         var cc = new Vector2I((int)MathF.Floor(pos.X / MacroHydrology.CoarseCellM), (int)MathF.Floor(pos.Y / MacroHydrology.CoarseCellM));
         var segs = Hydrology.GetFlatSegmentsForChunk(cc);
+        var lakes = Hydrology.GetFlatLakesForChunk(cc);
         var sites = CollectLandformSitesForPoint(pos);
-        _cs.EvalNaturalPointInternal(pos.X, pos.Y, segs, sites, _ptBuf);
+        _cs.EvalNaturalPointInternal(pos.X, pos.Y, segs, lakes, sites, _ptBuf);
         float h = (float)_ptBuf[0];
         float wd = (float)_ptBuf[1];
         float sh = (float)_ptBuf[2];
@@ -144,11 +147,12 @@ public partial class WorldGen : RefCounted
     {
         var cc = new Vector2I((int)MathF.Floor(pos.X / MacroHydrology.CoarseCellM), (int)MathF.Floor(pos.Y / MacroHydrology.CoarseCellM));
         var segs = Hydrology.GetFlatSegmentsForChunk(cc);
+        var lakes = Hydrology.GetFlatLakesForChunk(cc);
         var sites = CollectLandformSitesForPoint(pos);
-        _cs.EvalNaturalPointInternal(pos.X + REps, pos.Y, segs, sites, _ptBuf); float hx1 = (float)_ptBuf[0];
-        _cs.EvalNaturalPointInternal(pos.X - REps, pos.Y, segs, sites, _ptBuf); float hx0 = (float)_ptBuf[0];
-        _cs.EvalNaturalPointInternal(pos.X, pos.Y + REps, segs, sites, _ptBuf); float hy1 = (float)_ptBuf[0];
-        _cs.EvalNaturalPointInternal(pos.X, pos.Y - REps, segs, sites, _ptBuf); float hy0 = (float)_ptBuf[0];
+        _cs.EvalNaturalPointInternal(pos.X + REps, pos.Y, segs, lakes, sites, _ptBuf); float hx1 = (float)_ptBuf[0];
+        _cs.EvalNaturalPointInternal(pos.X - REps, pos.Y, segs, lakes, sites, _ptBuf); float hx0 = (float)_ptBuf[0];
+        _cs.EvalNaturalPointInternal(pos.X, pos.Y + REps, segs, lakes, sites, _ptBuf); float hy1 = (float)_ptBuf[0];
+        _cs.EvalNaturalPointInternal(pos.X, pos.Y - REps, segs, lakes, sites, _ptBuf); float hy0 = (float)_ptBuf[0];
         float gx = (hx1 - hx0) * (0.5f / REps);
         float gy = (hy1 - hy0) * (0.5f / REps);
         return MathF.Sqrt(gx * gx + gy * gy);
@@ -239,6 +243,7 @@ public partial class WorldGen : RefCounted
         float span = MacroHydrology.CoarseCellM;
         var origin = new Vector2(coord.X * span, coord.Y * span);
         var segments = Hydrology.GetFlatSegmentsForChunk(coord);
+        context.Lakes = Hydrology.GetFlatLakesForChunk(coord);
         if (segments.Length > SegStride * 6)
         {
             int qi = 0;
@@ -375,6 +380,7 @@ public partial class WorldGen : RefCounted
         }
         var own = GetChunkSampleContext(chunk.ChunkCoord, macroPlanner);
         var ctxQuads = new float[36][];
+        var ctxLakes = new float[9][];
         var ctxSpecs = new WorldGenCs.FortressSpecData[9][];
         for (int oyI = -1; oyI <= 1; oyI++)
         {
@@ -383,12 +389,13 @@ public partial class WorldGen : RefCounted
                 int ci = (oyI + 1) * 3 + oxI + 1;
                 var ctx = ci == 4 ? own : GetChunkSampleContext(chunk.ChunkCoord + new Vector2I(oxI, oyI), macroPlanner);
                 for (int q = 0; q < 4; q++) ctxQuads[ci * 4 + q] = ctx.Quadrants[q];
+                ctxLakes[ci] = ctx.Lakes;
                 ctxSpecs[ci] = PackSpecs(ctx.FortressSpecs);
             }
         }
         var sites = CollectLandformSites(chunk.Origin.X, chunk.Origin.Y, stride * cs);
         _cs.FillChunkInternal(
-            chunk.Origin, n, hn, cs, ctxQuads, ctxSpecs, sites,
+            chunk.Origin, n, hn, cs, ctxQuads, ctxLakes, ctxSpecs, sites,
             out chunk.HeightGrid,
             out chunk.WaterDepthGrid,
             out chunk.WaterFlowGrid,
@@ -429,7 +436,7 @@ public partial class WorldGen : RefCounted
         }
         var origin = new Vector2(coord.X * side * cellSize, coord.Y * side * cellSize);
         var sites = CollectLandformSites(origin.X, origin.Y, side * cellSize);
-        return _cs.SampleReliefHeightTileInternal(origin, side, cellSize, context.Quadrants, PackSpecs(context.FortressSpecs), sites);
+        return _cs.SampleReliefHeightTileInternal(origin, side, cellSize, context.Quadrants, context.Lakes, PackSpecs(context.FortressSpecs), sites);
     }
 
     private float PathForestFactor(Vector2 pos)

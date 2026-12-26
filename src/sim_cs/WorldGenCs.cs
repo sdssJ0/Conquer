@@ -21,10 +21,11 @@ public partial class WorldGenCs : RefCounted
     public const double RiverSdfClampM = 14.0;
     public const double RiverExtrapolateM = 16.0;
     public const double RiverAttributeLimitM = 22.0;
-    public const int SegStride = 19;
-    public const int SegBiasStart = 17;
-    public const double DeepChannelDepth = 1.80;
-    public const double FordChannelDepth = 0.46;
+    public const int SegStride = MacroHydrology.SegFlatStride;
+    public const int LakeStride = MacroHydrology.LakeFlatStride;
+    public const int SegBiasStart = MacroHydrology.SegBiasStart;
+    public const double DeepChannelDepth = 2.40;
+    public const double FordChannelDepth = 0.48;
 
     public const double SpawnSafeRadius = 45.0;
     public const double SpawnBaseHeight = 3.2;
@@ -93,6 +94,7 @@ public partial class WorldGenCs : RefCounted
         public double[] CQx = new double[64];
         public double[] CQy = new double[64];
         public double[] CBendBias = new double[64];
+        public double[] CSlope = new double[64];
 
         // Per-thread point result scratch
         public readonly double[] PtBuf = new double[12];
@@ -123,6 +125,7 @@ public partial class WorldGenCs : RefCounted
             Array.Resize(ref CQx, cap);
             Array.Resize(ref CQy, cap);
             Array.Resize(ref CBendBias, cap);
+            Array.Resize(ref CSlope, cap);
         }
     }
 
@@ -908,17 +911,58 @@ public partial class WorldGenCs : RefCounted
         return resultH;
     }
 
-    private void EvalNaturalInto(WorkerState st, double wx, double wy, float[] flatSegs, LandformSiteData[] sites,
+    private static double EvalLakeSdf(float[] flatLakes, double wx, double wy,
+        out double outSurfH, out double outDepth, out double outMaxR)
+    {
+        outSurfH = OutletBaseH;
+        outDepth = 2.2;
+        outMaxR = 24.0;
+        if (flatLakes == null || flatLakes.Length < LakeStride) return 999.0;
+
+        double bestSdf = 999.0;
+        for (int i = 0; i < flatLakes.Length; i += LakeStride)
+        {
+            double cx = flatLakes[i];
+            double cy = flatLakes[i + 1];
+            double maxR = flatLakes[i + 4];
+            double dx = wx - cx;
+            double dy = wy - cy;
+            double bound = maxR + 40.0;
+            if (Math.Abs(dx) > bound || Math.Abs(dy) > bound) continue;
+
+            double dist = Math.Sqrt(dx * dx + dy * dy);
+            double ang = Math.Atan2(dy, dx);
+            if (ang < 0.0) ang += Math.Tau;
+            double secF = ang * (8.0 / Math.Tau);
+            int s0 = ((int)Math.Floor(secF)) & 7;
+            int s1 = (s0 + 1) & 7;
+            double t = secF - Math.Floor(secF);
+            // Smoothstep interpolation between 8 polar contour radii for organic natural shoreline
+            double st = t * t * (3.0 - 2.0 * t);
+            double rTheta = flatLakes[i + 5 + s0] * (1.0 - st) + flatLakes[i + 5 + s1] * st;
+            double sdf = dist - rTheta;
+            if (sdf < bestSdf)
+            {
+                bestSdf = sdf;
+                outSurfH = flatLakes[i + 2];
+                outDepth = flatLakes[i + 3];
+                outMaxR = maxR;
+            }
+        }
+        return bestSdf;
+    }
+
+    private void EvalNaturalInto(WorkerState st, double wx, double wy, float[] flatSegs, float[] flatLakes, LandformSiteData[] sites,
         bool renderProfile, double[] outBuf)
     {
         double riverDist = 999.0;
-        double riverHw = 5.0;
+        double riverHw = 3.0;
         double minSdf = 999.0;
         double mergedSdf = 999.0;
-        double bestQx = wx, bestQy = wy;
         double rawSurfH = OutletBaseH;
         double fx = 0.0, fy = 0.0;
         double fordT = 0.0;
+        double dominantSlope = 0.004;
         double vExpSum = 0.0, valleyWidthSum = 0.0, valleySurfaceSum = 0.0;
         if (renderProfile) { st.RenderCrossX = 0.0; st.RenderCrossY = 0.0; }
 
@@ -926,7 +970,7 @@ public partial class WorldGenCs : RefCounted
         if (flen > 0)
         {
             int candCnt = 0;
-            double margin = 132.0;
+            double margin = 128.0;
             for (int i = 0; i < flen; i += SegStride)
             {
                 if (wx < flatSegs[i + 13] - margin || wx > flatSegs[i + 14] + margin ||
@@ -949,7 +993,7 @@ public partial class WorldGenCs : RefCounted
                 double hw = flatSegs[i + 7] + (flatSegs[i + 8] - flatSegs[i + 7]) * t;
                 double edgeD = d - hw;
 
-                if (edgeD < minSdf || d < 96.0)
+                if (edgeD < minSdf || edgeD < 78.0)
                 {
                     double sh = flatSegs[i + 9] + (flatSegs[i + 10] - flatSegs[i + 9]) * t;
                     double ft = flatSegs[i + 11] + (flatSegs[i + 12] - flatSegs[i + 11]) * t;
@@ -957,19 +1001,17 @@ public partial class WorldGenCs : RefCounted
                     {
                         minSdf = edgeD;
                         riverDist = d;
-                        bestQx = qx;
-                        bestQy = qy;
-                        margin = Math.Min(Math.Max(minSdf + hw + 28.0, 96.0), 132.0);
+                        margin = Math.Min(Math.Max(minSdf + hw + 26.0, 88.0), 128.0);
                     }
-                    if (edgeD < 82.0)
+                    if (edgeD < 78.0)
                     {
                         double effD = Math.Max(0.0, edgeD + Math.Min(hw, 12.0));
-                        double vw = (1.0 - Smoothstep(68.0, 96.0, effD)) * Math.Exp(-effD * (1.0 / 18.0));
+                        double vw = (1.0 - Smoothstep(62.0, 88.0, effD)) * Math.Exp(-effD * (1.0 / 16.0));
                         vExpSum += vw;
-                        valleyWidthSum += Math.Min(hw, 14.0) * vw;
+                        valleyWidthSum += Math.Min(hw, 17.0) * vw;
                         valleySurfaceSum += sh * vw;
                     }
-                    if (edgeD < 38.0)
+                    if (edgeD < 34.0)
                     {
                         st.EnsureCandCap(candCnt + 1);
                         st.CSdf[candCnt] = edgeD;
@@ -980,6 +1022,7 @@ public partial class WorldGenCs : RefCounted
                         st.CFy[candCnt] = flatSegs[i + 6];
                         st.CQx[candCnt] = qx;
                         st.CQy[candCnt] = qy;
+                        st.CSlope[candCnt] = flatSegs[i + MacroHydrology.SegSlopeOffset];
                         if (renderProfile)
                             st.CBendBias[candCnt] = Lerp(flatSegs[i + SegBiasStart], flatSegs[i + SegBiasStart + 1], t);
                         candCnt++;
@@ -987,32 +1030,22 @@ public partial class WorldGenCs : RefCounted
                 }
             }
 
+            // Hard union min(edgeD) for rivers: completely eliminates premature pre-confluence ponding / ballooning!
             mergedSdf = minSdf;
             if (candCnt > 0 && minSdf < RiverAttributeLimitM)
             {
-                double wSum = 0.0, hwSum = 0.0, fordSum = 0.0, surfSum = 0.0, fxSum = 0.0, fySum = 0.0;
+                double wSum = 0.0, hwSum = 0.0, fordSum = 0.0, surfSum = 0.0, fxSum = 0.0, fySum = 0.0, slopeSum = 0.0;
                 double signedUSum = 0.0, biasSum = 0.0;
                 bool blendProfile = renderProfile && minSdf < RiverExtrapolateM;
-                const double invBlendTemp = 1.0 / 4.5;
+                // Ultra-crisp softmax temperature (0.30m) so every river segment preserves its EXACT monotone
+                // planned water surface elevation & flow direction with zero cross-bleed from nearby streams!
+                const double invBlendTemp = 1.0 / 0.30;
 
                 for (int k = 0; k < candCnt; k++)
                 {
                     double sSdf = st.CSdf[k];
                     double delta = Math.Max(0.0, sSdf - minSdf);
-                    if (delta > 36.0) continue;
-                    // Wide smooth-min (10m) for multi-lobe organic lakes & lake-inflow mouths; crisp 2.2m for river bends
-                    double sminK = st.CHw[k] > 14.0 ? 10.0 : 2.2;
-                    if (delta < sminK)
-                    {
-                        double qdx = st.CQx[k] - bestQx;
-                        double qdy = st.CQy[k] - bestQy;
-                        double qSepSq = qdx * qdx + qdy * qdy;
-                        if (qSepSq > 0.36)
-                        {
-                            double sepT = Smoothstep(0.6, 2.5, Math.Sqrt(qSepSq));
-                            mergedSdf = SMin(mergedSdf, sSdf, sminK * sepT);
-                        }
-                    }
+                    if (delta > 10.0) continue;
                     double w = Math.Exp(-delta * invBlendTemp);
                     wSum += w;
                     hwSum += st.CHw[k] * w;
@@ -1020,10 +1053,11 @@ public partial class WorldGenCs : RefCounted
                     surfSum += st.CSh[k] * w;
                     fxSum += st.CFx[k] * w;
                     fySum += st.CFy[k] * w;
+                    slopeSum += st.CSlope[k] * w;
                     if (blendProfile)
                     {
                         double signedDist = (wy - st.CQy[k]) * st.CFx[k] - (wx - st.CQx[k]) * st.CFy[k];
-                        signedUSum += Math.Clamp(signedDist / Math.Max(st.CHw[k], 1.2), -1.2, 1.2) * w;
+                        signedUSum += Math.Clamp(signedDist / Math.Max(st.CHw[k], 1.1), -1.2, 1.2) * w;
                         biasSum += st.CBendBias[k] * w;
                     }
                 }
@@ -1034,6 +1068,7 @@ public partial class WorldGenCs : RefCounted
                     riverHw = hwSum * invW;
                     fordT = Math.Clamp(fordSum * invW, 0.0, 1.0);
                     rawSurfH = surfSum * invW;
+                    dominantSlope = slopeSum * invW;
                     if (blendProfile)
                     {
                         double shoreFade = 1.0 - Smoothstep(14.0, RiverExtrapolateM, mergedSdf);
@@ -1052,69 +1087,111 @@ public partial class WorldGenCs : RefCounted
             }
         }
 
-        double riverSdf = Math.Clamp(mergedSdf, -RiverSdfClampM, RiverSdfClampM);
-        riverDist = Math.Max(0.0, mergedSdf + riverHw);
+        // Evaluate dedicated mirror-flat lakes (0.000m internal surface variance, 0.0 flow inside lake!)
+        double lakeSdf = EvalLakeSdf(flatLakes, wx, wy, out double lakeSurfH, out double lakeDepth, out double lakeMaxR);
+        bool inLake = lakeSdf < 0.0;
+        double effectiveSdf = mergedSdf;
+        if (lakeSdf < effectiveSdf)
+            effectiveSdf = lakeSdf;
 
-        double baseDepth = Lerp(1.05, DeepChannelDepth, Smoothstep(2.2, 7.8, riverHw));
-        double poolVar = st.DetailNoise.GetNoise2D((float)(wx * 0.45), (float)(wy * 0.45)) * 0.14;
-        double channelDepth = Math.Clamp(Lerp(baseDepth + poolVar, FordChannelDepth, fordT), 0.35, 2.0);
+        double riverSdf = Math.Clamp(effectiveSdf, -RiverSdfClampM, RiverSdfClampM);
+        riverDist = Math.Max(0.0, effectiveSdf + (lakeSdf < mergedSdf ? lakeMaxR : riverHw));
 
-        bool extrapValid = mergedSdf < RiverExtrapolateM;
-        double haloFx = extrapValid ? fx : 0.0;
-        double haloFy = extrapValid ? fy : 0.0;
-        double haloHw = extrapValid ? riverHw : 5.0;
-        double haloCd = extrapValid ? channelDepth : 1.35;
+        // 5-tier hydraulic channel depth (Tier 1 creek: 0.30..0.52m -> Tier 5 grand river: 2.2..2.85m)
+        double tierDepth;
+        if (riverHw <= 1.65)
+            tierDepth = Lerp(0.32, 0.52, Smoothstep(1.10, 1.65, riverHw));
+        else if (riverHw <= 3.0)
+            tierDepth = Lerp(0.55, 0.92, (riverHw - 1.65) / 1.35);
+        else if (riverHw <= 6.0)
+            tierDepth = Lerp(0.95, 1.48, (riverHw - 3.0) / 3.0);
+        else if (riverHw <= 11.0)
+            tierDepth = Lerp(1.50, 2.20, (riverHw - 6.0) / 5.0);
+        else
+            tierDepth = Lerp(2.20, 2.85, Math.Clamp((riverHw - 11.0) / 6.0, 0.0, 1.0));
 
-        double valleyBlend = Smoothstep(RiverSdfClampM, RiverAttributeLimitM, minSdf);
-        double valleyHw = riverHw;
-        double valleySurface = rawSurfH;
-        if (valleyBlend > 0.0 && vExpSum > 1e-6)
+        double poolVar = st.DetailNoise.GetNoise2D((float)(wx * 0.45), (float)(wy * 0.45)) * 0.10;
+        double channelDepth = Math.Clamp(Lerp(tierDepth + poolVar, FordChannelDepth, fordT), 0.28, 3.0);
+
+        bool extrapValid = effectiveSdf < RiverExtrapolateM;
+        double haloFx = (extrapValid && !inLake) ? fx : 0.0;
+        double haloFy = (extrapValid && !inLake) ? fy : 0.0;
+        double haloHw = extrapValid ? (lakeSdf < mergedSdf ? lakeMaxR : riverHw) : 3.0;
+        double haloCd = extrapValid ? (inLake ? lakeDepth : channelDepth) : 1.20;
+
+        double valleyBlend = Smoothstep(RiverSdfClampM, RiverAttributeLimitM, Math.Min(minSdf, lakeSdf));
+        double valleyHw = lakeSdf < mergedSdf ? Math.Min(lakeMaxR, 14.0) : riverHw;
+        double valleySurface = lakeSdf < mergedSdf ? lakeSurfH : rawSurfH;
+        if (lakeSdf >= mergedSdf && valleyBlend > 0.0 && vExpSum > 1e-6)
         {
             valleyHw = Lerp(riverHw, valleyWidthSum / vExpSum, valleyBlend);
             valleySurface = Lerp(rawSurfH, valleySurfaceSum / vExpSum, valleyBlend);
         }
-        double valleyDist = Math.Max(0.0, Lerp(mergedSdf, minSdf, valleyBlend) + valleyHw);
-        double smoothValleyD = valleyDist;
-        if (vExpSum > 1e-6 && valleyDist < 94.0)
+
+        // Authoritative terrain baseline: attenuate strategic LandformSite near rivers/lakes so landforms
+        // NEVER undercut planned water elevations!
+        double baseUplandH = BaseUpland(st, wx, wy);
+        double smoothUplandH = baseUplandH;
+        if (sites != null && sites.Length > 0)
         {
-            double smD = Math.Max(0.0, -18.0 * Math.Log(vExpSum * 0.24));
-            double blendSm = (1.0 - Smoothstep(64.0, 94.0, valleyDist)) * Smoothstep(valleyHw, valleyHw + 10.0, valleyDist);
-            smoothValleyD = Lerp(valleyDist, Math.Min(valleyDist, smD), blendSm);
+            double landformClear = Smoothstep(valleyHw + 4.0, valleyHw + 24.0, Math.Max(0.0, effectiveSdf + valleyHw));
+            if (landformClear > 0.001)
+            {
+                double lfH = SampleUpland(st, wx, wy, sites);
+                smoothUplandH = Lerp(baseUplandH, lfH, landformClear);
+            }
         }
 
-        double smoothUplandH = SampleUpland(st, wx, wy, sites);
-
-        // Preserve true downhill mountain river surface elevation (NEVER flatten highland rivers to 0~2m!).
-        // Only relax toward OutletBaseH far outside the river valley.
-        double surfCap = Math.Max(OutletBaseH, smoothUplandH - RiverBankFreeboard);
-        double farFade = Smoothstep(valleyHw + 28.0, valleyHw + 78.0, smoothValleyD);
-        double surfH = Math.Min(Lerp(valleySurface, OutletBaseH, farFade), surfCap);
-
-        // Adaptive valley geometry:
-        //   - Mountain canyon reaches: tight steep rock gorges rising cleanly right beside the river!
-        //   - Gentle mountain / foothill reaches: softer walkable river valleys!
-        //   - Open plains: broad natural alluvial valleys!
-        double mtnAboveRiver = Math.Max(0.0, smoothUplandH - surfH);
-        double isMountainReach = Smoothstep(3.0, 12.5, mtnAboveRiver);
-        double valleyStyleN = st.PassNoise.GetNoise2D((float)(wx * 0.72), (float)(wy * 0.72));
-        double canyonStyle = Smoothstep(-0.34, 0.32, valleyStyleN);
-        double canyonTight = isMountainReach * canyonStyle;
-
-        double gentleInner = valleyHw + Math.Clamp(valleyHw * 1.55, 4.8, 11.5);
-        double gentleOuter = valleyHw + Math.Clamp(valleyHw * 5.8, 22.0, 52.0);
-        double canyonInner = valleyHw + 2.0;
-        double canyonOuter = valleyHw + Math.Clamp(valleyHw * 2.05, 11.0, 20.0);
-        double valleyInner = Lerp(gentleInner, canyonInner, canyonTight);
-        double valleyOuter = Lerp(gentleOuter, canyonOuter, canyonTight);
-        double basinMask = Smoothstep(valleyInner, valleyOuter, smoothValleyD);
-
-        double uplandH = smoothUplandH;
-        if (smoothUplandH > 6.0 && basinMask > 0.001)
+        // AUTHORITATIVE WATER SURFACE ELEVATION (Stage 1 P0 core invariant):
+        //   - Inside lakes: EXACT flat lakeSurfH (0.000m variance!)
+        //   - Inside rivers & immediate banks (effectiveSdf <= 3.5): EXACT monotone planned valleySurface
+        //     (NEVER clamped downward by smoothUplandH -> ZERO uphill reversals!)
+        //   - Far outside valleys: smoothly fade toward OutletBaseH (dry land only).
+        double surfH;
+        if (inLake)
         {
-            double chiselW = Smoothstep(6.2, 11.4, smoothUplandH) * basinMask;
+            surfH = lakeSurfH;
+        }
+        else if (effectiveSdf <= 3.5)
+        {
+            surfH = valleySurface;
+        }
+        else
+        {
+            double farFade = Smoothstep(18.0, 56.0, effectiveSdf);
+            surfH = Lerp(valleySurface, Math.Min(valleySurface, Math.Max(OutletBaseH, smoothUplandH - RiverBankFreeboard)), farFade);
+        }
+
+        // TIER-ADAPTIVE MOUNTAIN-HUGGING VALLEY CARVING (eliminates 40m flat bulldozer trenches!):
+        //   - Tier 1 mountain creeks (hw 1.1..1.6m): tiny 0.55m shoulder + 2.8..4.5m V-notch -> flows directly
+        //     down steep mountain slopes without flattening the mountainside!
+        //   - Tier 2..3 canyon streams (hw 1.6..6m): crisp rocky canyon walls (4..11m)
+        //   - Tier 4..5 grand rivers (hw 6..17m): natural alluvial valleys (11..24m) on plains
+        double mtnAboveRiver = Math.Max(0.0, smoothUplandH - surfH);
+        double isMountainReach = Smoothstep(2.5, 11.0, mtnAboveRiver);
+        double tierFrac = Smoothstep(1.25, 10.5, valleyHw);
+
+        double shoulderM = Lerp(0.55, Lerp(4.8, 1.8, isMountainReach), tierFrac);
+        double valleyCarveSpan = Lerp(
+            Lerp(3.2, 2.4, isMountainReach),     // Tier 1 creek: ultra-tight 2.4~3.2m carve (zero flattened mountain!)
+            Lerp(22.0, 9.5, isMountainReach),    // Tier 5 grand river: 9.5m gorge / 22m alluvial valley
+            tierFrac);
+        if (lakeSdf < mergedSdf)
+        {
+            shoulderM = 1.4;
+            valleyCarveSpan = Lerp(10.0, 5.5, isMountainReach);
+        }
+
+        double bankEdgeT = Smoothstep(0.0, Math.Max(0.8, shoulderM + valleyCarveSpan), Math.Max(0.0, effectiveSdf));
+        double chiselClear = Smoothstep(0.2, 2.4, effectiveSdf);
+
+        // Preserve razor-sharp chiseled rock facets right up to mountain creek & canyon banks!
+        double uplandH = smoothUplandH;
+        if (smoothUplandH > 6.0 && chiselClear > 0.001)
+        {
+            double chiselW = Smoothstep(6.2, 11.4, smoothUplandH) * chiselClear;
             if (chiselW > 0.001)
             {
-                // Preserve smooth walkable passes along handcrafted landform routes
                 int routeSiteIdx = FindLandformSite(sites, wx, wy);
                 if (routeSiteIdx >= 0 && sites[routeSiteIdx].HasRoute)
                 {
@@ -1134,40 +1211,47 @@ public partial class WorldGenCs : RefCounted
                 }
             }
         }
-        double spawnDistSq = wx * wx + wy * wy;
-        double openValleyH = PlainHeight(st, wx, wy);
-        double bankH = surfH + RiverBankFreeboard;
-        double bankBaseH = Math.Max(bankH, Lerp(bankH, openValleyH, basinMask));
-        // Tight canyon banks rise crisply right off the waterline; lowland banks ease gently!
-        double bankFlat = Smoothstep(1.4, Lerp(11.5, 4.2, canyonTight), riverSdf);
-        double plainShaped = Lerp(bankH, bankBaseH + Math.Max(0.0, uplandH - openValleyH) * basinMask, bankFlat);
-        // Mountain valley shaping carves only down to the local river's true downhill bankH — preserving mountain relief!
-        double mountainShaped = Lerp(bankH, Math.Max(bankH, uplandH), bankFlat * basinMask);
-        double hAbsShaped = Lerp(plainShaped, mountainShaped, isMountainReach);
-        double headwater = (1.0 - Smoothstep(3.3, 5.2, valleyHw)) * Smoothstep(6.0, 10.0, uplandH);
-        double valleyEdge = Smoothstep(0.0, Lerp(11.0, 5.5, canyonTight), smoothValleyD - valleyHw);
+
         if (renderProfile)
         {
-            double land = Lerp(bankFlat * basinMask, valleyEdge, headwater);
-            st.RenderMountainX = st.ProfileY * land;
-            st.RenderMountainY = st.ProfileZ * land;
+            st.RenderMountainX = st.ProfileY * bankEdgeT;
+            st.RenderMountainY = st.ProfileZ * bankEdgeT;
         }
-        hAbsShaped = Lerp(hAbsShaped, Lerp(bankH, Math.Max(bankH, uplandH), valleyEdge), headwater * 0.65);
 
+        // River carves terrain (NEVER terrain overriding water!):
+        //   - On banks (effectiveSdf >= 0): smooth rise from surfH -> bankH -> uplandH (gently raising any tiny dip
+        //     right next to the waterline to bankH so water never spills over low noise dimples!)
+        //   - Inside water (effectiveSdf < 0): carvedH = surfH - waterDepth strictly!
+        double bankH = surfH + RiverBankFreeboard;
         double carvedH;
         double waterDepth = 0.0;
-        if (riverSdf >= 0.0)
+        if (effectiveSdf >= 0.0)
         {
-            double shoreT = Smoothstep(0.0, 2.2, riverSdf);
-            carvedH = surfH + Math.Max(0.0, hAbsShaped - surfH) * shoreT;
+            double shoreT = Smoothstep(0.0, Math.Max(0.65, shoulderM), effectiveSdf);
+            double raisedUpland = Math.Max(bankH, uplandH);
+            double naturalBlend = Smoothstep(shoulderM * 0.5, shoulderM + valleyCarveSpan, effectiveSdf);
+            double targetLandH = Lerp(bankH, raisedUpland, naturalBlend);
+            // Smoothly return to exact un-raised uplandH beyond the immediate levee zone
+            double leveeFade = Smoothstep(shoulderM + 3.5, shoulderM + valleyCarveSpan + 6.0, effectiveSdf);
+            targetLandH = Lerp(targetLandH, uplandH, leveeFade);
+            carvedH = Lerp(surfH, targetLandH, shoreT);
             fx = 0.0; fy = 0.0;
+        }
+        else if (inLake)
+        {
+            double lDepth = EvalUProfileDepth(lakeSdf, Math.Min(lakeMaxR, 12.0), lakeDepth);
+            double rDepth = mergedSdf < 0.0 ? EvalUProfileDepth(mergedSdf, riverHw, channelDepth) : 0.0;
+            waterDepth = Math.Max(lDepth, rDepth);
+            carvedH = lakeSurfH - waterDepth;
+            fx = 0.0; fy = 0.0; // Strictly calm still water inside lakes!
         }
         else
         {
-            waterDepth = EvalUProfileDepth(riverSdf, riverHw, channelDepth);
+            waterDepth = EvalUProfileDepth(mergedSdf, riverHw, channelDepth);
             carvedH = surfH - waterDepth;
         }
 
+        double spawnDistSq = wx * wx + wy * wy;
         if (spawnDistSq < (SpawnSafeRadius + 14.0) * (SpawnSafeRadius + 14.0))
         {
             double spawnDist = Math.Sqrt(spawnDistSq);
@@ -1316,21 +1400,21 @@ public partial class WorldGenCs : RefCounted
         return 1.0 - Smoothstep(inner, outer, dist);
     }
 
-    private double EvalRawSlope(WorkerState st, double wx, double wy, float[] segs, LandformSiteData[] sites)
+    private double EvalRawSlope(WorkerState st, double wx, double wy, float[] segs, float[] lakes, LandformSiteData[] sites)
     {
-        EvalNaturalInto(st, wx + REps, wy, segs, sites, false, st.SlopeBuf); double hx1 = st.SlopeBuf[0];
-        EvalNaturalInto(st, wx - REps, wy, segs, sites, false, st.SlopeBuf); double hx0 = st.SlopeBuf[0];
-        EvalNaturalInto(st, wx, wy + REps, segs, sites, false, st.SlopeBuf); double hy1 = st.SlopeBuf[0];
-        EvalNaturalInto(st, wx, wy - REps, segs, sites, false, st.SlopeBuf); double hy0 = st.SlopeBuf[0];
+        EvalNaturalInto(st, wx + REps, wy, segs, lakes, sites, false, st.SlopeBuf); double hx1 = st.SlopeBuf[0];
+        EvalNaturalInto(st, wx - REps, wy, segs, lakes, sites, false, st.SlopeBuf); double hx0 = st.SlopeBuf[0];
+        EvalNaturalInto(st, wx, wy + REps, segs, lakes, sites, false, st.SlopeBuf); double hy1 = st.SlopeBuf[0];
+        EvalNaturalInto(st, wx, wy - REps, segs, lakes, sites, false, st.SlopeBuf); double hy0 = st.SlopeBuf[0];
         double gx = (hx1 - hx0) * (0.5 / REps);
         double gy = (hy1 - hy0) * (0.5 / REps);
         return Math.Sqrt(gx * gx + gy * gy);
     }
 
-    private double EvalChunkHeight(WorkerState st, double wx, double wy, float[] segs,
+    private double EvalChunkHeight(WorkerState st, double wx, double wy, float[] segs, float[] lakes,
         FortressSpecData[] specs, LandformSiteData[] sites, bool renderProfile)
     {
-        EvalNaturalInto(st, wx, wy, segs, sites, renderProfile, st.PtBuf);
+        EvalNaturalInto(st, wx, wy, segs, lakes, sites, renderProfile, st.PtBuf);
         st.CourtyardDist = 32.0;
         double h = st.PtBuf[0];
         if (specs != null && specs.Length > 0)
@@ -1350,7 +1434,7 @@ public partial class WorldGenCs : RefCounted
                         if (distance > 0.0 && Math.Abs(h - spec.BaseElevation) > 1.25)
                         {
                             double savedProfileX = st.ProfileX, savedProfileY = st.ProfileY, savedProfileZ = st.ProfileZ;
-                            double slope = EvalRawSlope(st, wx, wy, segs, sites);
+                            double slope = EvalRawSlope(st, wx, wy, segs, lakes, sites);
                             st.ProfileX = savedProfileX; st.ProfileY = savedProfileY; st.ProfileZ = savedProfileZ;
                             blend *= 1.0 - Smoothstep(0.56, 0.79, slope);
                         }
@@ -1620,7 +1704,7 @@ public partial class WorldGenCs : RefCounted
                 float[] segs = quads[ctxIdx * 4 + quadrant];
                 FortressSpecData[] specs = specsByCtx[ctxIdx];
 
-                double h = EvalChunkHeight(st, wx, wy, segs, specs, sites, inHalo);
+                double h = EvalChunkHeight(st, wx, wy, segs, null, specs, sites, inHalo);
                 float hf = (float)h;
                 extHBuf[ey * extN + ex] = hf;
 
@@ -1735,7 +1819,7 @@ public partial class WorldGenCs : RefCounted
             for (int x = 0; x < side; x++)
             {
                 int quad = quadRow + (x > (side >> 1) ? 1 : 0);
-                heights[row + x] = (float)EvalChunkHeight(st, ox + x * cs, wy, quads[quad], specs, sites, false);
+                heights[row + x] = (float)EvalChunkHeight(st, ox + x * cs, wy, quads[quad], null, specs, sites, false);
             }
         });
         return heights;
@@ -1747,13 +1831,13 @@ public partial class WorldGenCs : RefCounted
     internal float SampleUplandInternal(Vector2 pos, LandformSiteData[] sites) =>
         (float)SampleUpland(_workerState.Value, pos.X, pos.Y, sites);
 
-    internal void EvalNaturalPointInternal(double wx, double wy, float[] flatSegs, LandformSiteData[] sites, double[] outBuf)
+    internal void EvalNaturalPointInternal(double wx, double wy, float[] flatSegs, float[] flatLakes, LandformSiteData[] sites, double[] outBuf)
     {
         var st = _workerState.Value;
         int facetEpoch = Interlocked.Increment(ref _facetEpoch);
         if (facetEpoch == 0) facetEpoch = Interlocked.Increment(ref _facetEpoch);
         st.FacetCacheStamp = facetEpoch;
-        EvalNaturalInto(st, wx, wy, flatSegs, sites, false, outBuf);
+        EvalNaturalInto(st, wx, wy, flatSegs, flatLakes, sites, false, outBuf);
     }
 
     internal float[] SampleReliefHeightTileInternal(
@@ -1761,6 +1845,7 @@ public partial class WorldGenCs : RefCounted
         int side,
         float cellSize,
         float[][] quads,
+        float[] lakes,
         FortressSpecData[] specs,
         LandformSiteData[] sites)
     {
@@ -1778,7 +1863,7 @@ public partial class WorldGenCs : RefCounted
             for (int x = 0; x < side; x++)
             {
                 int quad = quadRow + (x > (side >> 1) ? 1 : 0);
-                heights[row + x] = (float)EvalChunkHeight(st, ox + x * cs, wy, quads[quad], specs, sites, false);
+                heights[row + x] = (float)EvalChunkHeight(st, ox + x * cs, wy, quads[quad], lakes, specs, sites, false);
             }
         });
         return heights;
@@ -1790,6 +1875,7 @@ public partial class WorldGenCs : RefCounted
         int haloN,
         float cellSize,
         float[][] quads,
+        float[][] lakesByCtx,
         FortressSpecData[][] specsByCtx,
         LandformSiteData[] sites,
         out float[] hgrid,
@@ -1881,10 +1967,11 @@ public partial class WorldGenCs : RefCounted
                     ? sourceRow + (sx > (stride >> 1) ? 1 : 0)
                     : (localY > (stride >> 1) ? 2 : 0) + (localX > (stride >> 1) ? 1 : 0);
                 float[] segs = quads[ctxIdx * 4 + quadIdx];
+                float[] lakes = lakesByCtx[ctxIdx];
                 FortressSpecData[] specs = specsByCtx[ctxIdx];
 
                 bool inHalo = ex >= 1 && ex <= hn && ey >= 1 && ey <= hn;
-                double hVal = EvalChunkHeight(st, wx, wy, segs, specs, sites, inHalo);
+                double hVal = EvalChunkHeight(st, wx, wy, segs, lakes, specs, sites, inHalo);
                 extHBuf[extRow + ex] = (float)hVal;
                 if (!inHalo) continue;
 
