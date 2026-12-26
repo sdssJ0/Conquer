@@ -149,17 +149,31 @@ void fragment() {
 	float dist_atten = mix(1.0, 0.34, smoothstep(55.0, 220.0, cam_dist));
 	float eff_ripple = ripple_strength * dist_atten * (1.0 - 0.80 * freeze_t) * (1.0 + rapids_t * 0.40);
 
-	// 1. World-space dual-phase stylized wave normal
+	// 1. Sample world-locked 2.0m optical depth (R) & continuous RiverSdf (G: 0.5 = exact shoreline, >0.5 inside water!)
+	//    Doing this FIRST guarantees:
+	//      (a) ZERO floating water slabs poking out of steep mountain cliffs (world_sdf > 0.16m -> discard!)
+	//      (b) 100% zoom-invariant river silhouette, depth bands, caustics & shoreline across 2.0m <-> 3.2m LOD switches!
+	vec2 cell = (v_world_pos.xz - channel_grid.xy) / channel_grid.z;
+	vec2 channel_uv = (cell + vec2(0.5)) / vec2(textureSize(channel_depth_tex, 0));
+	vec2 channel_rg = texture(channel_depth_tex, channel_uv).rg;
+	float channel_depth = channel_rg.r * channel_grid.w;
+	float world_sdf = (0.5 - channel_rg.g) * 6.0; // <0 inside river/lake, >0 dry land/cliff
+	float sdf_alpha = smoothstep(0.16, -0.26, world_sdf);
+	if (sdf_alpha < 0.004) {
+		discard;
+	}
+
+	// 2. World-space dual-phase stylized wave normal
 	vec2 slope = sample_flow_slope_tex(v_world_pos.xz, dir, t) * eff_ripple;
 	vec3 world_normal = normalize(vec3(slope.x, 1.0, slope.y));
 
-	// 2. Reconstruct true underwater riverbed / boulder / pier world position
+	// 3. Reconstruct true underwater riverbed position ONLY for Depth-Guard refraction & underwater contact
 	float raw_depth = texture(DEPTH_TEXTURE, SCREEN_UV).r;
 	vec3 bed_world = reconstruct_world_pos(SCREEN_UV, raw_depth, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
 	float vertical_depth = max(0.0, v_world_pos.y - bed_world.y);
 
-	// 3. Depth-Guard zero-ghost underwater refraction
-	float refract_damp = smoothstep(0.0, 0.55, vertical_depth) * (1.0 - freeze_t);
+	// 4. Depth-Guard zero-ghost underwater refraction
+	float refract_damp = smoothstep(0.0, 0.55, channel_depth) * (1.0 - freeze_t);
 	vec2 refract_uv = clamp(SCREEN_UV + slope * refract_strength * refract_damp, vec2(0.001), vec2(0.999));
 	float ref_raw_depth = texture(DEPTH_TEXTURE, refract_uv).r;
 	vec3 ref_bed_world = reconstruct_world_pos(refract_uv, ref_raw_depth, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX);
@@ -168,17 +182,10 @@ void fragment() {
 	vec2 final_uv = ref_under ? refract_uv : SCREEN_UV;
 	vec3 final_bed_world = ref_under ? ref_bed_world : bed_world;
 
-	// 4. Ray path length + vertical water depth
-	float ray_len = clamp(length(v_world_pos - final_bed_world), 0.0, 12.0) * depth_scale;
-	float final_vdepth = max(0.0, v_world_pos.y - final_bed_world.y);
-
-	// Only transmission, caustics and contact foam use the camera ray. Keep colour
-	// contours in world space even when the riverbed changes mesh resolution.
-	vec3 transmittance = exp(-absorption_rgb * ray_len);
+	// 5. World-space Beer-Lambert transmittance & banded depth palette (100% zoom & LOD invariant!)
+	float world_ray_len = clamp(channel_depth * 1.25 + max(0.0, -world_sdf) * 0.08, 0.0, 6.0) * depth_scale;
+	vec3 transmittance = exp(-absorption_rgb * world_ray_len);
 	vec3 bed_lit_col = texture(SCREEN_TEXTURE, final_uv).rgb;
-	vec2 cell = (v_world_pos.xz - channel_grid.xy) / channel_grid.z;
-	vec2 channel_uv = (cell + vec2(0.5)) / vec2(textureSize(channel_depth_tex, 0));
-	float channel_depth = texture(channel_depth_tex, channel_uv).r * channel_grid.w;
 	float bank_noise = smooth_noise(v_world_pos.xz * 0.18);
 	float depth = 0.055 + channel_depth * mix(0.96, 1.38, bank_noise);
 	// Fixed transition widths in metres, independent of pixel size or zoom.
@@ -190,11 +197,14 @@ void fragment() {
 	water_tint = mix(water_tint, mid_water_col, channel);
 	water_tint = mix(water_tint, deep_scatter, 0.52 * pool + 0.48 * basin);
 
-	// Dual counter-scrolling Voronoi cellular caustics web ("网状条纹") on shallow & mid-depth riverbed/lakes
-	float caustic_fade = smoothstep(0.03, 0.18, final_vdepth) * (1.0 - smoothstep(1.35, 2.85, final_vdepth) * 0.72);
+	// Dual counter-scrolling Voronoi cellular caustics web ("网状条纹") driven by world-space depth (zero zoom shift!)
+	float caustic_fade = smoothstep(0.02, 0.16, channel_depth + max(0.0, -world_sdf) * 0.25)
+		* (1.0 - smoothstep(1.35, 2.85, channel_depth) * 0.68);
 	float caustic_dist_fade = 1.0 - smoothstep(130.0, 260.0, cam_dist);
-	float c1 = voronoi_caustic(final_bed_world.xz * 0.36 - dir * (t * 0.90));
-	float c2 = voronoi_caustic(final_bed_world.xz * 0.50 - dir * (t * 0.50) + perp * (t * 0.24) + vec2(4.7, 2.3));
+	// Project caustics on world XZ (with tiny gentle refraction offset) so zoom/LOD bed mesh shifts NEVER distort the caustic net!
+	vec2 caustic_xz = v_world_pos.xz + slope * 0.45;
+	float c1 = voronoi_caustic(caustic_xz * 0.36 - dir * (t * 0.90));
+	float c2 = voronoi_caustic(caustic_xz * 0.50 - dir * (t * 0.50) + perp * (t * 0.24) + vec2(4.7, 2.3));
 	float caustic_net = smoothstep(0.50, 0.90, max(c1, c2 * 0.85));
 	float sun_caustic = day_light_scale * day_light_scale;
 	vec3 caustic_glow = caustic_color * (caustic_net * caustic_fade * caustic_dist_fade * sun_caustic * 0.34 * (1.0 - freeze_t));
@@ -210,15 +220,16 @@ void fragment() {
 	vec3 out_albedo = body * 0.55;
 	vec3 out_emission = transmitted_bed + body * ambient_tint * light * 0.56;
 
-	// Low-contrast sky reflection and a broken contour following the actual shore.
+	// Low-contrast sky reflection & world-space subtle shoreline ribbon (fixed metric SDF -> ZERO zoom jitter & ZERO creek grid bars!)
 	vec3 view_dir_world = normalize(CAMERA_POSITION_WORLD - v_world_pos);
 	float grazing = 1.0 - clamp(dot(world_normal, view_dir_world), 0.0, 1.0);
 	out_emission += sky_haze_color * light * fresnel_boost * grazing * grazing * shelf;
 	float shore_noise = smooth_noise(v_world_pos.xz * 0.37 - dir * t * 0.12);
-	float width = clamp(fwidth(vertical_depth), 0.004, 0.070);
-	float shore = abs(vertical_depth - foam_depth_max * (0.72 + 0.48 * shore_noise));
-	float foam_mask = (1.0 - smoothstep(0.010, 0.026 + width, shore))
-		* smoothstep(0.19, 0.51, shore_noise) * foam_opacity * (1.0 - freeze_t);
+	float shore_target = -(0.22 + 0.18 * shore_noise);
+	float shore_band = 1.0 - smoothstep(0.06, 0.20, abs(world_sdf - shore_target));
+	// Only draw subtle shore foam contour on wider streams/lakes (never box in narrow Tier 1 mountain creeks!)
+	float wide_river_allow = smoothstep(0.22, 0.55, channel_depth);
+	float foam_mask = shore_band * smoothstep(0.22, 0.55, shore_noise) * foam_opacity * 0.55 * wide_river_allow * (1.0 - freeze_t);
 	out_albedo = mix(out_albedo, foam_color * 0.58, foam_mask);
 	out_emission = mix(out_emission, foam_color * ambient_tint * light * 0.89, foam_mask);
 
@@ -299,8 +310,8 @@ void fragment() {
 	SPECULAR  = mix(mix(water_specular, 0.08, total_foam), 0.48, freeze_t) * fog_spec_scale;
 	METALLIC  = 0.0;
 
-	float base_alpha = smoothstep(0.0, shore_fade_depth, vertical_depth);
-	// Keep vertical waterfall sheets & bottom plunge-pool spray crisp even over thin mountain rock ledges
-	float fall_alpha = max(waterfall_foam * 0.92, splash_foam * 0.88 * smoothstep(0.005, 0.035, vertical_depth));
+	// Strictly world-space SDF shoreline alpha -> 100% zoom/LOD invariant, ZERO floating cliff slabs, ZERO grid bars!
+	float base_alpha = sdf_alpha * smoothstep(0.005, 0.12, channel_depth + max(0.0, -world_sdf) * 0.45);
+	float fall_alpha = sdf_alpha * max(waterfall_foam * 0.94, splash_foam * 0.90);
 	ALPHA = clamp(max(base_alpha, fall_alpha), 0.0, 1.0);
 }

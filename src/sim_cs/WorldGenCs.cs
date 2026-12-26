@@ -1162,10 +1162,10 @@ public partial class WorldGenCs : RefCounted
         double isMountainReach = Smoothstep(2.5, 11.0, mtnAboveRiver);
         double tierFrac = Smoothstep(1.25, 10.5, valleyHw);
 
-        double shoulderM = Lerp(0.55, Lerp(4.8, 1.8, isMountainReach), tierFrac);
+        double shoulderM = Lerp(1.25, Lerp(4.8, 2.0, isMountainReach), tierFrac);
         double valleyCarveSpan = Lerp(
-            Lerp(3.2, 2.4, isMountainReach),     // Tier 1 creek: ultra-tight 2.4~3.2m carve (zero flattened mountain!)
-            Lerp(22.0, 9.5, isMountainReach),    // Tier 5 grand river: 9.5m gorge / 22m alluvial valley
+            Lerp(4.2, 4.4, isMountainReach),     // Tier 1 creek: crisp 4.2~4.4m V-notch (clean 2-cell bank transition, zero cliff clipping!)
+            Lerp(22.0, 10.5, isMountainReach),   // Tier 5 grand river: 10.5m gorge / 22m alluvial valley
             tierFrac);
         if (lakeSdf < mergedSdf)
         {

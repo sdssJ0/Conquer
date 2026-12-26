@@ -179,6 +179,8 @@ public partial class BattlefieldView3D : Node3D
     private ImageTexture _waterDepthTexture;
     private Vector2[] _waterFlowArr = Array.Empty<Vector2>();
     private bool[] _waterNearArr = Array.Empty<bool>();
+    private float[] _waterSdfArr = Array.Empty<float>();
+    private float[] _waterTerrainSlopeArr = Array.Empty<float>();
     private float[] _waterFallArr = Array.Empty<float>();
     private float[] _waterSplashArr = Array.Empty<float>();
     private readonly List<Vector3> _waterVerts = new(4096);
@@ -1091,6 +1093,8 @@ public partial class BattlefieldView3D : Node3D
         _waterSurfY = new float[vCount];
         _waterFlowArr = new Vector2[vCount];
         _waterNearArr = new bool[vCount];
+        _waterSdfArr = new float[vCount];
+        _waterTerrainSlopeArr = new float[vCount];
         _waterFallArr = new float[vCount];
         _waterSplashArr = new float[vCount];
         _waterRemap = new int[vCount];
@@ -1216,7 +1220,9 @@ public partial class BattlefieldView3D : Node3D
                     : Math.Clamp((2.0f - riverSdf) * 0.08f, 0.0f, 0.15f);
 
                 bool isFord = waterDepth > TerrainField.ShallowWaterMin && (terrain.RiverFrozen || waterDepth <= TerrainField.DeepWaterDepth);
-                bool nearWater = waterDepth > 0.005f || riverSdf < 3.2f;
+                // Keep water mesh tightly bounded around the real channel (<=1.9m margin) so mountain cliff
+                // drop-offs outside a hillside creek never spawn stray water quads in mid-air!
+                bool nearWater = waterDepth > 0.005f || riverSdf < 1.9f;
                 if (nearWater) rowWater = true;
 
                 float bedCarve = 0.0f;
@@ -1238,16 +1244,23 @@ public partial class BattlefieldView3D : Node3D
                 }
                 else
                 {
-                    // Stage 5.0 1:1 alignment: 3D water sits EXACTLY on authoritative WaterSurfaceH.
-                    // When zoomed far out (LOD step > 2.2m), subtly recess wet narrow creek beds by 0.16m so coarse
-                    // diagonal terrain triangles never bridge dry sand across a 2.8m Tier 1 creek!
-                    bedCarve = (step > 2.2f && waterDepth > 0.02f && waterDepth < 0.75f) ? 0.16f : 0.0f;
+                    // Stage 5.0 1:1 alignment: 3D water sits on authoritative WaterSurfaceH.
+                    // Ensure wet creek beds stay cleanly below surfY even at coarse 3.2m zoom-out LOD or steep slopes
+                    // so terrain triangles never poke through narrow streams!
                     surfY = surfSample;
+                    if (waterDepth > 0.01f)
+                    {
+                        float minClear = (step > 2.2f ? 0.42f : 0.26f) + SmoothStep(0.25f, 0.75f, slope) * 0.22f;
+                        float desiredBed = surfY - MathF.Max(waterDepth, minClear);
+                        if (h > desiredBed) bedCarve = h - desiredBed;
+                    }
                 }
 
                 _waterSurfY[vi] = surfY;
                 _waterFlowArr[vi] = nearWater ? waterFlow : Vector2.Zero;
                 _waterNearArr[vi] = nearWater;
+                _waterSdfArr[vi] = riverSdf;
+                _waterTerrainSlopeArr[vi] = slope;
 
                 bool inCourt = false;
                 if (fortsList.Count != 0)
@@ -1349,7 +1362,12 @@ public partial class BattlefieldView3D : Node3D
             for (int cx = 0; cx < cols - 1; cx++)
             {
                 int i00 = row0 + cx, i10 = i00 + 1, i01 = row1 + cx, i11 = i01 + 1;
-                bool flip = MathF.Abs(_heights[i10] - _heights[i01]) < MathF.Abs(_heights[i00] - _heights[i11]);
+                // On any quad touching a river/creek, ALWAYS split along the LOWER diagonal (channel thalweg)
+                // so diagonal streams NEVER get bridged bank-to-bank by high dry-bank triangles ("ice-cube tray dams")!
+                bool touchesWater = _waterNearArr[i00] || _waterNearArr[i10] || _waterNearArr[i01] || _waterNearArr[i11];
+                bool flip = touchesWater
+                    ? (_heights[i10] + _heights[i01]) < (_heights[i00] + _heights[i11])
+                    : MathF.Abs(_heights[i10] - _heights[i01]) < MathF.Abs(_heights[i00] - _heights[i11]);
                 if (!flip)
                 {
                     _indices[ii++] = i00; _indices[ii++] = i10; _indices[ii++] = i11;
@@ -1399,8 +1417,11 @@ public partial class BattlefieldView3D : Node3D
 
         if (_waterDepthImage == null || _waterDepthImage.GetWidth() != width || _waterDepthImage.GetHeight() != height)
         {
-            _waterDepthBytes = new byte[width * height];
-            _waterDepthImage = Image.CreateEmpty(width, height, false, Image.Format.R8);
+            // Rg8: R = world-space optical depth, G = world-space continuous RiverSdf (0.5 = exact shoreline!)
+            // Locks BOTH river depth bands AND river silhouette/shoreline strictly to the 2.0m world grid
+            // so zooming/panning NEVER changes river width, pattern, or pokes floating slabs out of cliffs!
+            _waterDepthBytes = new byte[width * height * 2];
+            _waterDepthImage = Image.CreateEmpty(width, height, false, Image.Format.Rg8);
             _waterDepthTexture = ImageTexture.CreateFromImage(_waterDepthImage);
             _waterMat.SetShaderParameter("channel_depth_tex", _waterDepthTexture);
         }
@@ -1420,25 +1441,34 @@ public partial class BattlefieldView3D : Node3D
                 int bottom = Math.Min(stride, height - offset.Y);
                 for (int z = Math.Max(0, -offset.Y); z < bottom; z++)
                 {
-                    int dst = (offset.Y + z) * width + offset.X;
+                    int dstRow = (offset.Y + z) * width + offset.X;
                     int row = z * TerrainField.ChunkGridN;
                     int halo = (z + TerrainField.ChunkHaloPad) * chunk.HaloN + TerrainField.ChunkHaloPad;
                     for (int x = left; x < right; x++)
                     {
+                        float sdf = chunk.RiverSdfHalo[halo + x];
                         // Widen only the optical shelf, keeping the actual depth for navigation.
-                        float depth = MathF.Min(chunk.WaterDepthGrid[row + x], -chunk.RiverSdfHalo[halo + x] * 0.086f);
-                        _waterDepthBytes[dst + x] = ToByte(depth / WaterDepthRange);
+                        float depth = MathF.Min(chunk.WaterDepthGrid[row + x], MathF.Max(0.0f, -sdf * 0.086f));
+                        int bOff = (dstRow + x) * 2;
+                        _waterDepthBytes[bOff] = ToByte(depth / WaterDepthRange);
+                        // Pack -sdf / 6.0 + 0.5 -> 0.5 is EXACT shoreline (sdf==0), >0.5 inside river, <0.5 dry land/cliff!
+                        _waterDepthBytes[bOff + 1] = ToByte(Math.Clamp(-sdf * (1.0f / 6.0f) + 0.5f, 0.0f, 1.0f));
                     }
                 }
             }
         }
         else
         {
-            for (int i = 0; i < _waterDepthBytes.Length; i++)
-                _waterDepthBytes[i] = ToByte(terrain.WaterDepthGrid[i] / WaterDepthRange);
+            for (int i = 0; i < width * height; i++)
+            {
+                float wd = terrain.WaterDepthGrid[i];
+                int bOff = i * 2;
+                _waterDepthBytes[bOff] = ToByte(wd / WaterDepthRange);
+                _waterDepthBytes[bOff + 1] = ToByte(wd > 0.01f ? Math.Clamp(0.55f + wd * 0.42f, 0.55f, 1.0f) : 0.25f);
+            }
         }
 
-        _waterDepthImage.SetData(width, height, false, Image.Format.R8, _waterDepthBytes);
+        _waterDepthImage.SetData(width, height, false, Image.Format.Rg8, _waterDepthBytes);
         _waterDepthTexture.Update(_waterDepthImage);
         _waterMat.SetShaderParameter("channel_grid", new Vector4(origin.X, origin.Y, cell, WaterDepthRange));
     }
@@ -1543,8 +1573,11 @@ public partial class BattlefieldView3D : Node3D
             var tv = _verts[gridIdx];
             float fallT = _waterFallArr[gridIdx];
             float splashT = _waterSplashArr[gridIdx];
-            // Lift steep falling waterfall sheets slightly off diagonal cliff rock triangles so the vertical cascade never clips!
-            float sy = _waterSurfY[gridIdx] + fallT * 0.30f + splashT * 0.08f;
+            float tSlope = _waterTerrainSlopeArr[gridIdx];
+            // Lift steep falling waterfall sheets & mountainside creek surfaces slightly above diagonal rock triangles
+            // (world-space RiverSdf in fragment shader strictly clips every pixel outside the real channel!)
+            float slopeLift = _waterSdfArr[gridIdx] < 1.2f ? SmoothStep(0.28f, 0.72f, tSlope) * 0.14f : 0.0f;
+            float sy = _waterSurfY[gridIdx] + fallT * 0.30f + splashT * 0.08f + slopeLift;
             _waterVerts.Add(new Vector3(tv.X, sy, tv.Z));
             // Use the current grid spacing so changing LOD keeps the same flow slope.
             int gx = gridIdx % cols;

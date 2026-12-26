@@ -411,6 +411,40 @@ public partial class Battlefield25DAudit : SceneTree
                     break;
                 case 390:
                     SaveFrame("b25d_grand_river");
+                    // Also capture close-up of the diagonal Tier 1 creek joining the grand river (verifies zero grid boxes & zero zoom morphing!)
+                    _game.Camera3D.FocusOnMeters(_grandTargetPos + new Vector2(-36.0f, 12.0f));
+                    _game.Camera3D.SetDistanceImmediate(74.0f);
+                    break;
+                case 405:
+                    SaveFrame("b25d_creek_closeup");
+                    // Also capture a high-altitude hillside mountain creek (verifies zero cliff clipping / zero floating water slabs!)
+                    {
+                        var wgMtn = _game.World.Terrain.WorldGen;
+                        var mtnCreekPos = _wfTargetPos;
+                        float bestScore = 0.0f;
+                        var b00 = wgMtn.Hydrology.GetOrBuildBasin(Vector2I.Zero);
+                        foreach (var fb in b00.ChunkFlatBuckets.Values)
+                        {
+                            for (int i = 0; i < fb.Length; i += MacroHydrology.SegFlatStride)
+                            {
+                                float sa = fb[i + 9];
+                                float wFull = fb[i + 7] + fb[i + 8];
+                                if (sa >= 16.0f && wFull <= 6.5f)
+                                {
+                                    var mid = new Vector2(fb[i] + fb[i + 2] * 0.5f, fb[i + 1] + fb[i + 3] * 0.5f);
+                                    float gLen = wgMtn.EvalRawSlope(mid + new Vector2(4.0f, 0.0f));
+                                    float sc = sa + gLen * 20.0f;
+                                    if (sc > bestScore) { bestScore = sc; mtnCreekPos = mid; }
+                                }
+                            }
+                        }
+                        _game.Camera3D.FocusOnMeters(mtnCreekPos);
+                        _game.Camera3D.SetDistanceImmediate(88.0f);
+                        _game.Camera3D.SetYawImmediate(-0.32f);
+                    }
+                    break;
+                case 420:
+                    SaveFrame("b25d_hillside_creek");
                     _game.TimeScale = 0.0f;
                     // Audit Capturable Roadside Flag Waystations: starts neutral -> captured by arriving player squad -> grants live vision under FoW!
                     if (_game.World.Waystations.Stations.Count > 0)
@@ -487,7 +521,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetDistanceImmediate(185.0f);
                     _game.Camera3D.SetYawImmediate(-0.22f);
                     break;
-                case 415:
+                case 445:
                     SaveFrame("b25d_mountain_pass");
                     // Live melee + cavalry charge clash closeup to verify blood splatters, hoofprints, slash arcs & knockback!
                     var clashOrigin = new Vector2(-28.0f, 2.0f);
@@ -502,7 +536,7 @@ public partial class Battlefield25DAudit : SceneTree
                     _game.Camera3D.SetYawImmediate(-0.18f);
                     _game.TimeScale = 1.5f;
                     break;
-                case 600:
+                case 630:
                     // Capture while live melee is raging (freeze only AFTER capture so slashes/sparks are mid-swing!)
                     SaveFrame("b25d_combat_blood_vfx");
                     _game.TimeScale = 0.0f;
